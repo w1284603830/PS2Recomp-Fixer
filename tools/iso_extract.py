@@ -6,6 +6,7 @@ Only files no larger than max_bytes are copied; with no prefixes, every such fil
 """
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import sys
 
@@ -52,6 +53,53 @@ def disc_toolkit():
             del sys.modules[name]
             raise
     return sys.modules[name]
+
+
+def file_index(device):
+    files = {}
+    for entry in disc_toolkit().IsoFileSystem(device).list_files():
+        files.setdefault(entry.path.upper(), (entry.sector, entry.size))
+    return files
+
+
+def boot_path(system_cnf, *, strict=True):
+    for line in system_cnf.decode("utf-8-sig" if strict else "ascii", "replace").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip().upper() != "BOOT2":
+            continue
+        value = value.strip()
+        if not value.lower().startswith("cdrom0:"):
+            raise ValueError(f"SYSTEM.CNF BOOT2 is not on the disc: {value!r}")
+        path = value[len("cdrom0:"):].replace("\\", "/").lstrip("/")
+        if strict:
+            path = re.sub(r";[0-9]+(?:[ \t]+(?:#|//).*)?$", "", path)
+            usable = ";" not in path and all(disc_toolkit().iso9660.is_safe_iso_name(part) for part in path.split("/"))
+        else:
+            # The original new_port interface accepts a version and trailing text after the semicolon.
+            path = path.split(";")[0]
+            usable = bool(path) and ".." not in path.split("/")
+        if not usable:
+            raise ValueError(f"SYSTEM.CNF BOOT2 has no usable path: {value!r}")
+        return path.upper()
+    raise ValueError("SYSTEM.CNF has no BOOT2 line (a PS1 disc, or not a game disc)")
+
+
+def read_disc_program(path, *, bounded=True):
+    """Read the BOOT2 program once, with layer 0 winning duplicate ISO paths."""
+    with disc_toolkit().open_disc_device(path) as device:
+        files = file_index(device)
+        if "SYSTEM.CNF" not in files:
+            raise ValueError(f"{path}: no SYSTEM.CNF in the root directory")
+        cnf = files["SYSTEM.CNF"]
+        if bounded and cnf[1] > 64 << 10:
+            raise ValueError("SYSTEM.CNF exceeds 64 KiB")
+        name = boot_path(device.read_extent(*cnf), strict=bounded)
+        if name not in files:
+            raise ValueError(f"{path}: SYSTEM.CNF names {name}, which is not on the disc")
+        entry = files[name]
+        if bounded and entry[1] > 64 << 20:
+            raise ValueError(f"{name}: boot ELF exceeds 64 MiB")
+        return Path(name).name, device.read_extent(*entry), device.format_name
 
 
 def _parents(path):

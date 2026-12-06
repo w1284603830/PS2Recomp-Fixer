@@ -292,3 +292,31 @@ CISO v2 若含 LZ4 壓縮區塊，掛載會回報錯誤。CHD 支援未壓縮、
 DVD9 的兩層各有目錄索引。搜尋優先使用指定層，單層獨有的路徑也能從另一層找到。EE 與 IOP 均回傳絕對 LBN，
 並可查詢第 1 層起點。未掛載映像時可從 `cdRoot` 讀取散裝檔案。六項 `disc-*` 邊界測試涵蓋扇區內容、損壞資料、
 Unicode 路徑，以及跨過 4 GiB 的稀疏 DVD9。EE 與 IOP 整合測試另涵蓋客體 CDVD 呼叫與換片。
+
+## 二十六、Phase 2C 新移植專案的離線 PNACH 修補（G5，2026-12-07）
+
+`python -I tools/pnach.py crc <光碟或 ELF>` 會計算 PCSX2 使用的八位十六進位 ELF CRC。ISO、BIN、CUE、CSO 和 CHD
+均依 SYSTEM.CNF 的 BOOT2 讀取開機程式。`sections patch.pnach <光碟或 ELF> --json` 可列出區段資訊、支援行數、
+略過原因、寫入位置及檔名 CRC 不符警告。
+
+```text
+python -I tools/new_port.py --disc disc.chd --out ../port --pnach local.pnach --pnach-section "Option"
+python -I tools/pnach.py apply boot.elf patched.elf --runtime-list writes.txt --section "Option" local.pnach
+python -I tools/pnach.py export-cheats local.pnach --elf boot.elf --out cheats.ini
+```
+
+頂層修補一律套用，可重複指定本機檔案與具名區段。工具會修改 ELF 內的載入區段、將可執行 BSS 寫入檔案，並為原載入範圍外的
+程式碼建立可執行區段。16 位元 E 碼可依修補檔本身設定的常數判斷條件。若同一變數控制兩個指令字，工具會寫入預設指令，
+使用 `--runtime-list` 時另產生同目錄的 `toggles.txt`。切換另一個指令字需要執行階段支援。其餘無法判定的條件會略過並回報。
+
+`new_port.py` 將原始 ELF 保存在 `game/<elf>.orig`，分析器與重編譯器使用修補版。`port.json` 記錄原始 CRC、兩份 ELF 的
+SHA-1、本機修補檔路徑、選取的區段與寫入筆數。BSS 擴充與新增程式碼欄位以區段數計算。含資料寫入或不可執行 BSS 時會自動
+產生 `cheats.ini`，加上 `--pnach-cheats` 可匯出所有選取的寫入。以 `-DPS2X_ENABLE_CHEAT_MENU=ON` 建置後，
+在 F2 選單勾選所需項目。每筆 64 位元資料拆成兩筆小端序 u32。每項最多 64 筆，超過時會拆成多個勾選項。標題也計入
+512 項的總上限。詳見 [F2 選單格式](docs/CHEATS.md)。
+
+獨立使用 `export-cheats` 會涵蓋全部區段，也可用 `--section` 篩選。提供 `--elf` 時會匯出 RAM 與資料寫入，
+並提示需要 `apply` 的程式碼。省略 `--elf` 或加上 `--all` 可匯出所有可用寫入。
+只有 `fetch <光碟或 ELF> [--out DIR] [--json]` 會使用 HTTP。從倉庫外執行時，預設寫入目前目錄下的 `pnach_patches`。
+`PS2_PNACH_REPO` 可指定鏡像站，`PS2_PNACH_TREE_URL` 可另指定檔案索引。結束碼 0 為成功，1 為查無修補檔，
+2 為輸入或網路錯誤。

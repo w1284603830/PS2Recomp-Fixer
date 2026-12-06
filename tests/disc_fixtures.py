@@ -21,6 +21,21 @@ def mips_elf(entry=0x00100008, machine=8, cls=1, data=1):
     return bytes(header) + b"\0" * 64
 
 
+def loadable_elf(phentsize=32):
+    """Small synthetic EE executable with file-backed code/data and separate BSS tails."""
+    elf = bytearray(0x150)
+    elf[:52] = mips_elf(entry=0x1000)[:52]
+    struct.pack_into("<I", elf, 28, 52)
+    struct.pack_into("<HH", elf, 42, phentsize, 2)
+    for i, (offset, base, filesz, memsz, flags) in enumerate(((0x100, 0x1000, 32, 128, 5), (0x140, 0x2000, 16, 96, 6))):
+        at = 52 + i * phentsize
+        struct.pack_into("<8I", elf, at, 1, offset, base, base, filesz, memsz, flags, 16)
+        elf[at + 32:at + phentsize] = b"X" * (phentsize - 32)
+    struct.pack_into("<II", elf, 0x100, 0x03E00008, 0)
+    elf[0x140:] = bytes(range(16))
+    return bytes(elf)
+
+
 def record(name, lba, size, directory=False):
     raw = name.encode("ascii")
     length = 33 + len(raw) + (1 - len(raw) % 2)

@@ -1,7 +1,7 @@
 """Start a new port: take a PS2 disc image (or boot ELF) you own and lay out a port folder outside this repository.
 
     python -I tools/new_port.py --iso D:\\games\\MyGame.iso --out D:\\ports\\mygame [--title "My Game"]
-    python -I tools/new_port.py --elf D:\\dump\\SLUS_123.45 --out D:\\ports\\mygame
+    python -I tools/new_port.py --elf D:\\dump\\BOOT.ELF --out D:\\ports\\mygame
 
 What it does (read-only on the disc image; nothing is written inside this repository):
   1. reads SYSTEM.CNF from the ISO9660 image and copies the boot ELF it names (BOOT2) to <out>/game/,
@@ -12,6 +12,7 @@ What it does (read-only on the disc image; nothing is written inside this reposi
      <out>/PORT_STEPS.md with the exact commands for the remaining steps.
 
 Game files stay in <out>, which must be outside this repository (game data must never be committed).
+Use --pnach FILE and optionally --pnach-section NAME to patch the boot ELF offline before analysis.
 Exit status: 0 done, 2 bad arguments or input, 3 output folder refused.
 """
 import argparse
@@ -37,26 +38,23 @@ class PortError(Exception):
         self.code = code
 
 
-@lru_cache(maxsize=1)
-def disc_toolkit():
-    # Reuse the extractor's isolated-mode package loader.
-    spec = importlib.util.spec_from_file_location("ps2fixer_iso_extract", HERE / "iso_extract.py")
+@lru_cache(maxsize=None)
+def load_tool(name):
+    # Isolated Python omits the script directory. Load only the requested sibling.
+    spec = importlib.util.spec_from_file_location(f"ps2fixer_{name}", HERE / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.disc_toolkit()
+    return module
 
 
-def _file_index(device):
-    files = {}
-    for entry in disc_toolkit().IsoFileSystem(device).list_files():
-        files.setdefault(entry.path.upper(), (entry.sector, entry.size))
-    return files
+def disc_toolkit():
+    return load_tool("iso_extract").disc_toolkit()
 
 
 def iso_files(iso):
     """Map each upper-case ISO path to its absolute (sector, size); layer 0 wins duplicates."""
     with disc_toolkit().open_disc_device(iso) as device:
-        return _file_index(device)
+        return load_tool("iso_extract").file_index(device)
 
 
 def read_iso_file(iso, entry):
@@ -65,19 +63,11 @@ def read_iso_file(iso, entry):
 
 
 def boot_path(system_cnf):
-    """'cdrom0:\\SLUS_123.45;1' -> 'SLUS_123.45' (an ISO path, '/' separated, upper case)."""
-    text = system_cnf.decode("ascii", "replace")
-    for line in text.splitlines():
-        key, _, value = line.partition("=")
-        if key.strip().upper() == "BOOT2":
-            value = value.strip()
-            if not value.lower().startswith("cdrom0:"):
-                raise PortError(f"SYSTEM.CNF BOOT2 is not on the disc: {value!r}")
-            path = value[len("cdrom0:"):].lstrip("\\/").split(";")[0].replace("\\", "/")
-            if not path or ".." in path.split("/"):
-                raise PortError(f"SYSTEM.CNF BOOT2 has no usable path: {value!r}")
-            return path.upper()
-    raise PortError("SYSTEM.CNF has no BOOT2 line (a PS1 disc, or not a game disc)")
+    """Return the upper-case ISO path of the boot ELF."""
+    try:
+        return load_tool("iso_extract").boot_path(system_cnf, strict=False)
+    except ValueError as error:
+        raise PortError(str(error)) from error
 
 
 def check_elf(data, name):
@@ -192,6 +182,20 @@ def write_steps(out, info, analyzer_used):
         "`docs/REGRESSION_TESTING.md` for the per-game values (GS options, IPU/MPEG/font profiles) and test workflow.",
         "",
     ]
+    if "pnach" in info:
+        summary = info["pnach"]
+        lines += ["## Applied PNACH patches", "",
+                  f"Original boot ELF `game/{info['elf']}.orig` has PCSX2 CRC `{info['elf_crc32']}` and SHA-1 "
+                  f"`{info['elf_orig_sha1']}`. The analyzer and recompiler use `game/{info['elf']}`.",
+                  "", *[f"- `{path}`" for path in info["pnach_files"]], "",
+                  ("Enabled sections include " + ", ".join(info["pnach_sections"]) + " and the top-level writes."
+                   if info["pnach_sections"] else "The top-level writes are enabled."),
+                  f"{summary['in_elf']} writes baked into the ELF, {summary['ram_only']} runtime-only writes.", ""]
+        if summary["cheats_ini"]:
+            lines += ["Copy `cheats.ini` next to the runner. The F2 cheat menu is opt-in "
+                      "(`-DPS2X_ENABLE_CHEAT_MENU=ON` or `build_all.ps1 -CheatMenu`). Enable the desired checkboxes in F2.", ""]
+        if summary["warnings"]:
+            lines += ["### Patch warnings", "", *[f"- {note}" for note in summary["warnings"]], ""]
     (out / "PORT_STEPS.md").write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -205,9 +209,18 @@ def main(argv=None):
     parser.add_argument("--analyzer", help="path to ps2_analyzer (default: build/ output, then PATH)")
     parser.add_argument("--no-analyzer", action="store_true", help="write the minimal recomp.toml only")
     parser.add_argument("--force", action="store_true", help="allow a non-empty output folder (files are replaced)")
+    parser.add_argument("--pnach", action="append", type=Path, help="local PNACH file to apply before analysis (repeatable)")
+    parser.add_argument("--pnach-section", action="append", help="enable a named PNACH section (repeatable)")
+    parser.add_argument("--pnach-cheats", action="store_true", help="also export all selected writes to cheats.ini")
     args = parser.parse_args(argv)
 
     try:
+        if (args.pnach_section or args.pnach_cheats) and not args.pnach:
+            raise PortError("--pnach-section and --pnach-cheats require --pnach")
+        files = [path.resolve() for path in args.pnach or ()]
+        for path in files:
+            if not path.is_file():
+                raise PortError(f"--pnach {path}: not a regular file")
         out = Path(args.out)
         if inside(out, ROOT):
             raise PortError(f"--out {out} is inside this repository; game files must stay outside it", 3)
@@ -216,32 +229,49 @@ def main(argv=None):
 
         iso = None
         disc_format = None
+        source_path = Path(args.iso or args.elf)
         if args.iso:
-            iso = Path(args.iso).resolve()
+            iso = source_path.resolve()
             if not iso.is_file():
                 raise PortError(f"--iso {args.iso}: no such file")
-            with disc_toolkit().open_disc_device(iso) as device:
-                disc_format = device.format_name
-                files = _file_index(device)
-                if "SYSTEM.CNF" not in files:
-                    raise PortError(f"{iso}: no SYSTEM.CNF in the root directory")
-                elf_path = boot_path(device.read_extent(*files["SYSTEM.CNF"]))
-                if elf_path not in files:
-                    raise PortError(f"{iso}: SYSTEM.CNF names {elf_path}, which is not on the disc")
-                elf_data = device.read_extent(*files[elf_path])
-            elf_name = Path(elf_path).name
+            elf_name, elf_data, disc_format = load_tool("iso_extract").read_disc_program(iso, bounded=bool(files))
         else:
-            source_elf = Path(args.elf)
-            if not source_elf.is_file():
+            if not source_path.is_file():
                 raise PortError(f"--elf {args.elf}: no such file")
-            elf_data = source_elf.read_bytes()
-            elf_name = source_elf.name
+            elf_data = load_tool("pnach").read_elf(source_path) if files else source_path.read_bytes()
+            elf_name = source_path.name
         entry = check_elf(elf_data, elf_name)
 
         analyzer = None if args.no_analyzer else find_analyzer(args.analyzer)
-        (out / "game").mkdir(parents=True, exist_ok=True)
         elf_out = out / "game" / elf_name
-        elf_out.write_bytes(elf_data)
+        patch_info = {}
+        if files:
+            tool = load_tool("pnach")
+            original = elf_data
+            applied = tool.apply_pnach_to_elf(original, files, args.pnach_section)
+            elf_data = applied.elf
+            entry = check_elf(elf_data, elf_name)
+            make_cheats = args.pnach_cheats or any(kind in tool.F2_DATA for kind in applied.locations)
+            cheats = (tool.render_cheats(applied.selection, applied.locations, applied.crc, all_writes=args.pnach_cheats)
+                      if make_cheats else None)
+            backup = elf_out.with_name(elf_name + ".orig")
+            tool.distinct_outputs([source_path, *files],
+                                  [backup, elf_out, out / "game.ini", out / "recomp.toml", out / "port.json",
+                                   out / "PORT_STEPS.md"] + ([out / "cheats.ini"] if make_cheats else []))
+            patch_info = dict(elf_crc32=f"{applied.crc:08X}", elf_orig_sha1=hashlib.sha1(original).hexdigest(),
+                              pnach_files=[str(path) for path in files], pnach_sections=args.pnach_section or [],
+                              pnach=dict(applied.summary, cheats_ini="cheats.ini" if make_cheats else None))
+            elf_out.parent.mkdir(parents=True, exist_ok=True)
+            tool.write_output(backup, original)
+            tool.write_output(elf_out, elf_data)
+            if make_cheats:
+                tool.write_output(out / "cheats.ini", cheats)
+                print(f"[new_port] wrote {out / 'cheats.ini'} for the opt-in F2 cheat menu")
+            for warning in applied.selection.warnings:
+                print(f"[new_port] warning: {warning}", file=sys.stderr)
+        else:
+            elf_out.parent.mkdir(parents=True, exist_ok=True)
+            elf_out.write_bytes(elf_data)
         serial = serial_of(elf_name)
         info = {
             "serial": serial,
@@ -253,6 +283,7 @@ def main(argv=None):
             "disc_format": disc_format,
             "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "created_by": "PS2Recomp-Fixer tools/new_port.py",
+            **patch_info,
         }
 
         toml = out / "recomp.toml"

@@ -374,3 +374,34 @@ for a path present only there. Both processors return absolute LBNs and expose t
 Loose-file mounts remain available through `cdRoot` when the image is absent. The six `disc-*` boundary tests
 cover sector data, malformed metadata, Unicode paths and a sparse DVD9 crossing 4 GiB. EE/IOP integration tests
 exercise the guest CDVD calls and media swaps.
+
+## 26. Phase 2C offline PNACH patches for new ports (G5, 2026-12-07)
+
+Run `python -I tools/pnach.py crc <disc-or-elf>` for the eight-digit PCSX2 ELF CRC. ISO, BIN, CUE, CSO and CHD
+use the BOOT2 program named in SYSTEM.CNF. `sections patch.pnach <disc-or-elf> --json` reports section metadata,
+supported lines, skipped codes, write destinations and filename CRC mismatches.
+
+```text
+python -I tools/new_port.py --disc disc.chd --out ../port --pnach local.pnach --pnach-section "Option"
+python -I tools/pnach.py apply boot.elf patched.elf --runtime-list writes.txt --section "Option" local.pnach
+python -I tools/pnach.py export-cheats local.pnach --elf boot.elf --out cheats.ini
+```
+
+Top-level lines always apply. Repeat the file and section options to combine local selections. The patcher writes
+file-backed loads, materialises executable BSS and creates executable loads for code outside the original loads.
+It resolves 16-bit E-code tests on constants set by the patch. A supported two-word conditional produces a base
+word and a sibling `toggles.txt` when a runtime list is requested. Applying the alternate word requires a runtime
+consumer. Other unresolved conditions are skipped with a warning.
+
+`new_port.py` saves `game/<elf>.orig` and feeds the patched ELF to the analyzer and recompiler. `port.json` records
+the original CRC, both SHA-1 hashes, local patch paths, selected sections and write counts. The BSS and cave counts
+refer to segments. Data writes, including non-executable BSS, automatically produce `cheats.ini`. Use
+`--pnach-cheats` to include all selected writes. Build with `-DPS2X_ENABLE_CHEAT_MENU=ON` and enable the desired
+checkboxes in F2. Doublewords become two little-endian u32 writes. Large checkboxes split at the runtime's
+64-write limit and the 512-entry limit includes headings. See [the F2 menu format](docs/CHEATS.md).
+
+Standalone `export-cheats` includes all named sections unless filtered with `--section`. Supplying `--elf` selects
+RAM/data writes and reports code that needs `apply`. Omit `--elf` or pass `--all` for all usable writes.
+Only `fetch <disc-or-elf> [--out DIR] [--json]` accesses HTTP. Its default directory is `./pnach_patches` when
+running outside the checkout. `PS2_PNACH_REPO` selects a mirror and `PS2_PNACH_TREE_URL` can supply its tree.
+Exit codes are 0 for success, 1 for a missing patch and 2 for an input or network error.
