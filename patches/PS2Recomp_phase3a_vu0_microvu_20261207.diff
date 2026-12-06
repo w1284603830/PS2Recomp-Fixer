@@ -1,0 +1,1001 @@
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index f1e0ce6..800357c 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -368,0 +369,2 @@ public:
++    using Vu0MicroCallback = std::function<void(R5900Context *ctx, uint32_t startPC)>;
++    void setVu0MicroCallback(Vu0MicroCallback cb) { m_vu0MicroCallback = std::move(cb); }
+@@ -508,0 +511 @@ private:
++    Vu0MicroCallback m_vu0MicroCallback;
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index fa6593d..a75ddaa 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -309,0 +310,6 @@ public:
++    // Both external arrays must stay alive until detached. Transfers preserve code and data.
++    void attachExternalVu0Memory(uint8_t *code, uint8_t *data);
++    void detachExternalVu0Memory();
++    void attachExternalVu1Memory(uint8_t *code, uint8_t *data);
++    void detachExternalVu1Memory();
++
+@@ -443,0 +450,2 @@ public:
++    Vu1MscalCallback m_builtinVu1Mscal;
++    Vu1MscntCallback m_builtinVu1Mscnt;
+@@ -444,0 +453,2 @@ public:
++    bool m_ownsVu0Memory = true;
++    bool m_ownsVu1Memory = true;
+@@ -448,0 +459,2 @@ public:
++    uint32_t m_vif0MpgOffset = 0;
++    uint32_t m_vif0MpgRemaining = 0;
+diff --git a/ps2xRuntime/include/runtime/ps2_vu_backend.h b/ps2xRuntime/include/runtime/ps2_vu_backend.h
+new file mode 100644
+index 0000000..88b5677
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_vu_backend.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++class PS2Memory;
++class PS2Runtime;
++
++// Install on the EE executor after memory initialization. True when either unit uses kzvu.
++bool dodKzvuInstall(PS2Runtime &runtime, const char *mode);
++void dodKzvuUninstall(PS2Runtime &runtime);
++
++namespace dodkzvu
++{
++    // Called before replacing runtime memory or destroying its owner. No copy or allocation is needed.
++    void releaseForMemoryReset(PS2Memory &memory) noexcept;
++}
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 966ea87..96d7d6d 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,0 +2 @@
++#include "runtime/ps2_vu_backend.h"
+@@ -9,0 +11 @@
++#include <memory>
+@@ -908 +910 @@ PS2Memory::~PS2Memory()
+-    if (m_vu1Code)
++    if (m_ownsVu0Memory)
+@@ -910,2 +912,2 @@ PS2Memory::~PS2Memory()
+-        delete[] m_vu1Code;
+-        m_vu1Code = nullptr;
++        delete[] m_vu0Code;
++        delete[] m_vu0Data;
+@@ -913 +915 @@ PS2Memory::~PS2Memory()
+-    if (m_vu1Data)
++    if (m_ownsVu1Memory)
+@@ -914,0 +917 @@ PS2Memory::~PS2Memory()
++        delete[] m_vu1Code;
+@@ -916 +918,0 @@ PS2Memory::~PS2Memory()
+-        m_vu1Data = nullptr;
+@@ -918 +920,2 @@ PS2Memory::~PS2Memory()
+-    if (m_vu0Code)
++
++    if (iop_ram)
+@@ -920,2 +923,2 @@ PS2Memory::~PS2Memory()
+-        delete[] m_vu0Code;
+-        m_vu0Code = nullptr;
++        delete[] iop_ram;
++        iop_ram = nullptr;
+@@ -923 +926,5 @@ PS2Memory::~PS2Memory()
+-    if (m_vu0Data)
++}
++
++namespace
++{
++    void attachVuMemory(uint8_t *&current, uint8_t *external, size_t size, bool owned)
+@@ -925,2 +932,7 @@ PS2Memory::~PS2Memory()
+-        delete[] m_vu0Data;
+-        m_vu0Data = nullptr;
++        if (current == external)
++            return;
++        if (current)
++            std::memcpy(external, current, size);
++        if (owned)
++            delete[] current;
++        current = external;
+@@ -929 +941 @@ PS2Memory::~PS2Memory()
+-    if (iop_ram)
++    void detachVuMemory(uint8_t *&code, size_t codeSize, uint8_t *&data, size_t dataSize)
+@@ -931,2 +943,9 @@ PS2Memory::~PS2Memory()
+-        delete[] iop_ram;
+-        iop_ram = nullptr;
++        // Stage both allocations before publishing either pointer.
++        auto newCode = std::make_unique<uint8_t[]>(codeSize);
++        auto newData = std::make_unique<uint8_t[]>(dataSize);
++        if (code)
++            std::memcpy(newCode.get(), code, codeSize);
++        if (data)
++            std::memcpy(newData.get(), data, dataSize);
++        code = newCode.release();
++        data = newData.release();
+@@ -935,0 +955,42 @@ PS2Memory::~PS2Memory()
++void PS2Memory::attachExternalVu0Memory(uint8_t *code, uint8_t *data)
++{
++    if (!code || !data)
++        throw std::invalid_argument("VU0 requires both external code and data buffers");
++    if (code == data || code == m_vu0Data || data == m_vu0Code)
++        throw std::invalid_argument("VU0 code and data buffers must be separate");
++    attachVuMemory(m_vu0Code, code, PS2_VU0_CODE_SIZE, m_ownsVu0Memory);
++    attachVuMemory(m_vu0Data, data, PS2_VU0_DATA_SIZE, m_ownsVu0Memory);
++    m_ownsVu0Memory = false;
++    markVU0CodeModified();
++}
++
++void PS2Memory::detachExternalVu0Memory()
++{
++    if (m_ownsVu0Memory)
++        return;
++    detachVuMemory(m_vu0Code, PS2_VU0_CODE_SIZE, m_vu0Data, PS2_VU0_DATA_SIZE);
++    m_ownsVu0Memory = true;
++    markVU0CodeModified();
++}
++
++void PS2Memory::attachExternalVu1Memory(uint8_t *code, uint8_t *data)
++{
++    if (!code || !data)
++        throw std::invalid_argument("VU1 requires both external code and data buffers");
++    if (code == data || code == m_vu1Data || data == m_vu1Code)
++        throw std::invalid_argument("VU1 code and data buffers must be separate");
++    attachVuMemory(m_vu1Code, code, PS2_VU1_CODE_SIZE, m_ownsVu1Memory);
++    attachVuMemory(m_vu1Data, data, PS2_VU1_DATA_SIZE, m_ownsVu1Memory);
++    m_ownsVu1Memory = false;
++    markVU1CodeModified();
++}
++
++void PS2Memory::detachExternalVu1Memory()
++{
++    if (m_ownsVu1Memory)
++        return;
++    detachVuMemory(m_vu1Code, PS2_VU1_CODE_SIZE, m_vu1Data, PS2_VU1_DATA_SIZE);
++    m_ownsVu1Memory = true;
++    markVU1CodeModified();
++}
++
+@@ -937,0 +999 @@ bool PS2Memory::initialize(size_t ramSize)
++    dodkzvu::releaseForMemoryReset(*this);
+@@ -944,4 +1006,11 @@ bool PS2Memory::initialize(size_t ramSize)
+-        delete[] m_vu0Code;
+-        delete[] m_vu0Data;
+-        delete[] m_vu1Code;
+-        delete[] m_vu1Data;
++        if (m_ownsVu0Memory)
++        {
++            delete[] m_vu0Code;
++            delete[] m_vu0Data;
++        }
++        if (m_ownsVu1Memory)
++        {
++            delete[] m_vu1Code;
++            delete[] m_vu1Data;
++        }
++        m_ownsVu0Memory = m_ownsVu1Memory = true;
+@@ -959,0 +1029 @@ bool PS2Memory::initialize(size_t ramSize)
++    m_vif0MpgRemaining = 0;
+@@ -2076,0 +2147,3 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
++    if (address == 0x10003810u && (value & 1u)) // VIF0_FBRST.RST abandons an incomplete MPG.
++        m_vif0MpgRemaining = 0;
++
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 23c48c1..f1ae9bd 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,0 +2 @@
++#include "runtime/ps2_vu_backend.h"
+@@ -696,0 +698 @@ PS2Runtime::~PS2Runtime()
++    dodkzvu::releaseForMemoryReset(m_memory);
+@@ -915,38 +917,40 @@ bool PS2Runtime::syncCoreSubsystems()
+-    m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+-                                 {
+-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+-                                     if (!cpuContext)
+-                                     {
+-                                         cpuContext = &m_cpuContext;
+-                                     }
+-                                     m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+-                                     m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+-                                     m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+-                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                   m_gs, &m_memory, startPC, top, itop, 65536);
+-                                     dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCAL", startPC);
+-                                     cpuContext->vu0_vpu_stat =
+-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
+-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+-    m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+-                                 {
+-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+-                                     if (!cpuContext)
+-                                     {
+-                                         cpuContext = &m_cpuContext;
+-                                     }
+-                                     m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+-                                     m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+-                                     m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+-                                                  m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                  m_gs, &m_memory, top, itop, 65536);
+-                                     dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCNT", m_vu1.state().pc);
+-                                     cpuContext->vu0_vpu_stat =
+-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
+-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
++    m_memory.m_builtinVu1Mscal = [this](uint32_t startPC, uint32_t top, uint32_t itop)
++    {
++        R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
++        if (!cpuContext)
++        {
++            cpuContext = &m_cpuContext;
++        }
++        m_vu1.state().dBitEnabled =
++            (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
++        m_vu1.state().tBitEnabled =
++            (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++        m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                      m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                      m_gs, &m_memory, startPC, top, itop, 65536);
++        dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCAL", startPC);
++        cpuContext->vu0_vpu_stat =
++            (cpuContext->vu0_vpu_stat & ~0x0600u) |
++            (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
++            (m_vu1.state().stoppedByT ? 0x0400u : 0u);
++    };
++    m_memory.m_builtinVu1Mscnt = [this](uint32_t top, uint32_t itop)
++    {
++        R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
++        if (!cpuContext)
++        {
++            cpuContext = &m_cpuContext;
++        }
++        m_vu1.state().dBitEnabled =
++            (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
++        m_vu1.state().tBitEnabled =
++            (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++        m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                     m_gs, &m_memory, top, itop, 65536);
++        dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCNT", m_vu1.state().pc);
++        cpuContext->vu0_vpu_stat =
++            (cpuContext->vu0_vpu_stat & ~0x0600u) |
++            (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
++            (m_vu1.state().stoppedByT ? 0x0400u : 0u);
++    };
+@@ -2042 +2046 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+-    if (!vu0Code || !vu0Data || startPC + 8u > PS2_VU0_CODE_SIZE)
++    if (!ctx || !vu0Code || !vu0Data || uint64_t{startPC} + 8u > PS2_VU0_CODE_SIZE)
+@@ -2047,0 +2052,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
++    if (m_vu0MicroCallback)
++    {
++        m_vu0MicroCallback(ctx, startPC);
++        return;
++    }
++
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 0f4834b..9d1f5b3 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -4,0 +5 @@
++#include <algorithm>
+@@ -319 +320 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
+-    while (pos + 4 <= sizeBytes)
++    while (pos < sizeBytes)
+@@ -320,0 +322,19 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
++        if (m_vif0MpgRemaining)
++        {
++            // MPG can cross both a FIFO/DMA fragment and the end of VU0 micro memory.
++            const uint32_t count = std::min(m_vif0MpgRemaining, sizeBytes - pos);
++            const uint32_t first = std::min(count, PS2_VU0_CODE_SIZE - m_vif0MpgOffset);
++            if (m_vu0Code)
++            {
++                std::memcpy(m_vu0Code + m_vif0MpgOffset, data + pos, first);
++                if (count > first)
++                    std::memcpy(m_vu0Code, data + pos + first, count - first);
++                markVU0CodeModified();
++            }
++            m_vif0MpgOffset = (m_vif0MpgOffset + count) % PS2_VU0_CODE_SIZE;
++            m_vif0MpgRemaining -= count;
++            pos += count;
++            continue;
++        }
++        if (sizeBytes - pos < sizeof(uint32_t))
++            break;
+@@ -390,19 +410,2 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
+-            const uint32_t destAddr = static_cast<uint32_t>(imm & 0x1FFu) * 8u;
+-            const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
+-            const uint32_t mpgBytes = instructionCount * 8u;
+-            uint32_t copyBytes = 0u;
+-            if (m_vu0Code && destAddr < PS2_VU0_CODE_SIZE && mpgBytes > 0u)
+-            {
+-                copyBytes = mpgBytes;
+-                if (destAddr + copyBytes > PS2_VU0_CODE_SIZE)
+-                    copyBytes = PS2_VU0_CODE_SIZE - destAddr;
+-                if (pos + copyBytes <= sizeBytes)
+-                {
+-                    std::memcpy(m_vu0Code + destAddr, data + pos, copyBytes);
+-                    markVU0CodeModified();
+-                }
+-            }
+-
+-            pos += mpgBytes;
+-            if (pos > sizeBytes)
+-                break;
++            m_vif0MpgOffset = (imm * 8u) % PS2_VU0_CODE_SIZE;
++            m_vif0MpgRemaining = (num ? num : 256u) * 8u;
+@@ -696,2 +699,3 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+-            if (m_vu1MscalCallback)
+-                m_vu1MscalCallback(startPC, runTop, runItop);
++            const auto &run = m_vu1MscalCallback ? m_vu1MscalCallback : m_builtinVu1Mscal;
++            if (run)
++                run(startPC, runTop, runItop);
+@@ -714,2 +718,3 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+-            if (m_vu1MscntCallback)
+-                m_vu1MscntCallback(runTop, runItop);
++            const auto &run = m_vu1MscntCallback ? m_vu1MscntCallback : m_builtinVu1Mscnt;
++            if (run)
++                run(runTop, runItop);
+diff --git a/ps2xRuntime/src/lib/vu/dod_kzvu.cpp b/ps2xRuntime/src/lib/vu/dod_kzvu.cpp
+index 7a55bb4..12a8aff 100644
+--- a/ps2xRuntime/src/lib/vu/dod_kzvu.cpp
++++ b/ps2xRuntime/src/lib/vu/dod_kzvu.cpp
+@@ -1,11 +1,2 @@
+-// [DoD] PCSX2's VU1 (microVU recompiler) as the VU1 of this port, through kzvu (KillzoneRecomp's ext/kzvu, GPL-3.0+,
+-// built from PCSX2 646df006a4 into build/kzvu/Release/kzvu.lib). It replaces PS2Recomp's VU1Interpreter, which ran
+-// MSCAL programs with a 65536-cycle budget and took most of the game thread in KillzoneRecomp's measurements; kzvu's
+-// own test compares the two (0 differences in 1776 checks here).
+-//
+-// Wiring (no header that generated code includes is touched): VU1 code/data memory become kzvu's buffers, MSCAL/MSCNT
+-// from VIF1 run kzvu to the program's E bit, XGKICK packets go to the GIF as PATH1. All of it on the game thread.
+-// Settings use the normal shared baseline: VU1 and VU0 clamp mode 1 (normal), IbitHack off, mVU flag hack on.
+-// The two clamp modes are independent PS2_VU1_CLAMP / PS2_VU0_CLAMP settings (0..3, each defaults to 1), so a
+-// port whose game needs PCSX2's stronger per-game clamp (its GameIndex entry) selects it in its own runner
+-// environment instead of changing the shared default.
++// Synchronous EE adapter for PCSX2 microVU and the PCSX2 VU interpreters.
++#include "runtime/ps2_vu_backend.h"
+@@ -18,0 +10 @@
++#include <iostream>
+@@ -19,0 +12 @@
++#include <string_view>
+@@ -27 +20,2 @@ namespace dodkzvu
+-        constexpr uint32_t kBudget = 1u << 24; // run programs to their E bit (VIF1 is synchronous here)
++        uint64_t g_vu0CodeGeneration = ~0ull;
++        constexpr uint32_t kBudget = 1u << 24; // synchronous VCALLMS / MSCAL cycle budget
+@@ -43,0 +38,45 @@ namespace dodkzvu
++        std::string_view vu0BackendFromEnvironment(std::string_view vu1Mode)
++        {
++            const std::string_view fallback = vu1Mode == "builtin" ? "builtin" : "microvu";
++            const char *value = std::getenv("PS2_VU0_BACKEND");
++            if (!value || !*value)
++                return fallback;
++            const std::string_view mode(value);
++            if (mode == "microvu" || mode == "interp" || mode == "builtin")
++                return mode;
++            std::cerr << "[vu] invalid PS2_VU0_BACKEND='" << mode
++                      << "' (expected microvu, interp or builtin); using " << fallback << '\n';
++            return fallback;
++        }
++
++        void executeVu0(R5900Context *ctx, uint32_t startPC)
++        {
++            const uint64_t generation = g_runtime->memory().getVU0CodeGeneration();
++            if (generation != g_vu0CodeGeneration)
++            {
++                kzvu0MicroWritten(0, kKzvu0CodeSize);
++                g_vu0CodeGeneration = generation;
++            }
++
++            alignas(16) uint32_t vf[32][4], acc[4], r[4];
++            uint32_t iBits, qBits;
++            std::memcpy(vf, ctx->vu0_vf, sizeof(vf));
++            std::memcpy(acc, &ctx->vu0_acc, sizeof(acc));
++            std::memcpy(r, &ctx->vu0_r, sizeof(r));
++            std::memcpy(&iBits, &ctx->vu0_i, sizeof(iBits));
++            std::memcpy(&qBits, &ctx->vu0_q, sizeof(qBits));
++            const Kzvu0Host host{vf, ctx->vi, acc, &ctx->vu0_status, &ctx->vu0_mac_flags,
++                                 &ctx->vu0_clip_flags, &ctx->vu0_clip_flags2, r, &iBits, &qBits};
++            kzvu0SetItop(ctx->vu0_itop);
++            const Kzvu0CallOut out = kzvu0Call(host, startPC, kBudget, ctx->vu0_fbrst);
++            std::memcpy(ctx->vu0_vf, vf, sizeof(vf));
++            std::memcpy(&ctx->vu0_acc, acc, sizeof(acc));
++            std::memcpy(&ctx->vu0_r, r, sizeof(r));
++            std::memcpy(&ctx->vu0_i, &iBits, sizeof(iBits));
++            std::memcpy(&ctx->vu0_q, &qBits, sizeof(qBits));
++            ctx->vu0_pc = out.tpc;
++            ctx->vu0_tpc = out.tpc;
++            ctx->vu0_vpu_stat = (ctx->vu0_vpu_stat & 0xFF00u) | (out.vpuStat & 0xFFu);
++            ctx->vu0_vpu_stat2 = 0;
++        }
++
+@@ -46 +85,2 @@ namespace dodkzvu
+-            g_runtime->memory().submitGifPacket(GifPathId::Path1, packet, bytes);
++            if (g_runtime)
++                g_runtime->memory().submitGifPacket(GifPathId::Path1, packet, bytes);
+@@ -74,0 +115,26 @@ namespace dodkzvu
++
++    void releaseForMemoryReset(PS2Memory &memory) noexcept
++    {
++        if (g_runtime && &g_runtime->memory() == &memory)
++        {
++            g_runtime->setVu0MicroCallback({});
++            memory.setVu1MscalCallback({});
++            memory.setVu1MscntCallback({});
++            g_runtime = nullptr;
++            g_codeGeneration = g_vu0CodeGeneration = ~0ull;
++        }
++    }
++}
++
++void dodKzvuUninstall(PS2Runtime &runtime)
++{
++    using namespace dodkzvu;
++    PS2Memory &memory = runtime.memory();
++    memory.detachExternalVu0Memory();
++    memory.detachExternalVu1Memory();
++    runtime.setVu0MicroCallback({});
++    memory.setVu1MscalCallback({});
++    memory.setVu1MscntCallback({});
++    if (g_runtime == &runtime)
++        g_runtime = nullptr;
++    g_codeGeneration = g_vu0CodeGeneration = ~0ull;
+@@ -77,2 +142,0 @@ namespace dodkzvu
+-// Called by the runner after PS2Runtime::initialize() and before the game starts. mode: "microvu" (default),
+-// "interp" (PCSX2's VU interpreter), "builtin" (keep PS2Recomp's VU1Interpreter).
+@@ -82 +146,2 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-    const std::string m = mode ? mode : "microvu";
++    const std::string_view vu1Mode = mode ? mode : "microvu";
++    const std::string_view vu0Mode = vu0BackendFromEnvironment(vu1Mode);
+@@ -85 +150 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-    if (m == "builtin")
++    if (vu1Mode == "builtin" && vu0Mode == "builtin")
+@@ -87 +152,2 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-        std::fprintf(stderr, "[vu1] PS2Recomp VU1 interpreter (vu1=builtin)\n");
++        dodKzvuUninstall(runtime);
++        std::fprintf(stderr, "[vu] VU1=builtin VU0=builtin (PS2Recomp interpreters)\n");
+@@ -89,0 +156,5 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
++
++    // kzvu owns one pair of VUs per process. Preserve a previous runtime's memory before reusing it.
++    if (g_runtime && g_runtime != &runtime)
++        dodKzvuUninstall(*g_runtime);
++    const bool newSession = !g_runtime && kzvuIsInit();
+@@ -91 +162,2 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-    config.useJit = m != "interp";
++    config.useJit = vu1Mode != "interp";
++    config.vu0UseJit = vu0Mode != "interp";
+@@ -93 +165 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-    config.vu0ClampMode = vu0Clamp; // never inherit VU1's stronger per-game clamp mode
++    config.vu0ClampMode = vu0Clamp;
+@@ -100 +172,2 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-        std::fprintf(stderr, "[vu1] kzvu failed to start (%s); keeping the PS2Recomp interpreter\n", error.c_str());
++        dodKzvuUninstall(runtime);
++        std::fprintf(stderr, "[vu] kzvu initialization failed (%s); using builtin VU1 and VU0\n", error.c_str());
+@@ -102,0 +176,2 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
++    if (newSession)
++        kzvuReset();
+@@ -105,18 +180,36 @@ bool dodKzvuInstall(PS2Runtime &runtime, const char *mode)
+-    // VU1 memory becomes kzvu's (it holds whatever was there; nothing has run yet). The runtime's own buffers are not
+-    // freed: the process ends with _Exit.
+-    std::memcpy(kzvuCodeMem(), memory.getVU1Code(), kKzvuCodeSize);
+-    std::memcpy(kzvuDataMem(), memory.getVU1Data(), kKzvuDataSize);
+-    memory.m_vu1Code = kzvuCodeMem();
+-    memory.m_vu1Data = kzvuDataMem();
+-    memory.setVu1MscalCallback([](uint32_t startPC, uint32_t top, uint32_t itop)
+-                               {
+-                                   prepare(top, itop);
+-                                   kzvuExecute(startPC, kBudget);
+-                                   finish(); });
+-    memory.setVu1MscntCallback([](uint32_t top, uint32_t itop)
+-                               {
+-                                   prepare(top, itop);
+-                                   kzvuExecute(0xFFFFFFFFu, kBudget);
+-                                   finish(); });
+-    std::fprintf(stderr, "[vu1] %s (kzvu, PCSX2 646df006a4), clamp %d; VU0 clamp %d\n",
+-                 config.useJit ? "microVU recompiler" : "PCSX2 VU interpreter", vu1Clamp, vu0Clamp);
++    if (vu1Mode == "builtin")
++    {
++        memory.detachExternalVu1Memory();
++        memory.setVu1MscalCallback({});
++        memory.setVu1MscntCallback({});
++    }
++    else
++    {
++        memory.attachExternalVu1Memory(kzvuCodeMem(), kzvuDataMem());
++        g_codeGeneration = ~0ull;
++        memory.setVu1MscalCallback([](uint32_t startPC, uint32_t top, uint32_t itop)
++        {
++            prepare(top, itop);
++            kzvuExecute(startPC, kBudget);
++            finish();
++        });
++        memory.setVu1MscntCallback([](uint32_t top, uint32_t itop)
++        {
++            prepare(top, itop);
++            kzvuExecute(0xFFFFFFFFu, kBudget);
++            finish();
++        });
++    }
++    if (vu0Mode == "builtin")
++    {
++        memory.detachExternalVu0Memory();
++        runtime.setVu0MicroCallback({});
++    }
++    else
++    {
++        memory.attachExternalVu0Memory(kzvu0CodeMem(), kzvu0DataMem());
++        g_vu0CodeGeneration = ~0ull;
++        runtime.setVu0MicroCallback(executeVu0);
++    }
++    std::fprintf(stderr, "[vu] VU1=%s (clamp %d) VU0=%s (clamp %d)\n",
++                 vu1Mode.data(), vu1Clamp, vu0Mode.data(), vu0Clamp);
+diff --git a/ps2xTest/CMakeLists.txt b/ps2xTest/CMakeLists.txt
+index 0581648..3928609 100644
+--- a/ps2xTest/CMakeLists.txt
++++ b/ps2xTest/CMakeLists.txt
+@@ -44,0 +45 @@ target_include_directories(ps2_test_lib PRIVATE
++    "${DOD_KZVU_DIR}/include"
+diff --git a/ps2xTest/src/ps2_vu_tests.cpp b/ps2xTest/src/ps2_vu_tests.cpp
+index b96befe..31de99b 100644
+--- a/ps2xTest/src/ps2_vu_tests.cpp
++++ b/ps2xTest/src/ps2_vu_tests.cpp
+@@ -2,0 +3,2 @@
++#include "runtime/ps2_vu_backend.h"
++#include "kzvu.h"
+@@ -6,0 +9,6 @@
++#include <array>
++#include <cstdlib>
++#include <initializer_list>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
+@@ -77,0 +86,86 @@ namespace
++
++    // VU instructions are lower/upper 32-bit pairs, addressed in bytes by VCALLMS.
++    constexpr uint32_t upperNop = 0x2ffu, lowerNop = 0x8000033cu, endBit = 1u << 30;
++    struct Pair
++    {
++        uint32_t lower = lowerNop;
++        uint32_t upper = upperNop;
++    };
++
++    constexpr uint32_t lower(uint32_t op, uint32_t ft, uint32_t fs, int offset, uint32_t mask = 0)
++    {
++        return (op << 25) | (mask << 21) | (ft << 16) | (fs << 11) | (offset & 0x7ffu);
++    }
++
++    constexpr uint32_t special(uint32_t op, uint32_t ft, uint32_t fs, uint32_t mask = 0)
++    {
++        return lower(0x40, ft, fs, ((op >> 2) << 6) | 0x3c | (op & 3u), mask);
++    }
++
++    constexpr uint32_t iaddiu(uint32_t it, uint32_t is, uint32_t imm)
++    {
++        return lower(0x08, it, is, imm, (imm >> 11) & 15u);
++    }
++
++    void upload(PS2Memory &memory, uint32_t address, std::initializer_list<Pair> code)
++    {
++        for (Pair pair : code)
++        {
++            memory.write64(address, uint64_t{pair.upper} << 32 | pair.lower);
++            address += 8;
++        }
++    }
++
++    struct ScopedEnv
++    {
++        const char *name;
++        std::optional<std::string> saved;
++        ScopedEnv(const char *key, const char *value) : name(key)
++        {
++            if (const char *old = std::getenv(key))
++                saved = old;
++            set(value);
++        }
++        void set(const char *value)
++        {
++#ifdef _WIN32
++            _putenv_s(name, value ? value : "");
++#else
++            if (value)
++                setenv(name, value, 1);
++            else
++                unsetenv(name);
++#endif
++        }
++        ~ScopedEnv() { set(saved ? saved->c_str() : nullptr); }
++    };
++
++    std::unique_ptr<PS2Runtime> backendRuntime()
++    {
++        auto runtime = std::make_unique<PS2Runtime>();
++        if (!runtime->memory().initialize() || !runtime->syncCoreSubsystems())
++            throw std::runtime_error("cannot initialize the VU test runtime");
++        return runtime;
++    }
++
++    void callVu0(PS2Runtime &runtime, R5900Context &ctx, uint32_t pc = 0)
++    {
++        runtime.vu0StartMicroProgram(runtime.memory().getRDRAM(), &ctx, pc);
++    }
++
++    void vif1Command(PS2Memory &memory, uint32_t command)
++    {
++        memory.processVIF1Data(reinterpret_cast<const uint8_t *>(&command), sizeof(command));
++    }
++
++    uint32_t nextRandom(uint32_t bits)
++    {
++        const uint32_t feedback = ((bits >> 4) ^ (bits >> 22)) & 1u;
++        return 0x3f800000u | (((bits << 1) | feedback) & 0x7fffffu);
++    }
++
++    bool fourLanesEqual(const __m128 &value, uint32_t bits)
++    {
++        const uint32_t expected[] = {bits, bits, bits, bits};
++        return std::memcmp(&value, expected, sizeof(expected)) == 0;
++    }
+@@ -81,0 +176,361 @@ void register_ps2_vu_tests()
++    MiniTest::Case("PS2VU0Backend", [](TestCase &tc)
++    {
++        tc.Run("FMAC registers and wrapped LQ SQ match all three backends", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            PS2Memory &mem = runtime->memory();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            constexpr uint32_t mulAcc = (15u << 21) | (5u << 16) | (1u << 11) | 0x2beu; // MULA vf1, vf5
++            constexpr uint32_t add = (15u << 21) | (5u << 16) | (1u << 11) | (3u << 6) | 0x28u;
++            upload(mem, PS2_VU0_CODE_BASE, {
++                {lower(0, 1, 0, 0x100, 15)},                    // LQ vf1 from qword 0
++                {iaddiu(4, 0, 0x1ff), mulAcc}, {lowerNop, add}, // vf3 = vf1 + vf5
++                {lower(1, 4, 3, 0, 15)},                        // SQ vf3 to qword 0xff
++                {lowerNop, upperNop | endBit}, {}});
++            const float input[] = {1, 2, 3, 4}, sum[] = {11, 22, 33, 44}, product[] = {10, 40, 90, 160};
++            R5900Context reference{};
++            std::array<uint8_t, PS2_VU0_DATA_SIZE> referenceData{};
++            for (const char *mode : {"builtin", "interp", "microvu"})
++            {
++                backend.set(mode);
++                dodKzvuInstall(*runtime, "builtin");
++                std::memset(mem.getVU0Data(), 0x5a, PS2_VU0_DATA_SIZE);
++                std::memcpy(mem.getVU0Data(), input, sizeof(input));
++                R5900Context ctx{};
++                ctx.vu0_vf[5] = _mm_setr_ps(10, 20, 30, 40);
++                callVu0(*runtime, ctx, 7); // unaligned start is rounded down
++                t.IsTrue(!std::memcmp(&ctx.vu0_acc, product, 16) && !std::memcmp(&ctx.vu0_vf[3], sum, 16) &&
++                         !std::memcmp(mem.getVU0Data() + 0xff0, sum, 16) && ctx.vi[4] == 0x1ff, mode);
++                if (std::string_view(mode) == "builtin")
++                {
++                    reference = ctx;
++                    std::memcpy(referenceData.data(), mem.getVU0Data(), referenceData.size());
++                }
++                else
++                {
++                    t.IsTrue(!std::memcmp(reference.vu0_vf, ctx.vu0_vf, sizeof(ctx.vu0_vf)) &&
++                             !std::memcmp(reference.vi, ctx.vi, sizeof(ctx.vi)) &&
++                             !std::memcmp(&reference.vu0_acc, &ctx.vu0_acc, 16) &&
++                             !std::memcmp(referenceData.data(), mem.getVU0Data(), referenceData.size()), mode);
++                }
++            }
++        });
++
++        tc.Run("EE stores and split wrapping VIF0 MPG replace compiled code", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            ScopedEnv backend("PS2_VU0_BACKEND", "microvu");
++            dodKzvuInstall(*runtime, "builtin");
++            PS2Memory &mem = runtime->memory();
++            R5900Context ctx{};
++            const uint32_t base = PS2_VU0_CODE_BASE, end = upperNop | endBit;
++            upload(mem, base, {{iaddiu(1, 0, 1), end}, {}});
++            callVu0(*runtime, ctx);
++            t.Equals(ctx.vi[1], 1, "initial compiled pair");
++            mem.write32(base, iaddiu(1, 0, 2));
++            callVu0(*runtime, ctx);
++            t.Equals(ctx.vi[1], 2, "32-bit store invalidates it");
++            upload(mem, base, {{iaddiu(1, 0, 3), end}});
++            callVu0(*runtime, ctx);
++            t.Equals(ctx.vi[1], 3, "64-bit store invalidates it");
++            const uint64_t generation = mem.getVU0CodeGeneration();
++            mem.write8(base, 4);
++            mem.write16(base, 5);
++            mem.write128(base, _mm_setr_epi32(iaddiu(1, 0, 6), end, lowerNop, upperNop));
++            t.Equals(mem.getVU0CodeGeneration(), generation + 3, "8/16/128-bit stores also invalidate");
++            callVu0(*runtime, ctx);
++            t.Equals(ctx.vi[1], 6, "quadword store");
++            // Three pairs, starting at 0xff8. The FIFO boundary also splits the pair at 0.
++            mem.write128(0x10004000u, _mm_setr_epi32(0x4a0301ff, iaddiu(2, 0, 19), upperNop, iaddiu(1, 0, 7)));
++            t.Equals(mem.getVU0CodeGeneration(), generation + 4, "first MPG fragment invalidates");
++            mem.write128(0x10004000u, _mm_setr_epi32(end, lowerNop, upperNop, 0));
++            t.Equals(mem.getVU0CodeGeneration(), generation + 5, "second MPG fragment invalidates");
++            callVu0(*runtime, ctx);
++            t.Equals(ctx.vi[1], 7, "wrapped program at the same PC replaces the JIT entry");
++            t.Equals(mem.read32(base + 0xff8), iaddiu(2, 0, 19), "last code pair also uploaded");
++
++            std::array<uint32_t, 513> full{};
++            full.fill(0xa55a5aa5u);
++            full[0] = 0x4a00ffffu; // NUM=0: 256 pairs, destination masked to pair 511
++            mem.processVIF0Data(reinterpret_cast<const uint8_t *>(full.data()), sizeof(full));
++            t.IsTrue(!std::memcmp(mem.getVU0Code(), full.data() + 3, 2040), "256-pair wrap length");
++            t.Equals(mem.read32(base + 2040), 0u, "MPG stops at requested length");
++            mem.write128(0x10004000u, _mm_setr_epi32(0x4a020000, 1, 2, 3));
++            mem.write32(0x10003810u, 1); // RST abandons the unfinished fourth word
++            mem.write128(0x10004000u, _mm_setr_epi32(0x4a010000, iaddiu(1, 0, 8), end, 0));
++            t.Equals(mem.read32(base), iaddiu(1, 0, 8), "first command after RST is decoded");
++        });
++
++        tc.Run("Long loop and M pause finish at the E delay slot", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            // 5000 loop bodies, at least 4 pairs each. Separate the VI decrement from the branch.
++            upload(runtime->memory(), PS2_VU0_CODE_BASE, {
++                {lower(0x40, 1, 1, (31u << 6) | 0x32)}, {}, // IADDI vi1,vi1,-1
++                {lower(0x29, 1, 0, -3)}, {},                // IBNE, delay slot
++                {iaddiu(2, 0, 11), upperNop | (1u << 29)},  // M pause
++                {iaddiu(3, 0, 12), upperNop | endBit}, {iaddiu(4, 0, 13)}});
++            for (const char *mode : {"microvu", "interp"})
++            {
++                backend.set(mode);
++                dodKzvuInstall(*runtime, "builtin");
++                R5900Context ctx{};
++                ctx.vi[1] = 5000;
++                const uint64_t before = kzvu0Cycles();
++                callVu0(*runtime, ctx);
++                t.IsTrue(kzvu0Cycles() - before > 4096 && ctx.vi[1] == 0 &&
++                         ctx.vi[2] == 11 && ctx.vi[3] == 12 && ctx.vi[4] == 13 &&
++                         ctx.vu0_tpc == 56 && !(ctx.vu0_vpu_stat & 1u), mode);
++            }
++        });
++
++        tc.Run("D and T stops preserve VU1 status and resume PC", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            for (const char *mode : {"microvu", "interp"})
++            {
++                backend.set(mode);
++                dodKzvuInstall(*runtime, "microvu");
++                for (bool dBit : {true, false})
++                {
++                    upload(runtime->memory(), PS2_VU0_CODE_BASE, {
++                        {}, {iaddiu(1, 0, 1), upperNop | (1u << (dBit ? 28 : 27))},
++                        {iaddiu(2, 0, 2), upperNop | endBit}, {}});
++                    R5900Context ctx{};
++                    ctx.vu0_fbrst = dBit ? 4u : 8u;
++                    ctx.vu0_vpu_stat = 0xabffu;
++                    ctx.vu0_vpu_stat2 = 0xffu;
++                    callVu0(*runtime, ctx);
++                    t.Equals(ctx.vu0_vpu_stat, 0xab00u | (dBit ? 2u : 4u), mode);
++                    t.IsTrue(ctx.vi[1] == 1 && ctx.vi[2] == 0 && ctx.vu0_pc == 16 &&
++                             ctx.vu0_tpc == 16 && !ctx.vu0_vpu_stat2, mode);
++                    callVu0(*runtime, ctx, ctx.vu0_tpc);
++                    t.IsTrue(ctx.vi[2] == 2 && ctx.vu0_vpu_stat == 0xab00u, mode);
++                    ctx.vi[2] = 0;
++                    ctx.vu0_fbrst = 0;
++                    callVu0(*runtime, ctx);
++                    t.IsTrue(ctx.vi[2] == 2 && ctx.vu0_vpu_stat == 0xab00u, "cached code honors disabled FBRST");
++                }
++            }
++        });
++
++        tc.Run("VU0 register window reads and writes live VU1 registers", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            upload(runtime->memory(), PS2_VU0_CODE_BASE, {
++                {lower(0, 1, 0, 0x407, 15)},       // LQ vf1, VU1 vf7
++                {lower(4, 2, 0, 0x423, 8)},        // ILW.x vi2, VU1 vi3
++                {lower(1, 0, 9, 0x40c, 15)},       // SQ vf9, VU1 vf12
++                {lower(5, 4, 0, 0x425, 8)},        // ISW.x vi4, VU1 vi5
++                {lowerNop, upperNop | endBit}, {}});
++            for (const char *mode : {"microvu", "interp"})
++            {
++                backend.set(mode);
++                dodKzvuInstall(*runtime, mode);
++                const uint32_t vf7[4] = {1, 2, 3, 0x40000000};
++                uint32_t vf12[4]{};
++                kzvuSetVF(7, vf7);
++                kzvuSetVI(3, 0xbabe);
++                R5900Context ctx{};
++                ctx.vu0_vf[9] = _mm_setr_ps(1, 2, 3, 4);
++                ctx.vi[4] = 0xcafe;
++                callVu0(*runtime, ctx);
++                kzvuGetVF(12, vf12);
++                t.IsTrue(!std::memcmp(&ctx.vu0_vf[1], vf7, 16) && ctx.vi[2] == 0xbabe &&
++                         !std::memcmp(&ctx.vu0_vf[9], vf12, 16) && kzvuGetVI(5) == 0xcafe, mode);
++            }
++        });
++        tc.Run("RINIT RNEXT and COP2 state across two EE contexts", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            upload(runtime->memory(), PS2_VU0_CODE_BASE, {
++                {special(0x42, 0, 5)},                 // RINIT R, vf5.x
++                {special(0x40, 6, 0, 15)},             // RNEXT vf6
++                {iaddiu(15, 15, 1)},
++                {lower(0x16, 7, 0, 0x7ff, 1)},        // FSAND vi7, 0xfff
++                {lower(0x1b, 8, 0, 0)},               // FMOR vi8, vi0
++                {lower(0x1c, 9, 0, 0)},               // FCGET vi9
++                {special(0x69, 10, 0), upperNop | endBit}, {}}); // XITOP vi10
++            for (const char *mode : {"microvu", "interp"})
++            {
++                backend.set(mode);
++                dodKzvuInstall(*runtime, "builtin");
++                R5900Context a{}, b{};
++                constexpr uint32_t seed = 0x3fa12345u;
++                a.vu0_vf[5] = _mm_castsi128_ps(_mm_set1_epi32(seed));
++                a.vu0_vf[31] = a.vu0_acc = _mm_set1_ps(10);
++                b.vu0_vf[31] = b.vu0_acc = _mm_set1_ps(20);
++                a.vi[15] = 100;
++                b.vi[15] = 200;
++                a.vu0_i = 3; b.vu0_i = 5;
++                a.vu0_q = 7; b.vu0_q = 9;
++                a.vu0_status = 0xabc; b.vu0_status = 0x51;
++                a.vu0_mac_flags = 0x123; b.vu0_mac_flags = 0x456;
++                a.vu0_clip_flags = 0x234ab; b.vu0_clip_flags = 0x345cd;
++                a.vu0_itop = 0xbd; b.vu0_itop = 0x32;
++                callVu0(*runtime, a);
++                t.Equals(a.vi[7], 0xabcu, "first FSAND reads A's input STATUS");
++                // The interpreter commits sticky flags while draining its pipelines at E.
++                const uint16_t priorStatus = a.vu0_status;
++                const uint32_t first = nextRandom(seed);
++                t.IsTrue(fourLanesEqual(a.vu0_r, first) && fourLanesEqual(a.vu0_vf[6], first), mode);
++                // Model the scheduler handing R from A to B. Only lane zero is input to the next call.
++                b.vu0_r = _mm_castsi128_ps(_mm_setr_epi32(first, 1, 2, 3));
++                callVu0(*runtime, b, 8);
++                const uint32_t second = nextRandom(first);
++                t.IsTrue(fourLanesEqual(b.vu0_r, second) && fourLanesEqual(b.vu0_vf[6], second), mode);
++                a.vu0_r = b.vu0_r;
++                callVu0(*runtime, a, 8);
++                t.IsTrue(fourLanesEqual(a.vu0_r, nextRandom(second)) && fourLanesEqual(b.vu0_r, second), mode);
++                t.IsTrue(a.vi[15] == 102 && b.vi[15] == 201 && a.vi[7] == priorStatus && b.vi[7] == 0x51 &&
++                         a.vi[8] == 0x123 && b.vi[8] == 0x456 && a.vi[9] == 0x4ab && b.vi[9] == 0x5cd &&
++                         a.vi[10] == 0xbd && b.vi[10] == 0x32, "per-context VI, STATUS, MAC, CLIP and ITOP");
++                t.IsTrue(a.vu0_clip_flags2 == a.vu0_clip_flags && b.vu0_clip_flags2 == b.vu0_clip_flags &&
++                         a.vu0_i == 3 && b.vu0_i == 5 && a.vu0_q == 7 && b.vu0_q == 9 &&
++                         fourLanesEqual(a.vu0_vf[31], 0x41200000) && fourLanesEqual(a.vu0_acc, 0x41200000) &&
++                         fourLanesEqual(b.vu0_vf[31], 0x41a00000) && fourLanesEqual(b.vu0_acc, 0x41a00000),
++                         "per-context VF, ACC, Q, I and mirrored clip");
++            }
++        });
++
++        tc.Run("All backend pairs execute VCALLMS MSCAL and MSCNT", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            PS2Memory &mem = runtime->memory();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            upload(mem, PS2_VU0_CODE_BASE, {{iaddiu(1, 0, 77), upperNop | endBit}, {}});
++            upload(mem, PS2_VU1_CODE_BASE, {
++                {iaddiu(1, 0, 21)}, {lower(5, 1, 0, 0, 8), upperNop | endBit}, {},
++                {iaddiu(1, 0, 22)}, {lower(5, 1, 0, 1, 8), upperNop | endBit}, {}});
++            for (const char *vu1 : {"interp", "builtin", "microvu"})
++            {
++                for (const char *vu0 : {"microvu", "builtin", "interp"})
++                {
++                    backend.set(vu0);
++                    const bool external0 = std::string_view(vu0) != "builtin";
++                    const bool external1 = std::string_view(vu1) != "builtin";
++                    t.Equals(dodKzvuInstall(*runtime, vu1), external0 || external1, "install result");
++                    t.IsTrue((mem.getVU0Code() == kzvu0CodeMem()) == external0 &&
++                             (mem.getVU0Data() == kzvu0DataMem()) == external0 &&
++                             (mem.getVU1Code() == kzvuCodeMem()) == external1 &&
++                             (mem.getVU1Data() == kzvuDataMem()) == external1, "selected memory owners");
++                    if (external0 || external1)
++                        t.IsTrue(kzvuGetConfig().vu0UseJit == (std::string_view(vu0) != "interp") &&
++                                 kzvuGetConfig().useJit == (std::string_view(vu1) != "interp"), "selected engines");
++                    R5900Context ctx{};
++                    const uint64_t before = kzvu0Calls();
++                    callVu0(*runtime, ctx);
++                    t.Equals(kzvu0Calls() - before, external0 ? 1u : 0u, "VCALLMS backend called");
++                    t.Equals(ctx.vi[1], 77, "VCALLMS executed");
++                    mem.write32(PS2_VU1_DATA_BASE, 0);
++                    mem.write32(PS2_VU1_DATA_BASE + 16, 0);
++                    vif1Command(mem, 0x14000000); // MSCAL 0
++                    vif1Command(mem, 0x17000000); // MSCNT at the saved TPC
++                    t.IsTrue(mem.read32(PS2_VU1_DATA_BASE) == 21 && mem.read32(PS2_VU1_DATA_BASE + 16) == 22,
++                             std::string(vu1) + "/" + vu0);
++                }
++            }
++            dodKzvuUninstall(*runtime);
++            mem.write32(PS2_VU1_DATA_BASE, 0);
++            vif1Command(mem, 0x14000000);
++            t.Equals(mem.read32(PS2_VU1_DATA_BASE), 21u, "uninstall restores builtin VIF1 execution");
++        });
++
++        tc.Run("Environment defaults invalid selection and independent clamp modes", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            kzvuShutdown();
++            ScopedEnv backend("PS2_VU0_BACKEND", nullptr);
++            ScopedEnv clamp1("PS2_VU1_CLAMP", "3"), clamp0("PS2_VU0_CLAMP", nullptr);
++            t.IsFalse(dodKzvuInstall(*runtime, "builtin"), "both default to builtin here");
++            t.IsFalse(kzvuIsInit(), "both builtin bypass kzvu initialization");
++            t.IsTrue(dodKzvuInstall(*runtime, "interp"), "VU0 defaults to microvu even when VU1 is interp");
++            t.IsTrue(kzvuGetConfig().vu0UseJit && kzvuGetConfig().clampMode == 3 &&
++                     kzvuGetConfig().vu0ClampMode == 1, "independent default VU0 clamp");
++            clamp1.set(nullptr); clamp0.set("2"); backend.set("interp");
++            dodKzvuInstall(*runtime, "builtin");
++            t.IsTrue(!kzvuGetConfig().vu0UseJit && kzvuGetConfig().clampMode == 1 &&
++                     kzvuGetConfig().vu0ClampMode == 2, "environment re-read on reconfiguration");
++
++            backend.set("invalid-test-mode");
++            struct Warnings
++            {
++                std::ostringstream text;
++                std::streambuf *previous = std::cerr.rdbuf(text.rdbuf());
++                ~Warnings() { std::cerr.rdbuf(previous); }
++            } warnings;
++            t.IsFalse(dodKzvuInstall(*runtime, "builtin"), "invalid name with builtin VU1");
++            t.IsTrue(dodKzvuInstall(*runtime, "interp") && kzvuGetConfig().vu0UseJit, "invalid name with external VU1");
++            const std::string message = warnings.text.str();
++            t.IsTrue(message.find("PS2_VU0_BACKEND='invalid-test-mode'") != std::string::npos &&
++                     message.find("using builtin") != std::string::npos && message.find("using microvu") != std::string::npos,
++                     "stderr identifies the invalid value and both selected fallbacks");
++        });
++
++        tc.Run("Attach detach reinitialize and destroy preserve ownership", [](TestCase &t)
++        {
++            ScopedEnv backend("PS2_VU0_BACKEND", "microvu");
++            auto runtime = backendRuntime();
++            PS2Memory &mem = runtime->memory();
++            const uint32_t addresses[] = {PS2_VU0_CODE_BASE + PS2_VU0_CODE_SIZE - 4,
++                PS2_VU0_DATA_BASE + PS2_VU0_DATA_SIZE - 4, PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE - 4,
++                PS2_VU1_DATA_BASE + PS2_VU1_DATA_SIZE - 4};
++            for (unsigned i = 0; i < 4; ++i)
++                mem.write32(addresses[i], i + 11);
++            const auto gen0 = mem.getVU0CodeGeneration(), gen1 = mem.getVU1CodeGeneration();
++            dodKzvuInstall(*runtime, "interp");
++            dodKzvuInstall(*runtime, "microvu"); // reattach the same external arrays
++            for (unsigned i = 0; i < 4; ++i)
++            {
++                t.Equals(mem.read32(addresses[i]), i + 11, "attachment preserves the last word");
++                mem.write32(addresses[i], i + 22);
++            }
++            try
++            {
++                mem.attachExternalVu0Memory(kzvu0CodeMem(), nullptr);
++                t.Fail("null external data accepted");
++            }
++            catch (const std::invalid_argument &) {}
++            dodKzvuUninstall(*runtime);
++            const auto detached0 = mem.getVU0CodeGeneration(), detached1 = mem.getVU1CodeGeneration();
++            t.IsTrue(detached0 > gen0 && detached1 > gen1, "ownership changes invalidate code");
++            dodKzvuUninstall(*runtime);
++            t.IsTrue(detached0 == mem.getVU0CodeGeneration() && detached1 == mem.getVU1CodeGeneration(),
++                     "already-owned detach is idempotent");
++            for (unsigned i = 0; i < 4; ++i)
++                t.Equals(mem.read32(addresses[i]), i + 22, "detach copies code and data");
++            t.IsTrue(mem.getVU0Code() != kzvu0CodeMem() && mem.getVU1Data() != kzvuDataMem(), "owned arrays");
++            dodKzvuInstall(*runtime, "interp");
++            auto next = backendRuntime();
++            dodKzvuInstall(*next, "microvu"); // transfer the singleton from a still-live runtime
++            t.IsTrue(mem.getVU0Data() != kzvu0DataMem() && mem.getVU1Code() != kzvuCodeMem() &&
++                     mem.read32(addresses[2]) == 24, "old runtime keeps its own copy");
++            t.IsTrue(next->memory().initialize(), "reinitialize attached memory");
++            t.IsTrue(next->memory().getVU0Code() != kzvu0CodeMem() && next->memory().getVU1Data() != kzvuDataMem() &&
++                     next->memory().read32(addresses[2]) == 0, "fresh zeroed owned buffers");
++            dodKzvuInstall(*next, "microvu");
++            next.reset(); // destroy with both externally owned VUs still attached
++            dodKzvuInstall(*runtime, "microvu");
++            t.Equals(mem.read32(addresses[2]), 24u, "a new owner can attach after destruction");
++        });
++
++        tc.Run("Out of range VCALLMS never dispatches a callback", [](TestCase &t)
++        {
++            auto runtime = backendRuntime();
++            unsigned calls = 0;
++            runtime->setVu0MicroCallback([&](R5900Context *, uint32_t pc) {
++                ++calls;
++                t.Equals(pc, PS2_VU0_CODE_SIZE - 8, "last valid aligned pair");
++            });
++            R5900Context ctx{};
++            callVu0(*runtime, ctx, PS2_VU0_CODE_SIZE - 1);
++            callVu0(*runtime, ctx, PS2_VU0_CODE_SIZE);
++            callVu0(*runtime, ctx, 0xffffffffu);
++            t.Equals(calls, 1u, "invalid and wrapping start PCs take the idle path");
++        });
++    });
++

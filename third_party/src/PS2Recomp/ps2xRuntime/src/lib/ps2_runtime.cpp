@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/ps2_vu_backend.h"
 #include "dod_host_pacer.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -694,6 +695,7 @@ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
 
 PS2Runtime::~PS2Runtime()
 {
+    dodkzvu::releaseForMemoryReset(m_memory);
     try
     {
         requestStop();
@@ -912,44 +914,46 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
-    m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
-                                 {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
-                                     m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
-                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                                                   m_gs, &m_memory, startPC, top, itop, 65536);
-                                     dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCAL", startPC);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
-    m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
-                                 {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
-                                     m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
-                                                  m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                                                  m_gs, &m_memory, top, itop, 65536);
-                                     dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCNT", m_vu1.state().pc);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+    m_memory.m_builtinVu1Mscal = [this](uint32_t startPC, uint32_t top, uint32_t itop)
+    {
+        R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+        if (!cpuContext)
+        {
+            cpuContext = &m_cpuContext;
+        }
+        m_vu1.state().dBitEnabled =
+            (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+        m_vu1.state().tBitEnabled =
+            (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+        m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                      m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                      m_gs, &m_memory, startPC, top, itop, 65536);
+        dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCAL", startPC);
+        cpuContext->vu0_vpu_stat =
+            (cpuContext->vu0_vpu_stat & ~0x0600u) |
+            (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+            (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+    };
+    m_memory.m_builtinVu1Mscnt = [this](uint32_t top, uint32_t itop)
+    {
+        R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+        if (!cpuContext)
+        {
+            cpuContext = &m_cpuContext;
+        }
+        m_vu1.state().dBitEnabled =
+            (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+        m_vu1.state().tBitEnabled =
+            (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+        m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                     m_gs, &m_memory, top, itop, 65536);
+        dodFinishVu1Program(m_vu1, m_memory, m_gs, top, itop, "MSCNT", m_vu1.state().pc);
+        cpuContext->vu0_vpu_stat =
+            (cpuContext->vu0_vpu_stat & ~0x0600u) |
+            (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+            (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+    };
     m_iopSubsystem->reset();
     m_vu0.reset();
     m_vu1.reset();
@@ -2039,9 +2043,15 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     uint8_t *const vu0Data = m_memory.getVU0Data();
     const uint32_t startPC = address & ~0x7u;
 
-    if (!vu0Code || !vu0Data || startPC + 8u > PS2_VU0_CODE_SIZE)
+    if (!ctx || !vu0Code || !vu0Data || uint64_t{startPC} + 8u > PS2_VU0_CODE_SIZE)
     {
         seedVu0IdleSuccess(ctx);
+        return;
+    }
+
+    if (m_vu0MicroCallback)
+    {
+        m_vu0MicroCallback(ctx, startPC);
         return;
     }
 

@@ -405,3 +405,21 @@ RAM/data writes and reports code that needs `apply`. Omit `--elf` or pass `--all
 Only `fetch <disc-or-elf> [--out DIR] [--json]` accesses HTTP. Its default directory is `./pnach_patches` when
 running outside the checkout. `PS2_PNACH_REPO` selects a mirror and `PS2_PNACH_TREE_URL` can supply its tree.
 Exit codes are 0 for success, 1 for a missing patch and 2 for an input or network error.
+
+## 27. Phase 3A VU0 microprogram backends (Y1, 2026-12-07)
+
+VCALLMS and VCALLMSR use microVU0 by default when the runner selects either PCSX2 VU1 backend. With builtin VU1,
+VU0 defaults to builtin. Set `PS2_VU0_BACKEND` to `microvu`, `interp` (PCSX2), or `builtin` (PS2Recomp) to
+select VU0 independently. The installer reads the environment on each call and reports an invalid selection on
+stderr. `PS2_VU0_CLAMP` and `PS2_VU1_CLAMP` each accept 0 through 3 and independently default to 1.
+
+Both kzvu VU0 engines run synchronous VCALLMS through M-bit pauses, the E-bit delay slot or an enabled FBRST D/T
+stop, with a cycle budget of 2²⁴. The EE context supplies the COP2 registers and VIF0 ITOP on every call. R is
+broadcast back to all four lanes for the scheduler. Selecting kzvu for both units connects VU0's register window
+to the live VU1 registers. VIF0 MPG continues across FIFO/DMA fragments and wraps at 4 KiB. MPG and EE code stores
+invalidate compiled VU0 code on the next call.
+
+Attaching or detaching external VU buffers preserves their contents. `dodKzvuUninstall` returns both units to
+runtime-owned memory and builtin execution. The VU1 microcode memo selects its AES hash with CPUID leaf 1 ECX
+bit 25 and uses a 128-bit integer hash on SSE4.1 CPUs without AES-NI. microVU selects AVX only when the CPU and OS
+support it. The hardware behavior follows the pinned PCSX2 VU and VIF sources at revision `646df006a4`.

@@ -366,6 +366,8 @@ public:
 
     void SignalException(R5900Context *ctx, PS2Exception exception);
 
+    using Vu0MicroCallback = std::function<void(R5900Context *ctx, uint32_t startPC)>;
+    void setVu0MicroCallback(Vu0MicroCallback cb) { m_vu0MicroCallback = std::move(cb); }
     void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
     void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
 
@@ -506,6 +508,7 @@ private:
     PSPadBackend m_padBackend;
     PS2RomDevice m_romDevice;
     PS2Vfs m_vfs;
+    Vu0MicroCallback m_vu0MicroCallback;
     VU1Interpreter m_vu0{VU1Interpreter::Unit::VU0};
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;

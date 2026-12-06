@@ -1,4 +1,5 @@
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_vu_backend.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
@@ -905,25 +907,15 @@ PS2Memory::~PS2Memory()
         m_gsVRAM = nullptr;
     }
 
-    if (m_vu1Code)
-    {
-        delete[] m_vu1Code;
-        m_vu1Code = nullptr;
-    }
-    if (m_vu1Data)
-    {
-        delete[] m_vu1Data;
-        m_vu1Data = nullptr;
-    }
-    if (m_vu0Code)
+    if (m_ownsVu0Memory)
     {
         delete[] m_vu0Code;
-        m_vu0Code = nullptr;
-    }
-    if (m_vu0Data)
-    {
         delete[] m_vu0Data;
-        m_vu0Data = nullptr;
+    }
+    if (m_ownsVu1Memory)
+    {
+        delete[] m_vu1Code;
+        delete[] m_vu1Data;
     }
 
     if (iop_ram)
@@ -933,18 +925,95 @@ PS2Memory::~PS2Memory()
     }
 }
 
+namespace
+{
+    void attachVuMemory(uint8_t *&current, uint8_t *external, size_t size, bool owned)
+    {
+        if (current == external)
+            return;
+        if (current)
+            std::memcpy(external, current, size);
+        if (owned)
+            delete[] current;
+        current = external;
+    }
+
+    void detachVuMemory(uint8_t *&code, size_t codeSize, uint8_t *&data, size_t dataSize)
+    {
+        // Stage both allocations before publishing either pointer.
+        auto newCode = std::make_unique<uint8_t[]>(codeSize);
+        auto newData = std::make_unique<uint8_t[]>(dataSize);
+        if (code)
+            std::memcpy(newCode.get(), code, codeSize);
+        if (data)
+            std::memcpy(newData.get(), data, dataSize);
+        code = newCode.release();
+        data = newData.release();
+    }
+}
+
+void PS2Memory::attachExternalVu0Memory(uint8_t *code, uint8_t *data)
+{
+    if (!code || !data)
+        throw std::invalid_argument("VU0 requires both external code and data buffers");
+    if (code == data || code == m_vu0Data || data == m_vu0Code)
+        throw std::invalid_argument("VU0 code and data buffers must be separate");
+    attachVuMemory(m_vu0Code, code, PS2_VU0_CODE_SIZE, m_ownsVu0Memory);
+    attachVuMemory(m_vu0Data, data, PS2_VU0_DATA_SIZE, m_ownsVu0Memory);
+    m_ownsVu0Memory = false;
+    markVU0CodeModified();
+}
+
+void PS2Memory::detachExternalVu0Memory()
+{
+    if (m_ownsVu0Memory)
+        return;
+    detachVuMemory(m_vu0Code, PS2_VU0_CODE_SIZE, m_vu0Data, PS2_VU0_DATA_SIZE);
+    m_ownsVu0Memory = true;
+    markVU0CodeModified();
+}
+
+void PS2Memory::attachExternalVu1Memory(uint8_t *code, uint8_t *data)
+{
+    if (!code || !data)
+        throw std::invalid_argument("VU1 requires both external code and data buffers");
+    if (code == data || code == m_vu1Data || data == m_vu1Code)
+        throw std::invalid_argument("VU1 code and data buffers must be separate");
+    attachVuMemory(m_vu1Code, code, PS2_VU1_CODE_SIZE, m_ownsVu1Memory);
+    attachVuMemory(m_vu1Data, data, PS2_VU1_DATA_SIZE, m_ownsVu1Memory);
+    m_ownsVu1Memory = false;
+    markVU1CodeModified();
+}
+
+void PS2Memory::detachExternalVu1Memory()
+{
+    if (m_ownsVu1Memory)
+        return;
+    detachVuMemory(m_vu1Code, PS2_VU1_CODE_SIZE, m_vu1Data, PS2_VU1_DATA_SIZE);
+    m_ownsVu1Memory = true;
+    markVU1CodeModified();
+}
+
 bool PS2Memory::initialize(size_t ramSize)
 {
+    dodkzvu::releaseForMemoryReset(*this);
     auto cleanup = [this]()
     {
         delete[] m_rdram;
         delete[] m_scratchpad;
         delete[] iop_ram;
         delete[] m_gsVRAM;
-        delete[] m_vu0Code;
-        delete[] m_vu0Data;
-        delete[] m_vu1Code;
-        delete[] m_vu1Data;
+        if (m_ownsVu0Memory)
+        {
+            delete[] m_vu0Code;
+            delete[] m_vu0Data;
+        }
+        if (m_ownsVu1Memory)
+        {
+            delete[] m_vu1Code;
+            delete[] m_vu1Data;
+        }
+        m_ownsVu0Memory = m_ownsVu1Memory = true;
         m_rdram = nullptr;
         m_scratchpad = nullptr;
         ps2SetScratchpadHostPtr(nullptr);
@@ -957,6 +1026,7 @@ bool PS2Memory::initialize(size_t ramSize)
     };
 
     cleanup();
+    m_vif0MpgRemaining = 0;
     m_seenGifCopy = false;
     m_dmaStartCount.store(0, std::memory_order_relaxed);
     m_gifCopyCount.store(0, std::memory_order_relaxed);
@@ -2073,6 +2143,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     // register (upstream PS2Recomp issue #257).
     if (address == 0x1000F590u)
         m_ioRegisters[0x1000F520u] = value;
+
+    if (address == 0x10003810u && (value & 1u)) // VIF0_FBRST.RST abandons an incomplete MPG.
+        m_vif0MpgRemaining = 0;
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {

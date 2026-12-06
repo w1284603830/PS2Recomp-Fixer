@@ -175,6 +175,8 @@ void kzvuSetACC(const uint32_t in[4]);
 // Memory: 4 KB micro memory and 4 KB data memory, owned by kzvu (static, 64-byte aligned, same reason as VU1's). Loads
 // and stores from VU0 micro code to data addresses 0x4000-0x43FF (qword 0x400+) reach VU1's VF/VI registers, as on the
 // PS2 (microVU maps them onto kzvu's VU1 state).
+// VIF0 input TOP read by XITOP (qwords, 0..255).
+void kzvu0SetItop(uint32_t itop);
 uint8_t* kzvu0CodeMem();
 uint8_t* kzvu0DataMem();
 constexpr uint32_t kKzvu0CodeSize = 0x1000;

@@ -307,6 +307,12 @@ public:
     uint64_t getVU0CodeGeneration() const { return m_vu0CodeGeneration.load(std::memory_order_relaxed); }
     uint64_t getVU1CodeGeneration() const { return m_vu1CodeGeneration.load(std::memory_order_relaxed); }
 
+    // Both external arrays must stay alive until detached. Transfers preserve code and data.
+    void attachExternalVu0Memory(uint8_t *code, uint8_t *data);
+    void detachExternalVu0Memory();
+    void attachExternalVu1Memory(uint8_t *code, uint8_t *data);
+    void detachExternalVu1Memory();
+
     // Read/write memory
     uint8_t read8(uint32_t address);
     uint16_t read16(uint32_t address);
@@ -441,11 +447,17 @@ public:
     GifArbiter *m_gifArbiter = nullptr;
     Vu1MscalCallback m_vu1MscalCallback;
     Vu1MscntCallback m_vu1MscntCallback;
+    Vu1MscalCallback m_builtinVu1Mscal;
+    Vu1MscntCallback m_builtinVu1Mscnt;
 
+    bool m_ownsVu0Memory = true;
+    bool m_ownsVu1Memory = true;
     uint8_t *m_vu0Code = nullptr;
     uint8_t *m_vu0Data = nullptr;
     uint8_t *m_vu1Code = nullptr;
     uint8_t *m_vu1Data = nullptr;
+    uint32_t m_vif0MpgOffset = 0;
+    uint32_t m_vif0MpgRemaining = 0;
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     bool m_vif1PendingPath2DirectHl = false;

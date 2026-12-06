@@ -80,6 +80,7 @@ static void ResetRegs()
 	VU1.Micro = s_vu1_micro;
 	VU1.Mem = s_vu1_mem;
 	std::memset(static_cast<void*>(&_cpuRegistersPack), 0, sizeof(_cpuRegistersPack));
+	vif0Regs.itop = 0;
 	vif1Regs.top = 0;
 	vif1Regs.itop = 0;
 	vif1Regs.stat._u32 = 0;
@@ -170,7 +171,8 @@ bool kzvuIsInit()
 
 void kzvuSetConfig(const KzvuConfig& cfg)
 {
-	const bool codegen_changed = cfg.clampMode != s_cfg.clampMode || cfg.vu0ClampMode != s_cfg.vu0ClampMode ||
+	const bool codegen_changed = cfg.useJit != s_cfg.useJit || cfg.vu0UseJit != s_cfg.vu0UseJit ||
+								 cfg.clampMode != s_cfg.clampMode || cfg.vu0ClampMode != s_cfg.vu0ClampMode ||
 								 cfg.iBitHack != s_cfg.iBitHack ||
 								 cfg.flagHack != s_cfg.flagHack || cfg.xgkickHack != s_cfg.xgkickHack;
 	ApplyConfig(cfg);
@@ -354,6 +356,11 @@ void kzvuSetACC(const uint32_t in[4])
 }
 
 // ---- VU0 micro mode -----------------------------------------------------------------------------------------------------
+void kzvu0SetItop(uint32_t itop)
+{
+	vif0Regs.itop = itop & 0xff;
+}
+
 uint8_t* kzvu0CodeMem()
 {
 	return s_vu0_micro;
@@ -395,7 +402,7 @@ static inline void SeedVu0Flags(VURegs& v0, u32 status, u32 mac, u32 clip, u32 r
 	v0.clipflag = clip;
 	v0.macflag = mac;
 	v0.statusflag = status;
-	const u32 microStatus = ((status >> 3) & 0x18u) | ((status >> 11) & 0x1800u) | ((status >> 14) & 0x3cf0000u);
+	const u32 microStatus = ((status >> 3) & 0x18u) | ((status << 11) & 0x1800u) | ((status << 14) & 0x3cf0000u);
 	for (u32& f : v0.micro_statusflags) f = microStatus;
 	for (u32& f : v0.micro_macflags) f = mac;
 	for (u32& f : v0.micro_clipflags) f = clip;

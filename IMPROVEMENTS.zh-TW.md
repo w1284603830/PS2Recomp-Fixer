@@ -320,3 +320,19 @@ SHA-1、本機修補檔路徑、選取的區段與寫入筆數。BSS 擴充與�
 只有 `fetch <光碟或 ELF> [--out DIR] [--json]` 會使用 HTTP。從倉庫外執行時，預設寫入目前目錄下的 `pnach_patches`。
 `PS2_PNACH_REPO` 可指定鏡像站，`PS2_PNACH_TREE_URL` 可另指定檔案索引。結束碼 0 為成功，1 為查無修補檔，
 2 為輸入或網路錯誤。
+
+## 27. 第 3A 階段 VU0 微程式後端（Y1，2026-12-07）
+
+啟動器選用任一 PCSX2 VU1 後端時，VCALLMS 與 VCALLMSR 預設交由 microVU0 執行。VU1 選用 builtin 時，
+VU0 也預設為 builtin。可用 `PS2_VU0_BACKEND` 獨立選擇 `microvu`、`interp`（PCSX2）或 `builtin`（PS2Recomp）。
+每次安裝後端都會重新讀取環境變數，無效值會在 stderr 顯示警告與採用的預設值。
+`PS2_VU0_CLAMP` 和 `PS2_VU1_CLAMP` 各自接受 0 到 3，兩者的預設值均為 1。
+
+兩個 kzvu VU0 後端都同步執行 VCALLMS，越過 M-bit 暫停，直到執行 E-bit 延遲槽、遇到 FBRST 啟用的 D/T 停止條件，
+或用完 2²⁴ 週期預算。每次呼叫從當前 EE 執行緒讀取 COP2 暫存器和 VIF0 ITOP，結束時將 R 寫回四個分量，
+供排程器切換執行緒。兩個 VU 都使用 kzvu 時，VU0 暫存器視窗可直接存取 VU1 暫存器。
+VIF0 MPG 支援分段 FIFO／DMA 上傳，跨越 4 KiB 時從位址零繼續。MPG 或 EE 改寫微程式後，下次呼叫會重新驗證已編譯程式碼。
+
+掛接或卸除外部 VU 緩衝區會保留內容。`dodKzvuUninstall` 讓兩個 VU 回到執行期管理的記憶體與內建後端。
+VU1 微程式快取雜湊依 CPUID leaf 1 ECX 第 25 位元選擇 AES；缺少 AES-NI 的 SSE4.1 CPU 使用 128 位元整數雜湊。
+microVU 只在 CPU 與作業系統皆支援時使用 AVX。硬體行為依據固定版本 `646df006a4` 的 PCSX2 VU 與 VIF 原始碼。

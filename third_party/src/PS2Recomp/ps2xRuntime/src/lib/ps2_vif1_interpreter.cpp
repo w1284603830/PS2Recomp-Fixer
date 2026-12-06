@@ -2,6 +2,7 @@
 #include "runtime/ps2_memory.h"
 #include "gs/dod_pcsx2_gs.h"
 #include "dod_vif1_unpack.h"
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <string>
@@ -316,8 +317,27 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
         return;
 
     uint32_t pos = 0;
-    while (pos + 4 <= sizeBytes)
+    while (pos < sizeBytes)
     {
+        if (m_vif0MpgRemaining)
+        {
+            // MPG can cross both a FIFO/DMA fragment and the end of VU0 micro memory.
+            const uint32_t count = std::min(m_vif0MpgRemaining, sizeBytes - pos);
+            const uint32_t first = std::min(count, PS2_VU0_CODE_SIZE - m_vif0MpgOffset);
+            if (m_vu0Code)
+            {
+                std::memcpy(m_vu0Code + m_vif0MpgOffset, data + pos, first);
+                if (count > first)
+                    std::memcpy(m_vu0Code, data + pos + first, count - first);
+                markVU0CodeModified();
+            }
+            m_vif0MpgOffset = (m_vif0MpgOffset + count) % PS2_VU0_CODE_SIZE;
+            m_vif0MpgRemaining -= count;
+            pos += count;
+            continue;
+        }
+        if (sizeBytes - pos < sizeof(uint32_t))
+            break;
         uint32_t cmd = 0u;
         std::memcpy(&cmd, data + pos, sizeof(cmd));
         pos += 4u;
@@ -387,25 +407,8 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MPG)
         {
-            const uint32_t destAddr = static_cast<uint32_t>(imm & 0x1FFu) * 8u;
-            const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
-            const uint32_t mpgBytes = instructionCount * 8u;
-            uint32_t copyBytes = 0u;
-            if (m_vu0Code && destAddr < PS2_VU0_CODE_SIZE && mpgBytes > 0u)
-            {
-                copyBytes = mpgBytes;
-                if (destAddr + copyBytes > PS2_VU0_CODE_SIZE)
-                    copyBytes = PS2_VU0_CODE_SIZE - destAddr;
-                if (pos + copyBytes <= sizeBytes)
-                {
-                    std::memcpy(m_vu0Code + destAddr, data + pos, copyBytes);
-                    markVU0CodeModified();
-                }
-            }
-
-            pos += mpgBytes;
-            if (pos > sizeBytes)
-                break;
+            m_vif0MpgOffset = (imm * 8u) % PS2_VU0_CODE_SIZE;
+            m_vif0MpgRemaining = (num ? num : 256u) * 8u;
             continue;
         }
         else if ((opcode & 0x60u) == 0x60u)
@@ -693,8 +696,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscalCallback)
-                m_vu1MscalCallback(startPC, runTop, runItop);
+            const auto &run = m_vu1MscalCallback ? m_vu1MscalCallback : m_builtinVu1Mscal;
+            if (run)
+                run(startPC, runTop, runItop);
             continue;
         }
         else if (opcode == VIF_MSCNT)
@@ -711,8 +715,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscntCallback)
-                m_vu1MscntCallback(runTop, runItop);
+            const auto &run = m_vu1MscntCallback ? m_vu1MscntCallback : m_builtinVu1Mscnt;
+            if (run)
+                run(runTop, runItop);
             continue;
         }
         else if (opcode == VIF_STMASK)

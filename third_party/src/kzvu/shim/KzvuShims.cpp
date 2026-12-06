@@ -38,10 +38,11 @@ static ProcessorFeatures DetectProcessorFeatures()
 	__cpuid(r, 1);
 	const bool osxsave = (r[2] >> 27) & 1;
 	const bool avx = (r[2] >> 28) & 1;
-	f.hasFMA = (r[2] >> 12) & 1;
+	const bool fma = (r[2] >> 12) & 1;
 	bool ymm_os = false;
 	if (osxsave)
 		ymm_os = (_xgetbv(0) & 6) == 6;
+	f.hasFMA = fma && avx && ymm_os;
 	bool avx2 = false;
 	if (max_leaf >= 7)
 	{
