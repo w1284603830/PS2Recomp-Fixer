@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace ps2audio {
@@ -40,6 +41,28 @@ public:
             m_phase += step;
         }
         m_phase -= 1.0;
+    }
+
+    // [Fixer] Both host output paths use the same filter and legacy linear interpolation.
+    template<class Emit>
+    void process(const int16_t *samples, std::size_t frames, double step, bool linear, Emit&& emit) {
+        if (!linear) {
+            for (std::size_t i = 0; i < frames; ++i)
+                push(samples[i * 2], samples[i * 2 + 1], step, emit);
+            return;
+        }
+        for (std::size_t i = 0; i < frames; ++i) {
+            const int32_t left = samples[i * 2];
+            const int32_t right = samples[i * 2 + 1];
+            while (m_linearPhase < 1.0) {
+                emit(static_cast<int16_t>(std::lround(m_prevLeft + (left - m_prevLeft) * m_linearPhase)),
+                     static_cast<int16_t>(std::lround(m_prevRight + (right - m_prevRight) * m_linearPhase)));
+                m_linearPhase += step;
+            }
+            m_linearPhase -= 1.0;
+            m_prevLeft = left;
+            m_prevRight = right;
+        }
     }
 
 private:
@@ -79,5 +102,7 @@ private:
     std::array<std::array<int16_t, 2>, Taps> m_history{};
     unsigned m_write = Taps - 1u;
     double m_phase = 0.0;
+    double m_linearPhase = 0.0;
+    int32_t m_prevLeft = 0, m_prevRight = 0;
 };
 } // namespace ps2audio

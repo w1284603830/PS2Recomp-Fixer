@@ -230,3 +230,16 @@ libmc HLE 沿用 `mc0/`、`mc1/` 目錄。可寫的檔案描述符會先修改�
 主機端 CTest 涵蓋 Unicode 路徑、替換受阻、子程序在重新命名前中斷及跨程序鎖。執行階段測試涵蓋 libmc 呼叫流程。
 
 原始碼變更收錄於 [PS2Recomp_phase1a_mc_durability_20261207.diff](patches/PS2Recomp_phase1a_mc_durability_20261207.diff)。
+
+## 二十二、Phase 1B WSOLA 音訊時間伸縮（2026-12-07）
+
+模擬持續降速時，主機端的 SPU2 輸出會延展 48 kHz 立體聲音訊。WSOLA 最低可在五分之一原速維持音高。
+回到原速時，管線會逐位元複製重採樣後的樣本。當佇列至少有 40 ms 音訊、播放速率至少為 0.995 時，
+64 抽頭加窗 sinc 濾波器可補償 ±0.5% 的時鐘漂移。IOP 執行緒同時提交樣本與計時資料，音效裝置的回呼可直接讀取管線。
+
+開啟串流前設定 `PS2_AUDIO_STRETCH=0` 或 `DOD_AUDIO_STRETCH=0`，即可使用原有環形佇列、100 ms 預存及緩衝耗盡時的淡出。
+`DOD_AUDIO_LINEAR=1` 可切換為線性插值。WAV 錄製、靜音與音訊追蹤沿用原有取樣位置。伸縮期間，每五秒的統計與音訊追蹤
+會顯示播放速率、佇列深度、緩衝耗盡次數及丟棄的輸入幀數。
+
+三組離線 CTest 涵蓋 DSP 逐樣本一致性與音高、虛擬時間下的停頓與速度控制，以及正式 sinc 到 WSOLA 路徑上的時鐘漂移、
+半速播放和恢復原速。原始碼變更收錄於 [PS2Recomp_phase1b_wsola_audio_20261207.diff](patches/PS2Recomp_phase1b_wsola_audio_20261207.diff)。

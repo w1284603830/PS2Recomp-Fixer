@@ -298,3 +298,20 @@ every mutation and `PS2_MC_BACKUP=0` disables backups. The host CTests cover Uni
 a child process interrupted before rename and lock contention. The runtime tests exercise the libmc call sequence.
 
 The vendored changes are in [PS2Recomp_phase1a_mc_durability_20261207.diff](patches/PS2Recomp_phase1a_mc_durability_20261207.diff).
+
+## 22. Phase 1B WSOLA audio time-stretcher (2026-12-07)
+
+The host SPU2 output now stretches 48 kHz stereo audio during sustained slow emulation. WSOLA preserves pitch
+down to one fifth of normal speed. At unity tempo the pipe copies the resampler output bit for bit. The 64-tap
+windowed sinc filter corrects up to ±0.5% clock drift while the queue holds at least 40 ms and tempo is at least
+0.995. The IOP thread supplies both samples and timing measurements. The device callback renders from the pipe
+without taking the producer's mutex.
+
+Set `PS2_AUDIO_STRETCH=0` or `DOD_AUDIO_STRETCH=0` before opening the stream to use the original ring buffer,
+100 ms priming and underrun fades. `DOD_AUDIO_LINEAR=1` selects linear interpolation. WAV capture, mute and
+the audio trace keep their original signal points. While stretching, the five-second statistics and audio trace
+report playback tempo, queue depth, underruns and dropped input frames.
+
+Three offline CTests cover DSP identity and pitch, virtual-time pauses and pacing, and the production sinc-to-WSOLA
+path under clock drift, half-speed emulation and recovery. The vendored changes are in
+[PS2Recomp_phase1b_wsola_audio_20261207.diff](patches/PS2Recomp_phase1b_wsola_audio_20261207.diff).

@@ -9,18 +9,20 @@
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
 #include "ps2_host_backend.h"
-#include "ps2_output_resampler.h"
+#include "ps2_audio_stretch_bridge.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -116,6 +118,11 @@ namespace
             return trace != nullptr && *trace != '\0';
         }();
         return on;
+    }
+
+    double steadySeconds()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     uint64_t dodSteadyNs()
@@ -338,13 +345,8 @@ namespace
         return true;
     }();
 
-    // [DoD] Host output of the emulated SPU2 (ran-j/PS2Recomp#308 plays it through PS2AudioBackend; kept here so the
-    // runtime header every generated file includes does not change). The IOP thread queues 48 kHz stereo; raylib's
-    // audio thread plays it from a ring. Playback starts with 100 ms queued, which absorbs a stall of the game (a
-    // shader compile, a slow frame) up to that long; an underrun fades the last sample out over 5 ms instead of
-    // cutting to zero (the click), waits for 100 ms again and fades back in. A backlog over 300 ms drops the oldest
-    // audio down to 150 ms.
-    // DOD_SPU2_WAV=<file> also records the output; DOD_SPU2_STATS=1 prints level, queue and glitch counts every 5 s.
+    // [Fixer] The IOP producer feeds the host resampler and WSOLA pipe. The device callback
+    // consumes the pipe. Opting out selects the original ring, 100 ms priming and 5 ms fades.
     class DodSpu2Output
     {
     public:
@@ -372,13 +374,28 @@ namespace
                     return;
                 if (!IsAudioDeviceReady())
                     return;
+                if (ps2sound::stretchEnabled())
+                    m_stretch.emplace();
+                const char *linear = std::getenv("DOD_AUDIO_LINEAR");
+                m_linearOutput = linear && linear[0] == '1';
+                static std::FILE *const outputRecording = []() -> std::FILE * {
+                    const char *path = std::getenv("DOD_SPU2_OUT_WAV");
+                    return path && *path ? std::fopen(path, "wb") : nullptr;
+                }();
+                m_outWav = outputRecording;
                 m_opened = true;
                 SetAudioStreamBufferSizeDefault(1024);
                 m_stream = LoadAudioStream(kRate, 16, 2);
                 s_active.store(this);
                 SetAudioStreamCallback(m_stream, &DodSpu2Output::callback);
                 PlayAudioStream(m_stream);
-                std::fprintf(stderr, "[spu2] host audio stream opened (48 kHz stereo)\n");
+                std::fprintf(stderr, "[spu2] host audio stream opened (48 kHz stereo, stretch=%s)\n", m_stretch ? "on" : "off");
+            }
+            if (m_stretch)
+            {
+                m_stretch->push(m_resampler, samples, frames, steadySeconds(), m_linearOutput,
+                                [this](int16_t left, int16_t right) { recordOut(left, right); });
+                return;
             }
             std::lock_guard<std::mutex> lock(m_mutex);
             // Drift: the game's clock and the sound card's never run at exactly the same rate (with the vsync lock the
@@ -393,27 +410,8 @@ namespace
                 const double off = (static_cast<double>(m_queued) - static_cast<double>(kPrimeFrames)) / kRate;
                 step = 1.0 + std::clamp(off * 0.1, -0.005, 0.005);
             }
-            static const bool linearOutput = []() { const char *v = std::getenv("DOD_AUDIO_LINEAR"); return v && v[0] == '1'; }();
-            if (!linearOutput)
-                for (size_t i = 0; i < frames; ++i)
-                    m_resampler.push(samples[i * 2u], samples[i * 2u + 1u], step,
-                                     [this](int16_t left, int16_t right) { pushFrame(left, right); });
-            else
-            for (size_t i = 0; i < frames; ++i)
-            {
-                const int32_t left = samples[i * 2u];
-                const int32_t right = samples[i * 2u + 1u];
-                while (m_resamplePos < 1.0)
-                {
-                    const double t = m_resamplePos;
-                    pushFrame(static_cast<int16_t>(std::lround(m_prevLeft + (left - m_prevLeft) * t)),
-                              static_cast<int16_t>(std::lround(m_prevRight + (right - m_prevRight) * t)));
-                    m_resamplePos += step;
-                }
-                m_resamplePos -= 1.0;
-                m_prevLeft = left;
-                m_prevRight = right;
-            }
+            m_resampler.process(samples, frames, step, m_linearOutput,
+                                [this](int16_t left, int16_t right) { pushFrame(left, right); });
             if (m_queued > kMaxFrames)
             {
                 const size_t drop = m_queued - kTargetFrames;
@@ -448,8 +446,23 @@ namespace
                 StopAudioStream(m_stream);
                 UnloadAudioStream(m_stream);
             }
+            // [Fixer] The IOP producer has stopped and unloading has synchronized with the last callback.
+            m_stretch.reset();
+            m_resampler = {};
+            m_read = m_queued = 0u;
+            m_primed = false;
+            m_fadeIn = m_underruns = m_drops = 0u;
+            m_lastLeft = m_lastRight = 0;
+            m_traceLastCallback = m_traceMaxGap = m_traceStatusAt = 0.0;
+            m_traceLastFrames = m_traceCallbacks = 0u;
             m_opened = false;
+            if (m_outWav)
+                std::fflush(m_outWav);
             finishRecording();
+            m_wavBytes = 0u;
+            m_statFrames = 0u;
+            m_peak = 0;
+            m_sumSquares = 0.0;
         }
 
     private:
@@ -464,6 +477,9 @@ namespace
                 std::memset(out, 0, static_cast<size_t>(frames) * 4u);
                 return;
             }
+            if (self->m_stretch)
+                self->m_stretch->pipe.render(out, frames, steadySeconds());
+            else
             {
                 std::lock_guard<std::mutex> lock(self->m_mutex);
                 self->fill(out, frames);
@@ -534,16 +550,9 @@ namespace
             ++m_traceCallbacks;
             if (t - m_traceStatusAt >= 1.0)
             {
-                size_t queued;
-                uint32_t underruns, drops;
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    queued = m_queued;
-                    underruns = m_underruns;
-                    drops = m_drops;
-                }
-                g_dodAudioTrace.event("status: queue %zu ms, %u callbacks (longest gap %.1f ms), output underruns %u, drops %u",
-                                      queued * 1000u / kRate, m_traceCallbacks, m_traceMaxGap * 1000.0, underruns, drops);
+                const auto status = outputStatus();
+                g_dodAudioTrace.event("status: queue %zu ms, %u callbacks (longest gap %.1f ms), output underruns %" PRIu64 ", drops %" PRIu64 "%s",
+                                      status.queueMs, m_traceCallbacks, m_traceMaxGap * 1000.0, status.underruns, status.drops, status.tempo);
                 m_traceStatusAt = t;
                 m_traceCallbacks = 0u;
                 m_traceMaxGap = 0.0;
@@ -567,14 +576,10 @@ namespace
         // DOD_SPU2_OUT_WAV=<file>: raw 48 kHz stereo 16-bit of what goes into the host queue (after resampling).
         void recordOut(int16_t left, int16_t right)
         {
-            static std::FILE *const file = []() -> std::FILE * {
-                const char *path = std::getenv("DOD_SPU2_OUT_WAV");
-                return path && *path ? std::fopen(path, "wb") : nullptr;
-            }();
-            if (file)
+            if (m_outWav)
             {
                 const int16_t frame[2] = {left, right};
-                std::fwrite(frame, sizeof(frame), 1, file);
+                std::fwrite(frame, sizeof(frame), 1, m_outWav);
             }
         }
 
@@ -625,6 +630,29 @@ namespace
             m_wav = nullptr;
         }
 
+        struct OutputStatus
+        {
+            size_t queueMs;
+            uint64_t underruns, drops;
+            char tempo[32]{};
+        };
+
+        OutputStatus outputStatus()
+        {
+            if (m_stretch)
+            {
+                const auto &pipe = m_stretch->pipe;
+                const auto counts = pipe.stats();
+                OutputStatus status{static_cast<size_t>(std::max(0.0, pipe.queued_ms())), counts.dry, counts.dropped};
+                const double tempo = pipe.tempo();
+                if (tempo < 0.995)
+                    std::snprintf(status.tempo, sizeof(status.tempo), ", tempo %.2f", tempo);
+                return status;
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return {m_queued * 1000u / kRate, m_underruns, m_drops};
+        }
+
         void stats(const int16_t *samples, size_t frames)
         {
             static const bool enabled = []() { const char *v = std::getenv("DOD_SPU2_STATS"); return v && v[0] == '1'; }();
@@ -640,13 +668,9 @@ namespace
             if (m_statFrames >= kRate * 5u)
             {
                 const double rms = std::sqrt(m_sumSquares / static_cast<double>(m_statFrames * 2u));
-                size_t queued;
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    queued = m_queued;
-                }
-                std::fprintf(stderr, "[spu2] %zu frames: peak %d rms %.0f, queued %zu ms, underruns %u, drops %u\n",
-                             m_statFrames, m_peak, rms, queued * 1000u / kRate, m_underruns, m_drops);
+                const auto status = outputStatus();
+                std::fprintf(stderr, "[spu2] %zu frames: peak %d rms %.0f, queued %zu ms, underruns %" PRIu64 ", drops %" PRIu64 "%s\n",
+                             m_statFrames, m_peak, rms, status.queueMs, status.underruns, status.drops, status.tempo);
                 m_statFrames = 0u;
                 m_peak = 0;
                 m_sumSquares = 0.0;
@@ -662,9 +686,9 @@ namespace
         bool m_opened = false;
         uint32_t m_fadeIn = 0u;
         ps2audio::OutputResampler m_resampler;
-        double m_resamplePos = 0.0;  // linear output (DOD_AUDIO_LINEAR): position between the previous input frame and the next one
-        int32_t m_prevLeft = 0;
-        int32_t m_prevRight = 0;
+        std::optional<ps2sound::StretchBridge> m_stretch;
+        bool m_linearOutput = false;
+        std::FILE *m_outWav = nullptr;
         int32_t m_lastLeft = 0;
         int32_t m_lastRight = 0;
         AudioStream m_stream{};
