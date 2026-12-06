@@ -29,7 +29,7 @@ class IpuInitTests(unittest.TestCase):
         cls.exe = cls.directory / "ipu_tests"
         cls.runner = cls.directory / "runner_tests"
         common = ["g++", "-std=c++20", "-Wall", "-Wextra", "-fsanitize=undefined",
-                  "-fno-sanitize-recover=all", "-I", str(STUBS), "-I", str(ipu)]
+                  "-fno-sanitize-recover=all", "-I", str(STUBS), "-I", str(ipu), "-I", str(LIB.parents[1] / "include")]
         for files, output in (([ROOT / "tests/ipu_init_tests.cpp"], cls.exe),
                               ([runner / "main.cpp", ipu / "IPU.cpp", ROOT / "tests/generic_runner_stubs.cpp"], cls.runner)):
             result = subprocess.run([*common, *map(str, files), "-o", str(output)], capture_output=True, text=True)

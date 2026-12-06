@@ -423,3 +423,24 @@ Attaching or detaching external VU buffers preserves their contents. `dodKzvuUni
 runtime-owned memory and builtin execution. The VU1 microcode memo selects its AES hash with CPUID leaf 1 ECX
 bit 25 and uses a 128-bit integer hash on SSE4.1 CPUs without AES-NI. microVU selects AVX only when the CPU and OS
 support it. The hardware behavior follows the pinned PCSX2 VU and VIF sources at revision `646df006a4`.
+
+## 28. Phase 3B SIO2 memory cards and two controllers (Y2, 2026-12-07)
+
+Set `PS2_SIO2_MC0` or `PS2_SIO2_MC1` to a card image path to attach it to the corresponding slot. Both slots
+start empty by default. The HLE memory card service continues to use its existing folders. The SIO2 device
+accepts an 8 MiB image with 16 spare bytes per 512-byte page (8,650,752 bytes on disk). A missing image starts
+erased and is created on the first save. The independent read-only `ps2x::iop::mcfs::Card` reader also accepts
+formatted images with the spare bytes removed and checks FAT and directory bounds while looking up files.
+
+Each mounted image holds an exclusive sibling lock. Writes publish atomically after 50 quiet VBlanks, at IOP
+reset, or at shutdown. Recovery preserves a damaged original beside the card and restores the newest verified
+backup when available. An exact-size damaged image can still expose intact pages. Other unusable images fall
+back to `<stem>.fresh.ps2`. A busy image or unusable fallback leaves the slot empty. The crash-save API writes
+`<stem>.crash.ps2`. Scheduled backups retain the ten newest distinct pre-write images in `<stem>.backups/`,
+with a default interval of 900 seconds. Set `PS2_MC_BACKUP_INTERVAL_SEC` to change the interval or
+`PS2_MC_BACKUP=0` to disable scheduled copies. A write with invalid ECC or geometry forces protection of the
+previous valid image even when scheduled backups are off.
+
+The first controller retains keyboard fallback. A second attached SDL or raylib gamepad supplies its own buttons,
+sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutral second pad for headless tests.
+`PS2_PAD_LOG=1` traces pad commands and mode or button changes by port.

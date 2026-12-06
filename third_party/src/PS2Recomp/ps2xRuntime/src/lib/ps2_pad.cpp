@@ -69,21 +69,52 @@ namespace
                             kPadStickCenter, kPadStickCenter, kPadStickCenter, kPadStickCenter};
         double sampledAt = 0.0;
         int gamepad = 0;
+        bool connected = false;
     };
 
     std::mutex g_hostPadMutex;
-    HostPadSnapshot g_hostPadSnapshot;
-    uint16_t g_pendingHostPresses = 0u;
-    uint16_t g_previousHostHeld = 0u;
+    struct HostPort
+    {
+        HostPadSnapshot snapshot;
+        uint16_t pending = 0, previousHeld = 0;
+    };
+    HostPort g_ports[2];
     ps2input::PressReaders g_hostReaders;
+
+    bool forceSecondPad()
+    {
+        const char *v = std::getenv("PS2_PAD2_CONNECTED");
+        return v && std::strcmp(v, "1") == 0;
+    }
     void releaseCapturedInput() // caller holds g_hostPadMutex
     {
-        auto* data = g_hostPadSnapshot.data;
-        data[2] = data[3] = 0xFF;
-        std::fill(data + 4, data + 8, kPadStickCenter);
-        std::fill(data + 8, data + 32, 0);
-        g_pendingHostPresses = g_previousHostHeld = 0;
+        for (auto &port : g_ports)
+        {
+            auto *data = port.snapshot.data;
+            data[2] = data[3] = 0xFF;
+            std::fill(data + 4, data + 8, kPadStickCenter);
+            std::fill(data + 8, data + 32, uint8_t{0});
+            port.pending = port.previousHeld = 0;
+        }
         g_hostReaders.clearPending();
+    }
+
+    void publish(int port, HostPadSnapshot snapshot, uint16_t held, uint16_t queued)
+    {
+        auto &state = g_ports[port];
+        if (state.snapshot.gamepad != snapshot.gamepad || state.snapshot.connected != snapshot.connected)
+        {
+            state.pending = state.previousHeld = 0;
+            if (port == 0) g_hostReaders.clearPending();
+        }
+        const uint16_t edges = static_cast<uint16_t>(queued | (held & ~state.previousHeld));
+        if (port == 0) g_hostReaders.publish(edges);
+        state.pending |= edges;
+        state.previousHeld = held;
+        const uint16_t buttons = static_cast<uint16_t>(~(held | queued));
+        snapshot.data[2] = static_cast<uint8_t>(buttons);
+        snapshot.data[3] = static_cast<uint8_t>(buttons >> 8);
+        state.snapshot = snapshot;
     }
 }
 
@@ -102,6 +133,70 @@ void dodConfigureKeyboardSticks(const dod_input::StickBindings &sticks)
     g_keyboardSticks = sticks;
 }
 
+// Only the window thread calls SDL and raylib. The emulation thread reads snapshots.
+static bool sampleGamepad(int port, HostPadSnapshot &snapshot, bool focused, uint16_t &btns)
+{
+    auto *data = snapshot.data;
+    const bool sdlGamepad = dodPollGamepadPort(port, data, focused);
+    const bool useGamepad = sdlGamepad || (!dodGamepadBackendReady() && IsGamepadAvailable(port));
+    auto clearBit = [&btns](uint16_t mask)
+    { btns &= ~mask; };
+
+    if (sdlGamepad)
+    {
+        btns = static_cast<uint16_t>(data[2] | (uint16_t(data[3]) << 8));
+    }
+    else if (useGamepad && (port == 0 || focused))
+    {
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_UP))
+            clearBit(PAD_UP);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+            clearBit(PAD_DOWN);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+            clearBit(PAD_LEFT);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+            clearBit(PAD_RIGHT);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+            clearBit(PAD_CROSS);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+            clearBit(PAD_CIRCLE);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
+            clearBit(PAD_SQUARE);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+            clearBit(PAD_TRIANGLE);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
+            clearBit(PAD_L1);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+            clearBit(PAD_R1);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
+            clearBit(PAD_L2);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
+            clearBit(PAD_R2);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_MIDDLE_RIGHT))
+            clearBit(PAD_START);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_MIDDLE_LEFT))
+            clearBit(PAD_SELECT);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_THUMB))
+            clearBit(PAD_L3);
+        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_THUMB))
+            clearBit(PAD_R3);
+
+        // The window thread owns this fallback and its configuration.
+        static bool s_squareChecked = false, s_squareStick = true;
+        if (!s_squareChecked)
+        {
+            s_squareStick = ps2stick::squareMappingEnabled();
+            s_squareChecked = true;
+        }
+        const auto axis = [port](int id) { return ps2stick::floatAxisToS16(GetGamepadAxisMovement(port, id)); };
+        ps2stick::mapPair(axis(GAMEPAD_AXIS_RIGHT_X), axis(GAMEPAD_AXIS_RIGHT_Y), data[4], data[5], s_squareStick);
+        ps2stick::mapPair(axis(GAMEPAD_AXIS_LEFT_X), axis(GAMEPAD_AXIS_LEFT_Y), data[6], data[7], s_squareStick);
+    }
+    snapshot.gamepad = useGamepad;
+    snapshot.connected = port == 0 || useGamepad || forceSecondPad();
+    return useGamepad;
+}
+
 // [DoD] Called on the window thread immediately after EndDrawing polls events.
 // Capture queued presses as well as held keys: a down/up pair in one event
 // poll leaves IsKeyDown false, but its press remains in GetKeyPressed's queue.
@@ -113,63 +208,10 @@ void dodPollHostPadInput()
     uint8_t *data = snapshot.data;
 
     uint16_t btns = 0xFFFFu;
-    constexpr int kGamepad = 0;
-    const bool sdlGamepad = dodPollGamepad(data, IsWindowFocused());
-    const bool useGamepad = sdlGamepad || (!dodGamepadBackendReady() && IsGamepadAvailable(kGamepad));
-    auto clearBit = [&btns](uint16_t mask)
-    { btns &= ~mask; };
-
-    if (sdlGamepad)
-    {
-        btns = static_cast<uint16_t>(data[2] | (uint16_t(data[3]) << 8));
-    }
-    else if (useGamepad)
-    {
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
-            clearBit(PAD_UP);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
-            clearBit(PAD_DOWN);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
-            clearBit(PAD_LEFT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
-            clearBit(PAD_CROSS);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
-            clearBit(PAD_CIRCLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
-            clearBit(PAD_SQUARE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
-            clearBit(PAD_TRIANGLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
-            clearBit(PAD_L1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
-            clearBit(PAD_R1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
-            clearBit(PAD_L2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
-            clearBit(PAD_R2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
-            clearBit(PAD_START);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
-            clearBit(PAD_SELECT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
-            clearBit(PAD_L3);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
-            clearBit(PAD_R3);
-
-        // The window thread owns this fallback and its configuration.
-        static bool s_squareChecked = false, s_squareStick = true;
-        if (!s_squareChecked)
-        {
-            s_squareStick = ps2stick::squareMappingEnabled();
-            s_squareChecked = true;
-        }
-        const auto axis = [kGamepad](int id) { return ps2stick::floatAxisToS16(GetGamepadAxisMovement(kGamepad, id)); };
-        ps2stick::mapPair(axis(GAMEPAD_AXIS_RIGHT_X), axis(GAMEPAD_AXIS_RIGHT_Y), data[4], data[5], s_squareStick);
-        ps2stick::mapPair(axis(GAMEPAD_AXIS_LEFT_X), axis(GAMEPAD_AXIS_LEFT_Y), data[6], data[7], s_squareStick);
-    }
-    else
+    const bool focused = IsWindowFocused();
+    const bool useGamepad = sampleGamepad(0, snapshot, focused, btns);
+    auto clearBit = [&btns](uint16_t mask) { btns &= ~mask; };
+    if (!useGamepad)
     {
         for (const dod_input::KeyboardBinding &binding : g_keyboardBindings)
         {
@@ -351,7 +393,10 @@ void dodPollHostPadInput()
     // Always drain the queue, including while a gamepad owns the input, so
     // discarded keyboard presses cannot become stale input on disconnection.
     snapshot.sampledAt = GetTime();
-    snapshot.gamepad = useGamepad ? 1 : 0;
+    HostPadSnapshot second;
+    uint16_t secondButtons = 0xFFFFu;
+    sampleGamepad(1, second, focused, secondButtons);
+    second.sampledAt = snapshot.sampledAt;
     static const bool traceKeys = std::getenv("DOD_PAD_TRACE") != nullptr;
     static unsigned keyTraceCount = 0;
     uint16_t queuedPresses = 0u;
@@ -382,49 +427,24 @@ void dodPollHostPadInput()
     ps2CheatsSetHostPad(static_cast<uint16_t>(btns & ~queuedPresses), useGamepad);
     ps2TrainerSetHostPad(static_cast<uint16_t>(btns & ~queuedPresses), useGamepad);
     const bool captured = hostMenuOpen();
-    if (captured)
-    {
-        btns = 0xFFFFu;
-        queuedPresses = 0u;
-        data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
-        std::fill(data + 8, data + 32, 0);
-    }
-
-    // A queued down/up remains visible for this complete host publication,
-    // including multiple IOP polls before the host publishes another frame.
-    const uint16_t frameButtons = static_cast<uint16_t>(btns & ~queuedPresses);
-    data[2] = static_cast<uint8_t>(frameButtons);
-    data[3] = static_cast<uint8_t>(frameButtons >> 8);
     std::lock_guard<std::mutex> lock(g_hostPadMutex);
+    publish(0, snapshot, static_cast<uint16_t>(~btns), queuedPresses);
+    publish(1, second, static_cast<uint16_t>(~secondButtons), 0);
     if (captured) releaseCapturedInput();
-    if (g_hostPadSnapshot.gamepad != snapshot.gamepad)
-    {
-        // Preserve gamepad priority: input retained from the previous source
-        // must not leak through when the selected device changes.
-        g_pendingHostPresses = 0u;
-        g_hostReaders.clearPending();
-        g_previousHostHeld = 0u;
-    }
-    // Track physical held state only; a queued/frame-latched pulse must never
-    // generate another rising edge when the next host frame releases it.
-    const uint16_t held = static_cast<uint16_t>(~btns);
-    g_hostReaders.publish(static_cast<uint16_t>(queuedPresses | (held & ~g_previousHostHeld)));
-    g_pendingHostPresses = static_cast<uint16_t>(g_pendingHostPresses | queuedPresses |
-                                                (held & ~g_previousHostHeld));
-    g_previousHostHeld = held;
-    g_hostPadSnapshot = snapshot;
 }
 
-static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+static bool readHostPadSnapshot(int port, uint8_t *data, size_t size, bool consumePresses)
 {
-    if (!data || size < 32)
+    if (port < 0 || port >= 2 || !data || size < 32)
         return false;
 
     std::lock_guard<std::mutex> lock(g_hostPadMutex);
     if (hostMenuOpen()) releaseCapturedInput();
-    const HostPadSnapshot &snapshot = g_hostPadSnapshot;
+    auto &state = g_ports[port];
+    const auto &snapshot = state.snapshot;
+    if (port == 1 && !snapshot.connected && !forceSecondPad()) return false;
     std::memcpy(data, snapshot.data, sizeof(snapshot.data));
-    const uint16_t pending = g_pendingHostPresses;
+    const uint16_t pending = state.pending;
     const uint16_t heldButtons = static_cast<uint16_t>(data[2] | (static_cast<uint16_t>(data[3]) << 8));
     const uint16_t btns = static_cast<uint16_t>(heldButtons & ~pending);
     data[2] = static_cast<uint8_t>(btns);
@@ -434,37 +454,42 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
         // A retained press may first be sampled several host frames later.
         // Preserve that delivered state through the current publication too,
         // so an IOP catch-up poll cannot overwrite it before the EE can read.
-        g_hostPadSnapshot.data[2] = data[2];
-        g_hostPadSnapshot.data[3] = data[3];
-        g_pendingHostPresses = 0u;
+        state.snapshot.data[2] = data[2];
+        state.snapshot.data[3] = data[3];
+        state.pending = 0u;
     }
 
     // [DoD] Bounded, opt-in evidence for the host -> SIO2 button path.
     static const bool tracePad = std::getenv("DOD_PAD_TRACE") != nullptr;
-    static int lastButtons = -1, lastGamepad = -1;
-    static unsigned traceCount = 0;
-    if (tracePad && traceCount < 1024u && (lastButtons != btns || lastGamepad != snapshot.gamepad))
+    static int lastButtons[2] = {-1, -1}, lastGamepad[2] = {-1, -1};
+    static unsigned traceCount[2]{};
+    if (tracePad && traceCount[port] < 1024u && (lastButtons[port] != btns || lastGamepad[port] != snapshot.gamepad))
     {
-        std::fprintf(stderr, "[pad] host t=%.3f gamepad=%d buttons=%04X sticks=%u,%u,%u,%u pending=%04X consume=%d\n",
-                     snapshot.sampledAt, snapshot.gamepad, static_cast<unsigned>(btns),
+        std::fprintf(stderr, "[pad] host port=%d t=%.3f gamepad=%d buttons=%04X sticks=%u,%u,%u,%u pending=%04X consume=%d\n",
+                     port, snapshot.sampledAt, snapshot.gamepad, static_cast<unsigned>(btns),
                      data[4], data[5], data[6], data[7], static_cast<unsigned>(pending), consumePresses ? 1 : 0);
-        lastButtons = btns;
-        lastGamepad = snapshot.gamepad;
-        ++traceCount;
+        lastButtons[port] = btns;
+        lastGamepad[port] = snapshot.gamepad;
+        ++traceCount[port];
     }
     return true;
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     // Existing HLE pad readers perform a complete input sample too.
-    return readHostPadSnapshot(data, size, true);
+    return readHostPadSnapshot(port, data, size, true);
 }
 
 // Configuration / device-presence queries must not acknowledge input events.
 bool dodPeekHostPadInput(uint8_t *data, size_t size)
 {
-    return readHostPadSnapshot(data, size, false);
+    return dodPeekHostPadInput(0, data, size);
+}
+
+bool dodPeekHostPadInput(int port, uint8_t *data, size_t size)
+{
+    return readHostPadSnapshot(port, data, size, false);
 }
 
 // Runner-only bridge for a normal, button-bearing SIO2 0x42 transaction.
@@ -472,7 +497,12 @@ bool dodPeekHostPadInput(uint8_t *data, size_t size)
 // erased by a delayed acknowledgement of an older packet.
 bool dodReadHostPadInputForPoll(uint8_t *data, size_t size)
 {
-    return readHostPadSnapshot(data, size, true);
+    return dodReadHostPadInputForPoll(0, data, size);
+}
+
+bool dodReadHostPadInputForPoll(int port, uint8_t *data, size_t size)
+{
+    return readHostPadSnapshot(port, data, size, true);
 }
 
 ps2input::Reader ps2input::registerReader()
@@ -487,19 +517,19 @@ bool ps2input::unregisterReader(Reader token)
 }
 bool ps2input::readLatest(Reader token, uint8_t* data, size_t size)
 {
-    if (!data || size < sizeof(g_hostPadSnapshot.data)) return false;
+    if (!data || size < sizeof(g_ports[0].snapshot.data)) return false;
     std::lock_guard lock(g_hostPadMutex);
     uint16_t pending = 0;
     if (!g_hostReaders.consume(token, pending)) return false;
-    std::memcpy(data, g_hostPadSnapshot.data, sizeof(g_hostPadSnapshot.data));
+    std::memcpy(data, g_ports[0].snapshot.data, sizeof(g_ports[0].snapshot.data));
     if (hostMenuOpen())
     {
         releaseCapturedInput();
-        std::memcpy(data, g_hostPadSnapshot.data, sizeof(g_hostPadSnapshot.data));
+        std::memcpy(data, g_ports[0].snapshot.data, sizeof(g_ports[0].snapshot.data));
         return true;
     }
     // Use physical held state, not the legacy SIO2 reader's publication latch.
-    const uint16_t buttons = static_cast<uint16_t>(~(g_previousHostHeld | pending));
+    const uint16_t buttons = static_cast<uint16_t>(~(g_ports[0].previousHeld | pending));
     data[2] = static_cast<uint8_t>(buttons);
     data[3] = static_cast<uint8_t>(buttons >> 8);
     return true;
@@ -508,8 +538,7 @@ void ps2input::resetSession()
 {
     std::lock_guard lock(g_hostPadMutex);
     g_hostReaders.reset();
-    g_hostPadSnapshot = {};
-    g_pendingHostPresses = g_previousHostHeld = 0;
+    for (auto &port : g_ports) port = {};
     g_padSessionGeneration.fetch_add(1, std::memory_order_release);
     g_dodTestNewGameAt.store(-1.0);
     g_dodTestRdram.store(nullptr);

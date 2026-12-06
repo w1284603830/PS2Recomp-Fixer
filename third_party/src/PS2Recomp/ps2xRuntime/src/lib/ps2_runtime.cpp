@@ -703,6 +703,7 @@ PS2Runtime::~PS2Runtime()
         if (g_dodDiscIop == m_iopSubsystem.get())
             g_dodDiscIop = nullptr;
         g_dodEeStallWatchdog.stop();
+        if (m_iopSubsystem) m_iopSubsystem->shutdown();
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -817,6 +818,11 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
     const uint64_t run = pending;
     pending = 0; // before running: IOP -> EE callbacks can re-enter here
     m_iopSubsystem->runEeCycles(run);
+}
+
+void PS2Runtime::tickMemoryCardFlush()
+{
+    if (m_iopSubsystem) m_iopSubsystem->tickMemoryCardFlush();
 }
 
 void PS2Runtime::resetIop()

@@ -3,6 +3,7 @@
 #include "iop_service.h"
 #include "iop_module_manager.h"
 #include "emulator/iop_emulator.h"
+#include "emulator/core/iop_sio2.h"
 #include "module_factories.h"
 #include "ps2x/iop/ps2_path.h"
 
@@ -389,6 +390,28 @@ namespace ps2x::iop
     IopSubsystem::~IopSubsystem() = default;
     IopSubsystem::IopSubsystem(IopSubsystem &&) noexcept = default;
     IopSubsystem &IopSubsystem::operator=(IopSubsystem &&) noexcept = default;
+
+    bool IopSubsystem::configureMemoryCard(int slot, const std::filesystem::path &path)
+    {
+        return m_impl->emulator.sio2().configureMemoryCard(slot, path);
+    }
+
+    bool IopSubsystem::clearMemoryCard(int slot) { return m_impl->emulator.sio2().clearMemoryCard(slot); }
+    void IopSubsystem::flushMemoryCards(bool hurry) { m_impl->emulator.sio2().flushMemoryCards(hurry); }
+    void IopSubsystem::saveMemoryCardsAfterCrash() { m_impl->emulator.sio2().saveMemoryCardsAfterCrash(); }
+
+    void IopSubsystem::tickMemoryCardFlush()
+    {
+        // The card images have their own locks. VBlank need not stall the IOP worker.
+        m_impl->emulator.sio2().tickMemoryCardFlush();
+    }
+
+    void IopSubsystem::shutdown()
+    {
+        enableThread(false);
+        for (int slot = 0; slot < 2; ++slot)
+            m_impl->emulator.sio2().clearMemoryCard(slot);
+    }
 
     void IopSubsystem::reset()
     {

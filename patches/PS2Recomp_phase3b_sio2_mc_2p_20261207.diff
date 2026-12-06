@@ -1,0 +1,2361 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index 82ab990..b3d58b4 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -13,0 +14,2 @@ add_library(ps2_iop STATIC
++    src/sio2/ps2_mc_card.cpp
++    src/sio2/ps2_mcfs.cpp
+@@ -90,0 +93,5 @@ if(PS2X_IOP_BUILD_TESTS)
++
++    add_executable(ps2_iop_sio2_mc_tests tests/iop_sio2_mc_tests.cpp)
++    target_link_libraries(ps2_iop_sio2_mc_tests PRIVATE ps2_iop)
++    target_include_directories(ps2_iop_sio2_mc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
++    add_test(NAME ps2_iop_sio2_mc_tests COMMAND ps2_iop_sio2_mc_tests)
+diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+index 61ef06d..edfccdc 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -5,0 +6 @@
++#include <filesystem>
+@@ -28,0 +30,6 @@ namespace ps2x::iop
++        bool configureMemoryCard(int slot, const std::filesystem::path &path);
++        bool clearMemoryCard(int slot);
++        void flushMemoryCards(bool hurry = false);
++        void saveMemoryCardsAfterCrash();
++        void tickMemoryCardFlush();
++        void shutdown();
+diff --git a/ps2xIOP/include/ps2x/iop/ps2_mc_card.h b/ps2xIOP/include/ps2x/iop/ps2_mc_card.h
+new file mode 100644
+index 0000000..3df6584
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/iop/ps2_mc_card.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace ps2x::iop::mc_card
++{
++    inline constexpr uint32_t kPageDataBytes = 512, kPageSpareBytes = 16;
++    inline constexpr uint32_t kPageBytes = kPageDataBytes + kPageSpareBytes, kPages = 0x4000, kBlockPages = 16;
++    inline constexpr size_t kCardBytes = size_t{kPageBytes} * kPages;
++
++    void chunkEcc(const uint8_t *chunk128, uint8_t *ecc3);
++    void pageEcc(const uint8_t *page512, uint8_t *spare16);
++    bool chunkReadable(const uint8_t *chunk128, const uint8_t *ecc3);
++    std::string cardProblem(const uint8_t *data, size_t size);
++
++    // Successful byte transfers and block erases since this mount.
++    struct Usage
++    {
++        uint64_t reads = 0, writes = 0, erases = 0;
++    };
++
++    class RawMemoryCard
++    {
++    public:
++        RawMemoryCard();
++        ~RawMemoryCard();
++        bool open(const std::filesystem::path &path);
++        bool close(bool flushPending = true);
++        bool present() const;
++        bool flush(bool hurry = false);
++        void tick();
++        bool saveAfterCrash(std::filesystem::path *outPath = nullptr);
++
++        // Byte addresses include the spare area. eraseBlock takes a page number.
++        size_t readBytes(size_t address, uint8_t *out, size_t count);
++        size_t writeBytes(size_t address, const uint8_t *data, size_t count);
++        bool eraseBlock(uint32_t page);
++        std::vector<uint8_t> snapshot() const;
++        Usage usage() const;
++
++    private:
++        struct State;
++        bool flushLocked();
++        mutable std::mutex m_mutex;
++        std::unique_ptr<State> m_state;
++    };
++}
+diff --git a/ps2xIOP/include/ps2x/iop/ps2_mcfs.h b/ps2xIOP/include/ps2x/iop/ps2_mcfs.h
+new file mode 100644
+index 0000000..2e178a2
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/iop/ps2_mcfs.h
+@@ -0,0 +1,64 @@
++#pragma once
++// Adapted from exoteric33/ps2-native-recomp (MIT), based on public-domain mymc.
++// Files on a PS2 memory card image, read the way the card's own file system lays them out: the superblock, the allocation table
++// (FAT) reached through the indirect FAT, folders of 512-byte entries and the cluster chains of files. Read only. The runtime uses it
++// where it has to read a card itself rather than leave that to a game's card driver: a program or an IOP image that starts from a card.
++// The rules are the ones scripts/mcformat.py checks a card by; where each comes from is in mcfs.cpp.
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace ps2x::iop::mcfs {
++
++// The mode bits of a folder entry that matter here ([mymc] ps2mc_dir.py DF_FILE, DF_DIR, DF_EXISTS).
++constexpr std::uint16_t kModeFile = 0x0010, kModeFolder = 0x0020, kModeExists = 0x8000;
++
++struct Entry {
++    std::string name;
++    std::uint16_t mode = 0;
++    std::uint32_t length = 0;   // a file's bytes; a folder's entries, "." and ".." included
++    std::uint32_t cluster = 0;  // the first cluster, counted from the card's first allocatable cluster
++    bool folder() const { return (mode & kModeFolder) != 0; }
++};
++
++// A card image as a ".ps2" file holds it: pages of 512 data bytes each followed by its 16 spare bytes (ECC), or the data bytes alone
++// (a raw dump without the spare area); the superblock's geometry and the image's size tell which. The bytes are not copied: they must
++// stay in place, unchanged, while the Card is used. The spare bytes are not looked at (the card loader checks the ECC of every page).
++class Card {
++public:
++    Card(const std::uint8_t *data, std::size_t size);
++
++    bool ok() const { return problem_.empty(); }
++    // why the image cannot be read as a card, in words; empty when it can
++    const std::string &problem() const { return problem_; }
++    bool spare() const { return stride_ != page_; }          // pages carry their spare bytes (the .ps2 layout)
++    std::uint32_t clusterBytes() const { return cluster_; }
++
++    // The bytes of the file at `path`, or false with `why` in words. Paths use '/' between names, as on the console ("BOOT/PROG",
++    // "/BOOT/PROG"); empty names and "." are skipped, ".." goes up a folder. Names compare exactly: a card's names are case-sensitive.
++    bool read(const std::string &path, std::vector<std::uint8_t> &out, std::string &why) const;
++    // The existing entries of the folder at `path` ("" or "/" is the top folder), in their order on the card, without "." and "..".
++    bool list(const std::string &path, std::vector<Entry> &out, std::string &why) const;
++    // The entry of the file or folder at `path` (not the top folder), or false with `why`.
++    bool find(const std::string &path, Entry &out, std::string &why) const;
++
++private:
++    struct Folder {
++        std::uint32_t cluster = 0, count = 0;
++    };
++    const std::uint8_t *data_ = nullptr;
++    std::string problem_;
++    std::uint32_t page_ = 0, stride_ = 0, pages_per_cluster_ = 0, cluster_ = 0, clusters_ = 0;
++    std::uint32_t alloc_offset_ = 0, alloc_end_ = 0, root_ = 0;
++    std::uint32_t indirect_[32] = {};
++
++    std::uint32_t word(std::uint32_t cluster, std::uint32_t index) const;               // a 32-bit word of an absolute cluster
++    void copyCluster(std::uint32_t cluster, std::uint8_t *out) const;                  // the data bytes of an absolute cluster
++    bool fat(std::uint32_t n, std::uint32_t &entry, std::string &why) const;            // the FAT entry of allocatable cluster n
++    bool chain(std::uint32_t first, std::uint64_t bytes, const std::string &what, std::vector<std::uint8_t> &out, std::string &why) const;
++    bool entries(const Folder &folder, std::vector<Entry> &out, std::string &why) const;  // every entry, "." and ".." included
++    bool walk(const std::string &path, Folder &folder, Entry &entry, bool &top, std::string &why) const;
++};
++
++}
+diff --git a/ps2xIOP/src/emulator/core/iop_sio2.cpp b/ps2xIOP/src/emulator/core/iop_sio2.cpp
+index ea894c4..af5b39b 100644
+--- a/ps2xIOP/src/emulator/core/iop_sio2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_sio2.cpp
+@@ -4,0 +5 @@
++#include <algorithm>
+@@ -5,0 +7,2 @@
++#include <cstring>
++#include <iterator>
+@@ -38,0 +42,50 @@ namespace ps2x::iop::detail
++    IopSio2::~IopSio2() { flushMemoryCards(); }
++
++    bool IopSio2::configureMemoryCard(int slot, const std::filesystem::path &path)
++    {
++        if (slot < 0 || slot >= 2) return false;
++        auto &s = m_cards[slot];
++        std::lock_guard lock(s.mutex);
++        s.configured = true;
++        s.address = 0;
++        s.term = 0x55;
++        return path.empty() ? s.card.close() : s.card.open(path);
++    }
++
++    bool IopSio2::clearMemoryCard(int slot) { return configureMemoryCard(slot, {}); }
++
++    void IopSio2::loadConfiguredMemoryCards()
++    {
++        for (size_t i = 0; i < m_cards.size(); ++i)
++        {
++            auto &s = m_cards[i];
++            std::lock_guard lock(s.mutex);
++            if (s.configured) continue;
++#ifdef _WIN32
++            const auto *path = _wgetenv(i ? L"PS2_SIO2_MC1" : L"PS2_SIO2_MC0");
++#else
++            const auto *path = std::getenv(i ? "PS2_SIO2_MC1" : "PS2_SIO2_MC0");
++#endif
++            if (path && *path)
++            {
++                s.configured = true; // Keep the mount (or a busy-slot result) across boot resets.
++                s.card.open(path);
++            }
++        }
++    }
++
++    void IopSio2::flushMemoryCards(bool hurry)
++    {
++        for (auto &s : m_cards) s.card.flush(hurry);
++    }
++
++    void IopSio2::tickMemoryCardFlush()
++    {
++        for (auto &s : m_cards) s.card.tick();
++    }
++
++    void IopSio2::saveMemoryCardsAfterCrash()
++    {
++        for (auto &s : m_cards) s.card.saveAfterCrash();
++    }
++
+@@ -41,2 +94,21 @@ namespace ps2x::iop::detail
+-        if (g_dodPadRumbleOutput) g_dodPadRumbleOutput(0, 0, 0);
+-        *this = IopSio2{};
++        flushMemoryCards();
++        loadConfiguredMemoryCards();
++        for (int i = 0; i < 2; ++i)
++        {
++            if (g_dodPadRumbleOutput) g_dodPadRumbleOutput(i, 0, 0);
++            m_pads[i] = Pad{};
++            std::lock_guard lock(m_cards[i].mutex);
++            m_cards[i].term = 0x55;
++            m_cards[i].address = 0;
++        }
++        std::fill(std::begin(m_cmdQueue), std::end(m_cmdQueue), 0u);
++        std::fill(std::begin(m_portCtrl), std::end(m_portCtrl), 0u);
++        softReset();
++        m_fifoOut.clear();
++        m_replyLengths.clear();
++        m_port = 0;
++        m_ctrl = 0x3BC;
++        m_cmdStat = kCmdStatDisconnected;
++        m_portStat = 0xF;
++        m_fifoStat = m_iStat = 0;
++        m_irqPending = false;
+@@ -66,9 +138 @@ namespace ps2x::iop::detail
+-        {
+-            uint8_t value = 0xFFu;
+-            if (!m_fifoOut.empty())
+-            {
+-                value = m_fifoOut.front();
+-                m_fifoOut.pop_front();
+-            }
+-            return value;
+-        }
++            return popOut();
+@@ -107,0 +172 @@ namespace ps2x::iop::detail
++            m_dmaBlockSize = 0; // FIFO writes use the descriptor length, even after channel 11.
+@@ -111,0 +177,6 @@ namespace ps2x::iop::detail
++            if ((value & 0x0Cu) == 0x0Cu)
++            {
++                softReset();
++                m_fifoOut.clear();
++                m_replyLengths.clear();
++            }
+@@ -128,0 +200,5 @@ namespace ps2x::iop::detail
++        // New channel 11 transfers reuse SEND3[0] even without a CTRL reset.
++        // Within one DMA, successive blocks advance to successive descriptors.
++        if (m_queuePosition >= 16 || m_queueComplete ||
++            (!m_queueRead && m_queuePosition && (m_dmaBlockSize || !(m_cmdQueue[m_queuePosition] & 0x3FF00u))))
++            softReset();
+@@ -134 +210 @@ namespace ps2x::iop::detail
+-    void IopSio2::dmaOut(uint8_t *data, size_t bytes)
++    uint8_t IopSio2::popOut()
+@@ -136 +212,14 @@ namespace ps2x::iop::detail
+-        for (size_t i = 0; i < bytes; ++i)
++        if (m_fifoOut.empty()) return 0xFF;
++        const auto value = m_fifoOut.front();
++        m_fifoOut.pop_front();
++        if (--m_replyLengths.front() == 0) m_replyLengths.pop_front();
++        return value;
++    }
++
++    void IopSio2::dmaOut(uint8_t *data, size_t bytes, uint32_t blockBytes)
++    {
++        // Channels 11 and 12 can have different BCRs. Each reply occupies one
++        // channel 12 block; input padding is never part of a card reply.
++        // The two-argument API drains wire bytes contiguously, as FIFO reads do.
++        const size_t stride = blockBytes;
++        for (size_t offset = 0; offset < bytes; )
+@@ -138,2 +227 @@ namespace ps2x::iop::detail
+-            uint8_t value = 0xFFu;
+-            if (!m_fifoOut.empty())
++            if (!stride || m_replyLengths.empty())
+@@ -141,2 +229,2 @@ namespace ps2x::iop::detail
+-                value = m_fifoOut.front();
+-                m_fifoOut.pop_front();
++                data[offset++] = popOut();
++                continue;
+@@ -144 +232,8 @@ namespace ps2x::iop::detail
+-            data[i] = value;
++            const size_t block = std::min(stride, bytes - offset);
++            const auto length = m_replyLengths.front();
++            const auto copied = std::min(block, length);
++            for (size_t i = 0; i < copied; ++i) data[offset + i] = popOut();
++            if (block == stride)
++                for (size_t i = copied; i < length; ++i) popOut();
++            std::fill_n(data + offset + copied, block - copied, uint8_t{0});
++            offset += block;
+@@ -162 +257,2 @@ namespace ps2x::iop::detail
+-            m_port = static_cast<int>(cmd & 1u);
++            const uint32_t rawPort = cmd & 3u;
++            m_port = static_cast<int>(rawPort);
+@@ -177,0 +274 @@ namespace ps2x::iop::detail
++            const auto before = m_fifoOut.size();
+@@ -179,6 +276,2 @@ namespace ps2x::iop::detail
+-            if (m_dmaBlockSize > 0u)
+-            {
+-                const size_t rem = m_fifoOut.size() % m_dmaBlockSize;
+-                if (rem != 0u)
+-                    m_fifoOut.insert(m_fifoOut.end(), m_dmaBlockSize - rem, 0x00u);
+-            }
++            const auto length = m_fifoOut.size() - before;
++            if (length) m_replyLengths.push_back(length);
+@@ -190 +283,6 @@ namespace ps2x::iop::detail
+-        static uint32_t s_logged = 0u; // [DoD] diagnostics: the first SIO2 commands
++        static const bool logPad = [] {
++            const char *p = std::getenv("PS2_PAD_LOG");
++            return p && *p && std::strcmp(p, "0") != 0;
++        }();
++        const bool trace = m_logged[m_port] < 40u || (logPad && m_fifoIn.front() == 1 &&
++                           m_fifoIn.size() > 1 && m_fifoIn[1] != 0x42);
+@@ -193 +291 @@ namespace ps2x::iop::detail
+-        if (s_logged < 40u)
++        if (trace)
+@@ -206,0 +305 @@ namespace ps2x::iop::detail
++            bool trace;
+@@ -209 +308 @@ namespace ps2x::iop::detail
+-                if (s_logged >= 40u)
++                if (!trace)
+@@ -211 +310 @@ namespace ps2x::iop::detail
+-                ++s_logged;
++                ++self.m_logged[self.m_port];
+@@ -222 +321 @@ namespace ps2x::iop::detail
+-        } logOnExit{*this, outBefore, inText};
++        } logOnExit{*this, outBefore, inText, trace};
+@@ -254,2 +353,7 @@ namespace ps2x::iop::detail
+-            markPortOpened();
+-            Pad &pad = m_pads[m_port & 1];
++            if (m_port >= 2)
++            {
++                m_cmdStat = kCmdStatDisconnected;
++                answerNothing();
++                break;
++            }
++            Pad &pad = m_pads[m_port];
+@@ -260 +364 @@ namespace ps2x::iop::detail
+-            const bool present = m_port == 0 && provider && provider(m_port, pad.state);
++            const bool present = provider && provider(m_port, pad.state);
+@@ -262,0 +367 @@ namespace ps2x::iop::detail
++                pad = Pad{};
+@@ -263,0 +369 @@ namespace ps2x::iop::detail
++                if (m_port == 0) markPortOpened();
+@@ -267,0 +374 @@ namespace ps2x::iop::detail
++            markPortOpened();
+@@ -286,3 +393,4 @@ namespace ps2x::iop::detail
+-                static uint64_t pollSequence = 0u;
+-                static unsigned traceCount = 0u;
+-                static int lastButtons = -1, lastMode = -1;
++                auto &pollSequence = m_pollSequence[m_port];
++                auto &traceCount = m_traceCount[m_port];
++                auto &lastButtons = m_lastButtons[m_port];
++                auto &lastMode = m_lastMode[m_port];
+@@ -293 +401 @@ namespace ps2x::iop::detail
+-                if (tracePad && traceCount < 1024u && (lastButtons != buttons || lastMode != replyMode))
++                if ((tracePad || logPad) && traceCount < 1024u && (lastButtons != buttons || lastMode != replyMode))
+@@ -314 +422,18 @@ namespace ps2x::iop::detail
+-        default: // memory card (0x81), infrared (0x61), unknown: nothing attached yet
++        case 0x81:
++        {
++            loadConfiguredMemoryCards();
++            auto &slot = m_cards[m_port & 1];
++            std::lock_guard lock(slot.mutex);
++            if (!slot.card.present())
++            {
++                m_cmdStat = kCmdStatDisconnected;
++                answerNothing();
++                break;
++            }
++            markPortOpened();
++            const uint32_t cmd = m_cmdQueue[m_queuePosition - 1];
++            const uint32_t outLength = (cmd >> 18) & 0x1FFu;
++            cardCommand(slot, outLength ? outLength : m_commandLength);
++            break;
++        }
++        default: // infrared or unknown device
+@@ -320,0 +446,79 @@ namespace ps2x::iop::detail
++    void IopSio2::cardCommand(CardSlot &slot, size_t length)
++    {
++        using namespace mc_card;
++        const size_t start = m_fifoOut.size();
++        m_fifoOut.insert(m_fifoOut.end(), length, 0xFF);
++        auto put = [&](size_t i, uint8_t v) { if (i < length) m_fifoOut[start + i] = v; };
++        // The device byte has already been consumed. Ignore unused DMA block padding.
++        const size_t input = std::min<size_t>(m_commandLength - 1u, m_fifoIn.size());
++        auto ack = [&] {
++            for (size_t i = 2; i + 2 < length; ++i) put(i, 0);
++            if (length >= 2) put(length - 2, 0x2B);
++            if (length) put(length - 1, slot.term);
++        };
++        if (!input) return;
++        switch (m_fifoIn[0])
++        {
++        case 0x21: case 0x22: case 0x23:
++            if (input >= 5)
++            {
++                uint32_t page = 0;
++                for (unsigned i = 0; i < 4; ++i) page |= uint32_t{m_fifoIn[1 + i]} << (8 * i);
++                slot.address = size_t{std::min(page, kPages - 1)} * kPageBytes;
++            }
++            ack();
++            break;
++        case 0x26:
++        {
++            constexpr uint8_t spec[] = {0, 2, kBlockPages, 0, 0, 0x40, 0, 0};
++            uint8_t sum = 0;
++            put(2, 0x2B);
++            for (size_t i = 0; i < sizeof(spec); ++i) { put(3 + i, spec[i]); sum ^= spec[i]; }
++            put(11, sum);
++            put(12, slot.term);
++            break;
++        }
++        case 0x27:
++            ack(); // echo the old terminator
++            if (input >= 2) slot.term = m_fifoIn[1];
++            break;
++        case 0x28:
++            put(2, 0x2B); put(3, slot.term); put(4, 0x55);
++            break;
++        case 0x42:
++        {
++            if (input >= 2)
++            {
++                const size_t count = std::min<size_t>(m_fifoIn[1], input - 2);
++                std::array<uint8_t, 255> payload;
++                std::copy_n(m_fifoIn.begin() + 2, count, payload.begin());
++                slot.address += slot.card.writeBytes(slot.address, payload.data(), count);
++            }
++            ack();
++            if (length >= 2) put(length - 2, 0);
++            put(2, 0x2B); put(3, slot.term);
++            break;
++        }
++        case 0x43:
++        {
++            const size_t count = input >= 2 ? m_fifoIn[1] : 0;
++            std::array<uint8_t, 255> payload;
++            std::fill_n(payload.begin(), count, uint8_t{0xFF});
++            slot.address += slot.card.readBytes(slot.address, payload.data(), count);
++            put(2, 0x2B); put(3, slot.term);
++            uint8_t sum = 0;
++            for (size_t i = 0; i < count; ++i) { put(4 + i, payload[i]); sum ^= payload[i]; }
++            put(4 + count, sum); put(5 + count, slot.term);
++            break;
++        }
++        case 0x82:
++            slot.card.eraseBlock(static_cast<uint32_t>(slot.address / kPageBytes));
++            ack();
++            break;
++        case 0x81:
++        default:
++            ack();
++            break;
++        }
++    }
++
+@@ -364,12 +568,7 @@ namespace ps2x::iop::detail
+-            case 9: return pressed(buttons, 13) ? 0xFFu : 0u;  // right
+-            case 10: return pressed(buttons, 15) ? 0xFFu : 0u; // left
+-            case 11: return pressed(buttons, 12) ? 0xFFu : 0u; // up
+-            case 12: return pressed(buttons, 14) ? 0xFFu : 0u; // down
+-            case 13: return pressed(buttons, 4) ? 0xFFu : 0u;  // triangle
+-            case 14: return pressed(buttons, 5) ? 0xFFu : 0u;  // circle
+-            case 15: return pressed(buttons, 6) ? 0xFFu : 0u;  // cross
+-            case 16: return pressed(buttons, 7) ? 0xFFu : 0u;  // square
+-            case 17: return pressed(buttons, 2) ? 0xFFu : 0u;  // L1
+-            case 18: return pressed(buttons, 3) ? 0xFFu : 0u;  // R1
+-            case 19: return pressed(buttons, 0) ? 0xFFu : 0u;  // L2
+-            case 20: return pressed(buttons, 1) ? 0xFFu : 0u;  // R2
++            case 9: case 10: case 11: case 12: case 13: case 14:
++            case 15: case 16: case 17: case 18: case 19: case 20:
++            {
++                constexpr unsigned bits[] = {13,15,12,14,4,5,6,7,2,3,0,1};
++                const auto pressure = pad.state[n - 1];
++                return pressed(buttons, bits[n - 9]) ? (pressure ? pressure : 0xFFu) : 0u;
++            }
+diff --git a/ps2xIOP/src/emulator/core/iop_sio2.h b/ps2xIOP/src/emulator/core/iop_sio2.h
+index 05a3b8f..b3860d8 100644
+--- a/ps2xIOP/src/emulator/core/iop_sio2.h
++++ b/ps2xIOP/src/emulator/core/iop_sio2.h
+@@ -3,4 +3,4 @@
+-// [DoD] IOP SIO2 (controller / memory card serial interface, 0x1F808200-0x1F808284) with a DualShock 2 on port 1.
+-// The register model and the pad protocol follow PCSX2 (pcsx2/SIO/Sio2.cpp, SIO/Pad/PadDualshock2.cpp, GPL-3.0+).
+-// Memory cards and multitaps report "not connected" for now.
+-
++// IOP SIO2, DualShock 2 controllers and opt-in PS2 memory cards.
++// Pad/register behavior follows PCSX2 (GPL-3.0+); card commands follow ps2tek.
++#include "ps2x/iop/ps2_mc_card.h"
++#include <array>
+@@ -15,0 +16,2 @@ namespace ps2x::iop
++    extern bool (*g_dodPadPollStateProvider)(int port, uint8_t *data32);
++    extern void (*g_dodPadRumbleOutput)(int port, uint8_t large, uint8_t small);
+@@ -22,0 +25 @@ namespace ps2x::iop::detail
++        ~IopSio2();
+@@ -23,0 +27,6 @@ namespace ps2x::iop::detail
++        bool configureMemoryCard(int slot, const std::filesystem::path &path);
++        bool clearMemoryCard(int slot);
++        void loadConfiguredMemoryCards();
++        void flushMemoryCards(bool hurry = false);
++        void tickMemoryCardFlush();
++        void saveMemoryCardsAfterCrash();
+@@ -30 +39 @@ namespace ps2x::iop::detail
+-        void dmaOut(uint8_t *data, size_t bytes);
++        void dmaOut(uint8_t *data, size_t bytes, uint32_t blockBytes = 0);
+@@ -49,0 +59,11 @@ namespace ps2x::iop::detail
++        struct CardSlot
++        {
++            std::mutex mutex;
++            mc_card::RawMemoryCard card;
++            bool configured = false;
++            size_t address = 0;
++            uint8_t term = 0x55;
++        };
++        std::array<CardSlot, 2> m_cards;
++        void cardCommand(CardSlot &slot, size_t length);
++        uint8_t popOut();
+@@ -71,0 +92 @@ namespace ps2x::iop::detail
++        std::deque<size_t> m_replyLengths;
+@@ -72,0 +94,4 @@ namespace ps2x::iop::detail
++        unsigned m_logged[4]{};
++        unsigned m_traceCount[2]{};
++        int m_lastButtons[2]{-1, -1}, m_lastMode[2]{-1, -1};
++        uint64_t m_pollSequence[2]{};
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index fd78004..6b69311 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -240,2 +240,3 @@ namespace ps2x::iop::detail
+-                    const uint32_t blockBytes = request.blockWords * 4u;
+-                    const uint32_t total = std::min<uint32_t>(blockBytes * request.blocks, 0x10000u);
++                    // Bound the allocation and multiplication independently of guest BCR values.
++                    const uint32_t blockBytes = std::min(request.blockWords, 0x4000u) * 4u;
++                    const size_t total = static_cast<size_t>(std::min<uint64_t>(uint64_t{blockBytes} * request.blocks, 0x10000u));
+@@ -250 +251 @@ namespace ps2x::iop::detail
+-                        memory.sio2().dmaOut(buffer.data(), buffer.size());
++                        memory.sio2().dmaOut(buffer.data(), buffer.size(), blockBytes);
+@@ -1350,0 +1352,2 @@ namespace ps2x::iop::detail
++    IopSio2 &IopEmulator::sio2() noexcept { return m_impl->memory.sio2(); }
++
+diff --git a/ps2xIOP/src/emulator/iop_emulator.h b/ps2xIOP/src/emulator/iop_emulator.h
+index 747fc4e..2d32025 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.h
++++ b/ps2xIOP/src/emulator/iop_emulator.h
+@@ -13,0 +14 @@ namespace ps2x::iop::detail
++    class IopSio2;
+@@ -23,0 +25 @@ namespace ps2x::iop::detail
++        IopSio2 &sio2() noexcept;
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index 595b0a1..795a9b2 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -5,0 +6 @@
++#include "emulator/core/iop_sio2.h"
+@@ -392,0 +394,22 @@ namespace ps2x::iop
++    bool IopSubsystem::configureMemoryCard(int slot, const std::filesystem::path &path)
++    {
++        return m_impl->emulator.sio2().configureMemoryCard(slot, path);
++    }
++
++    bool IopSubsystem::clearMemoryCard(int slot) { return m_impl->emulator.sio2().clearMemoryCard(slot); }
++    void IopSubsystem::flushMemoryCards(bool hurry) { m_impl->emulator.sio2().flushMemoryCards(hurry); }
++    void IopSubsystem::saveMemoryCardsAfterCrash() { m_impl->emulator.sio2().saveMemoryCardsAfterCrash(); }
++
++    void IopSubsystem::tickMemoryCardFlush()
++    {
++        // The card images have their own locks. VBlank need not stall the IOP worker.
++        m_impl->emulator.sio2().tickMemoryCardFlush();
++    }
++
++    void IopSubsystem::shutdown()
++    {
++        enableThread(false);
++        for (int slot = 0; slot < 2; ++slot)
++            m_impl->emulator.sio2().clearMemoryCard(slot);
++    }
++
+diff --git a/ps2xIOP/src/sio2/ps2_mc_card.cpp b/ps2xIOP/src/sio2/ps2_mc_card.cpp
+new file mode 100644
+index 0000000..43be486
+--- /dev/null
++++ b/ps2xIOP/src/sio2/ps2_mc_card.cpp
+@@ -0,0 +1,607 @@
++// Raw PS2 card protocol/storage adapted from ps2-native-recomp (MIT).
++// ECC follows Ross Ridge's public-domain mymc and ps2sdk mcman's McDataChecksum.
++#include "ps2x/iop/ps2_mc_card.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <charconv>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <string_view>
++#include <thread>
++#include <utility>
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <io.h>
++#else
++#include <fcntl.h>
++#include <sys/file.h>
++#include <unistd.h>
++#endif
++
++namespace ps2x::iop::mc_card
++{
++    namespace fs = std::filesystem;
++    namespace
++    {
++        constexpr uint8_t kPop4[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
++        constexpr unsigned bits(uint8_t v) { return kPop4[v & 15] + kPop4[v >> 4]; }
++        struct EccTables
++        {
++            uint8_t odd[256]{}, column[256]{};
++            constexpr EccTables()
++            {
++                constexpr uint8_t masks[] = {0x55, 0x33, 0x0F, 0, 0xAA, 0xCC, 0xF0};
++                for (unsigned b = 0; b < 256; ++b)
++                {
++                    odd[b] = bits(static_cast<uint8_t>(b)) & 1u;
++                    for (unsigned i = 0; i < 7; ++i)
++                        column[b] |= static_cast<uint8_t>((bits(static_cast<uint8_t>(b & masks[i])) & 1u) << i);
++                }
++            }
++        };
++        constexpr EccTables kEcc{};
++
++        bool option(const char *name, std::string_view value)
++        {
++            const char *env = std::getenv(name);
++            return env && env == value;
++        }
++
++        class CardFileLock
++        {
++        public:
++            CardFileLock() = default;
++            CardFileLock(const CardFileLock &) = delete;
++            CardFileLock &operator=(const CardFileLock &) = delete;
++            bool take(const fs::path &card)
++            {
++                fs::path file = card;
++                file += ".lock";
++#ifdef _WIN32
++                handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
++                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
++                return handle != INVALID_HANDLE_VALUE;
++#else
++                fd = ::open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
++                return fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0;
++#endif
++            }
++            ~CardFileLock()
++            {
++#ifdef _WIN32
++                if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
++#else
++                if (fd >= 0) ::close(fd); // Keep the inode so all contenders lock the same file.
++#endif
++            }
++        private:
++#ifdef _WIN32
++            HANDLE handle = INVALID_HANDLE_VALUE;
++#else
++            int fd = -1;
++#endif
++        };
++
++        using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
++        File openFile(const fs::path &path, bool exclusiveWrite)
++        {
++#ifdef _WIN32
++            return File(_wfopen(path.c_str(), exclusiveWrite ? L"wbx" : L"rb"), std::fclose);
++#else
++            return File(std::fopen(path.c_str(), exclusiveWrite ? "wbx" : "rb"), std::fclose);
++#endif
++        }
++
++        void warn(const fs::path &file, const char *message)
++        {
++            const auto utf8 = file.u8string();
++            std::fprintf(stderr, "[mc] %s: %s\n", reinterpret_cast<const char *>(utf8.c_str()), message);
++        }
++
++        bool syncFile(std::FILE *file)
++        {
++            if (std::fflush(file) != 0) return false;
++#ifdef _WIN32
++            return _commit(_fileno(file)) == 0;
++#else
++            int result;
++            do { result = ::fsync(fileno(file)); } while (result < 0 && errno == EINTR);
++            return result == 0;
++#endif
++        }
++
++        bool publish(const fs::path &temp, const fs::path &path, bool replace)
++        {
++#ifdef _WIN32
++            for (int attempt = 1; ; ++attempt)
++            {
++                if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
++                    return true;
++                const auto code = GetLastError();
++                if (attempt == 20 || (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED))
++                    return false;
++                std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            }
++#else
++            if (replace)
++            {
++                if (::rename(temp.c_str(), path.c_str()) != 0) return false;
++            }
++            else
++            {
++                if (::link(temp.c_str(), path.c_str()) != 0) return false;
++                ::unlink(temp.c_str());
++            }
++            const auto parent = path.parent_path();
++            const int dir = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_CLOEXEC);
++            if (dir >= 0)
++            {
++                while (::fsync(dir) < 0 && errno == EINTR) {}
++                ::close(dir);
++            }
++            return true;
++#endif
++        }
++
++        template <class Writer>
++        bool writeAtomic(const fs::path &path, Writer write, bool replace, bool cut = false)
++        {
++            fs::path temp = path;
++            temp += ".tmp";
++            auto file = openFile(temp, true);
++            // A process cut before publication may have left its stage behind.
++            for (unsigned suffix = 1; !file && errno == EEXIST && suffix <= 1000; ++suffix)
++            {
++                temp = path;
++                temp += ".tmp." + std::to_string(suffix);
++                file = openFile(temp, true);
++            }
++            if (!file) return false;
++            const bool synced = write(file.get()) && syncFile(file.get());
++            const bool closed = std::fclose(file.release()) == 0;
++            if (synced && closed)
++            {
++                if (cut && option("PS2_TEST_CUT_BEFORE_RENAME", "1")) std::_Exit(3);
++                if (publish(temp, path, replace)) return true;
++            }
++            std::error_code ec;
++            fs::remove(temp, ec);
++            return false;
++        }
++
++        using Bytes = std::vector<uint8_t>;
++        bool writeImage(const fs::path &file, const Bytes &bytes, bool replace, bool cut = false)
++        {
++            return writeAtomic(file, [&](std::FILE *f) {
++                return std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
++            }, replace, cut);
++        }
++
++        fs::path beside(const fs::path &file, const std::string &tag)
++        {
++            fs::path name = file.stem();
++            name += "." + tag + ".ps2";
++            return file.parent_path() / name;
++        }
++
++        fs::path backupDir(const fs::path &file)
++        {
++            fs::path dir = file.stem();
++            dir += ".backups";
++            return file.parent_path() / dir;
++        }
++
++        // Sort by modification time, then name if two publications have the same timestamp.
++        using Backup = std::pair<fs::file_time_type, fs::path>;
++        std::vector<Backup> backups(const fs::path &file)
++        {
++            const auto prefix = (fs::path(file.stem()) += "_").native();
++            std::vector<Backup> found;
++            std::error_code ec;
++            for (fs::directory_iterator it(backupDir(file), ec), end; !ec && it != end; it.increment(ec))
++            {
++                const auto &p = it->path();
++                if (p.extension() != ".ps2" || !p.filename().native().starts_with(prefix)) continue;
++                std::error_code error;
++                if (!fs::is_regular_file(it->symlink_status(error))) continue;
++                const auto time = it->last_write_time(error);
++                if (!error) found.emplace_back(time, p);
++            }
++            std::sort(found.rbegin(), found.rend());
++            return found;
++        }
++
++        std::string timestamp()
++        {
++            const auto now = std::chrono::system_clock::now();
++            const auto time = std::chrono::system_clock::to_time_t(now);
++            std::tm tm{};
++#ifdef _WIN32
++            gmtime_s(&tm, &time);
++#else
++            gmtime_r(&time, &tm);
++#endif
++            char date[32]{};
++            std::strftime(date, sizeof(date), "%Y%m%d-%H%M%S", &tm);
++            char us[16]{};
++            std::snprintf(us, sizeof(us), "-%06lld", static_cast<long long>(
++                std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() % 1000000));
++            return std::string(date) + us;
++        }
++
++        enum class Status { Missing, Empty, Good, Damaged, Unusable };
++
++        Status inspect(const fs::path &file, Bytes &data, bool writable = false)
++        {
++            data.clear();
++            std::error_code ec;
++            const auto status = fs::symlink_status(file, ec);
++            if (status.type() == fs::file_type::not_found) return Status::Missing;
++            if (ec || !fs::is_regular_file(status)) return Status::Unusable;
++#ifdef _WIN32
++            if (writable)
++            {
++                // An application may permit reads but deny replacing the open file.
++                HANDLE probe = CreateFileW(file.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++                if (probe == INVALID_HANDLE_VALUE) return Status::Unusable;
++                CloseHandle(probe);
++                if (GetFileAttributesW(file.c_str()) & FILE_ATTRIBUTE_READONLY) return Status::Unusable;
++            }
++#else
++            (void)writable;
++#endif
++            const auto size = fs::file_size(file, ec);
++            if (ec) return Status::Unusable;
++            auto f = openFile(file, false);
++            if (!f) return Status::Unusable;
++            if (size == 0) return Status::Empty;
++            if (size != kCardBytes) return Status::Damaged;
++            Bytes bytes(kCardBytes);
++            if (std::fread(bytes.data(), 1, bytes.size(), f.get()) != bytes.size() ||
++                std::fgetc(f.get()) != EOF || std::ferror(f.get())) return Status::Unusable;
++            data.swap(bytes);
++            return cardProblem(data.data(), data.size()).empty() ? Status::Good : Status::Damaged;
++        }
++
++        // Keep the original in place until its durable quarantine copy and replacement both exist.
++        bool quarantine(const fs::path &file)
++        {
++            auto original = openFile(file, false);
++            if (!original) return false;
++            const auto aside = beside(file, "damaged-" + timestamp());
++            return writeAtomic(aside, [&](std::FILE *out) {
++                std::array<uint8_t, 16384> block;
++                for (;;)
++                {
++                    const auto count = std::fread(block.data(), 1, block.size(), original.get());
++                    if (std::fwrite(block.data(), 1, count, out) != count) return false;
++                    if (count < block.size()) return std::feof(original.get()) && !std::ferror(original.get());
++                }
++            }, false);
++        }
++
++        std::chrono::seconds backupInterval()
++        {
++            if (const char *text = std::getenv("PS2_MC_BACKUP_INTERVAL_SEC"))
++            {
++                const char *end = text + std::strlen(text);
++                int value = 0;
++                const auto parsed = std::from_chars(text, end, value);
++                if (parsed.ec == std::errc{} && parsed.ptr == end && value >= 0)
++                    return std::chrono::seconds(value);
++            }
++            return std::chrono::seconds(900);
++        }
++
++        enum class BackupResult { Kept, NoValidPreimage, Failed };
++
++        BackupResult backUp(const fs::path &file)
++        {
++            Bytes current;
++            const auto state = inspect(file, current);
++            if (state == Status::Missing || state == Status::Empty || state == Status::Damaged) return BackupResult::NoValidPreimage;
++            if (state != Status::Good) return BackupResult::Failed;
++            auto copies = backups(file);
++            Bytes latest;
++            if (copies.empty() || inspect(copies.front().second, latest) != Status::Good || latest != current)
++            {
++                std::error_code ec;
++                fs::create_directories(backupDir(file), ec);
++                if (ec) return BackupResult::Failed;
++                auto name = file.stem();
++                name += "_" + timestamp() + ".ps2";
++                if (!writeImage(backupDir(file) / name, current, false)) return BackupResult::Failed;
++                copies = backups(file);
++            }
++            for (size_t i = 10; i < copies.size(); ++i)
++            {
++                std::error_code ec;
++                fs::remove(copies[i].second, ec);
++                if (ec) return BackupResult::Failed;
++            }
++            return BackupResult::Kept;
++        }
++
++        bool lockBriefly(std::unique_lock<std::mutex> &lock)
++        {
++            for (int i = 0; i < 20; ++i)
++            {
++                if (lock.try_lock()) return true;
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            }
++            return false;
++        }
++    }
++
++    void chunkEcc(const uint8_t *chunk, uint8_t *ecc)
++    {
++        uint8_t column = 0x77, line0 = 0x7F, line1 = 0x7F;
++        for (unsigned i = 0; i < 128; ++i)
++        {
++            column ^= kEcc.column[chunk[i]];
++            if (kEcc.odd[chunk[i]])
++            {
++                line0 ^= static_cast<uint8_t>(~i);
++                line1 ^= static_cast<uint8_t>(i);
++            }
++        }
++        ecc[0] = column;
++        ecc[1] = line0 & 0x7F;
++        ecc[2] = line1 & 0x7F;
++    }
++
++    void pageEcc(const uint8_t *page, uint8_t *spare)
++    {
++        for (unsigned i = 0; i < 4; ++i) chunkEcc(page + i * 128, spare + i * 3);
++        std::fill_n(spare + 12, 4, uint8_t{0});
++    }
++
++    bool chunkReadable(const uint8_t *chunk, const uint8_t *stored)
++    {
++        uint8_t ecc[3];
++        chunkEcc(chunk, ecc);
++        const uint8_t col = ecc[0] ^ stored[0], lo = ecc[1] ^ stored[1], hi = ecc[2] ^ stored[2];
++        if (bits(col) + bits(lo) + bits(hi) <= 1) return true;
++        // A single data error flips exactly one member of every complementary parity pair.
++        return !(col & 0x88) && !(lo & 0x80) && !(hi & 0x80) &&
++               (lo ^ hi) == 0x7F && ((col >> 4) ^ (col & 7)) == 7;
++    }
++
++    std::string cardProblem(const uint8_t *data, size_t size)
++    {
++        if (!data || size != kCardBytes) return "expected " + std::to_string(kCardBytes) + " card bytes";
++        for (size_t page = 0; page < kPages; ++page)
++        {
++            const uint8_t *p = data + page * kPageBytes, *spare = p + kPageDataBytes;
++            if (spare[15] == 0xFF) continue;
++            for (unsigned i = 0; i < 4; ++i)
++                if (!chunkReadable(p + i * 128, spare + i * 3)) return "unreadable ECC on page " + std::to_string(page);
++        }
++        if (data[kPageBytes - 1] != 0xFF)
++        {
++            constexpr char magic[] = "Sony PS2 Memory Card Format ";
++            constexpr uint8_t geometry[] = {0, 2, 2, 0, 16, 0};
++            constexpr uint8_t clusters[] = {0, 0x20, 0, 0};
++            if (std::memcmp(data, magic, sizeof(magic) - 1) || std::memcmp(data + 40, geometry, sizeof(geometry)) ||
++                std::memcmp(data + 48, clusters, sizeof(clusters))) return "invalid 8 MiB card superblock";
++        }
++        return {};
++    }
++
++    struct RawMemoryCard::State
++    {
++        CardFileLock namedLock, freshLock;
++        fs::path path;
++        Bytes data;
++        Usage usage;
++        bool dirty = false, warned = false, backedUp = false;
++        unsigned quiet = 0;
++        std::chrono::steady_clock::time_point lastBackup;
++    };
++
++    RawMemoryCard::RawMemoryCard() = default;
++    RawMemoryCard::~RawMemoryCard() { close(); }
++
++    bool RawMemoryCard::open(const fs::path &path)
++    {
++        std::lock_guard lock(m_mutex);
++        if (!flushLocked()) return false;
++        m_state.reset();
++        if (path.empty()) return false;
++        std::error_code ec;
++        const auto named = fs::absolute(path, ec);
++        if (ec) return false;
++        fs::create_directories(named.parent_path(), ec);
++        if (ec) { warn(named, "cannot open card directory; slot empty"); return false; }
++        auto state = std::make_unique<State>();
++        if (!state->namedLock.take(named))
++        {
++            warn(named, "cannot acquire exclusive card lock; slot empty");
++            return false;
++        }
++        state->path = named;
++        auto status = inspect(named, state->data, true);
++        if (status == Status::Damaged || status == Status::Empty)
++        {
++            const auto copies = backups(named);
++            if (status == Status::Empty && !copies.empty()) status = Status::Damaged;
++            if (status == Status::Damaged)
++            {
++                Bytes restored;
++                for (const auto &copy : copies)
++                {
++                    if (inspect(copy.second, restored) != Status::Good) continue;
++                    if (!quarantine(named))
++                    {
++                        warn(named, "could not preserve damaged original");
++                        status = Status::Unusable;
++                        break;
++                    }
++                    state->dirty = !writeImage(named, restored, true, true);
++                    warn(named, state->dirty ? "quarantined original; recovered image pending publication"
++                                             : "damaged original quarantined; restored a verified backup");
++                    state->data.swap(restored);
++                    status = Status::Good;
++                    break;
++                }
++                if (status == Status::Damaged && state->data.size() == kCardBytes && quarantine(named))
++                {
++                    warn(named, "unreadable pages preserved in quarantine; mounting original image");
++                    status = Status::Good;
++                }
++            }
++        }
++        if (status == Status::Damaged || status == Status::Unusable)
++        {
++            state->path = beside(named, "fresh");
++            warn(named, "cannot mount original; checking sibling fresh card");
++            if (!state->freshLock.take(state->path))
++            {
++                warn(state->path, "cannot acquire exclusive card lock; slot empty");
++                return false;
++            }
++            status = inspect(state->path, state->data, true);
++            if (status == Status::Damaged || status == Status::Unusable ||
++                (status == Status::Empty && !backups(state->path).empty()))
++            {
++                warn(state->path, "unusable fresh card; slot empty");
++                return false;
++            }
++        }
++        if (status != Status::Good) state->data.assign(kCardBytes, 0xFF);
++        m_state = std::move(state);
++        return true;
++    }
++
++    bool RawMemoryCard::flushLocked()
++    {
++        if (!m_state || !m_state->dirty) return true;
++        auto &s = *m_state;
++        const auto issue = cardProblem(s.data.data(), s.data.size());
++        const bool must = !issue.empty();
++        if (must && !s.warned)
++        {
++            warn(s.path, issue.c_str());
++            s.warned = true;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (must || (!option("PS2_MC_BACKUP", "0") && (!s.backedUp || now - s.lastBackup >= backupInterval())))
++        {
++            const auto result = backUp(s.path);
++            if (result == BackupResult::Failed)
++            {
++                warn(s.path, "backup failed; keeping previous file and pending writes");
++                return false;
++            }
++            s.lastBackup = now;
++            s.backedUp = result == BackupResult::Kept;
++        }
++        if (!writeImage(s.path, s.data, true, true))
++        {
++            warn(s.path, "atomic publication failed; keeping pending writes");
++            return false;
++        }
++        s.dirty = false;
++        return true;
++    }
++
++    bool RawMemoryCard::flush(bool hurry)
++    {
++        std::unique_lock lock(m_mutex, std::defer_lock);
++        if (!hurry) lock.lock();
++        else if (!lockBriefly(lock)) return false;
++        return flushLocked();
++    }
++
++    void RawMemoryCard::tick()
++    {
++        std::lock_guard lock(m_mutex);
++        if (m_state && m_state->dirty && ++m_state->quiet >= 50)
++        {
++            m_state->quiet = 0;
++            flushLocked();
++        }
++    }
++
++    bool RawMemoryCard::saveAfterCrash(fs::path *outPath)
++    {
++        std::unique_lock lock(m_mutex, std::defer_lock);
++        if (!lockBriefly(lock) || !m_state || !m_state->dirty) return false;
++        const auto crash = beside(m_state->path, "crash");
++        CardFileLock guard;
++        if (!guard.take(crash) || !writeImage(crash, m_state->data, true)) return false;
++        if (outPath) *outPath = crash;
++        return true;
++    }
++
++    bool RawMemoryCard::close(bool flushPending)
++    {
++        std::lock_guard lock(m_mutex);
++        if (flushPending && !flushLocked()) return false;
++        m_state.reset();
++        return true;
++    }
++
++    bool RawMemoryCard::present() const
++    {
++        std::lock_guard lock(m_mutex);
++        return m_state != nullptr;
++    }
++
++    size_t RawMemoryCard::readBytes(size_t address, uint8_t *out, size_t count)
++    {
++        std::lock_guard lock(m_mutex);
++        if (!m_state || !out || !count || address >= kCardBytes) return 0;
++        count = std::min(count, kCardBytes - address);
++        std::memcpy(out, m_state->data.data() + address, count);
++        ++m_state->usage.reads;
++        return count;
++    }
++
++    size_t RawMemoryCard::writeBytes(size_t address, const uint8_t *data, size_t count)
++    {
++        std::lock_guard lock(m_mutex);
++        if (!m_state || !data || !count || address >= kCardBytes) return 0;
++        count = std::min(count, kCardBytes - address);
++        std::memcpy(m_state->data.data() + address, data, count);
++        ++m_state->usage.writes;
++        m_state->dirty = true;
++        m_state->quiet = 0;
++        return count;
++    }
++
++    bool RawMemoryCard::eraseBlock(uint32_t page)
++    {
++        std::lock_guard lock(m_mutex);
++        if (!m_state || page >= kPages) return false;
++        const auto start = (page / kBlockPages) * kBlockPages * kPageBytes;
++        std::fill_n(m_state->data.begin() + start, kPageBytes * kBlockPages, uint8_t{0xFF});
++        ++m_state->usage.erases;
++        m_state->dirty = true;
++        m_state->quiet = 0;
++        return true;
++    }
++
++    std::vector<uint8_t> RawMemoryCard::snapshot() const
++    {
++        std::lock_guard lock(m_mutex);
++        return m_state ? m_state->data : Bytes{};
++    }
++
++    Usage RawMemoryCard::usage() const
++    {
++        std::lock_guard lock(m_mutex);
++        return m_state ? m_state->usage : Usage{};
++    }
++}
+diff --git a/ps2xIOP/src/sio2/ps2_mcfs.cpp b/ps2xIOP/src/sio2/ps2_mcfs.cpp
+new file mode 100644
+index 0000000..9f381e4
+--- /dev/null
++++ b/ps2xIOP/src/sio2/ps2_mcfs.cpp
+@@ -0,0 +1,308 @@
++#include "ps2x/iop/ps2_mcfs.h"
++
++#include <algorithm>
++#include <cstring>
++#include <string_view>
++#include <utility>
++
++// Where each rule comes from (public documentation and permissive sources only):
++//   [mymc]  mymc by Ross Ridge, public domain (https://github.com/ps2dev/mymc): ps2mc.py for the superblock (pack_superblock's
++//           layout), the FAT reached through the indirect FAT (read_fat_cluster, read_fat, lookup_fat), the chains (fat_chain),
++//           folders (path_search, search_directory, _directory) and paths (pathname_split); ps2mc_dir.py for the entry layout
++//           (_dirent_fmt) and the mode bits.
++//   [nr]    ps2-native-recomp's scripts/mcformat.py, which checks a card by the same rules (check_file_system) and found that only the top
++//           folder's "." entry holds the entry count: a folder below it takes the count from its entry in the parent. Its checks also
++//           follow ps2sdk's mcman (AFL-2.0), as its docstring says.
++// The numbers: a page has 512 data bytes and 16 spare bytes ([mymc] _calculate_derived: 4 spare bytes per 128); a cluster is two
++// pages; the FAT has one 32-bit entry per allocatable cluster, bit 31 set for "in use", the other 31 bits the next cluster of the
++// chain, 0xFFFFFFFF its last cluster; a folder is a chain of 512-byte entries.
++
++namespace ps2x::iop::mcfs {
++
++namespace {
++
++constexpr char kMagic[] = "Sony PS2 Memory Card Format ";   // 28 bytes, the start of the superblock in page 0 [mymc]
++constexpr std::uint32_t kEntryBytes = 512;
++constexpr std::uint32_t kInUse = 0x80000000u, kChainEnd = 0xFFFFFFFFu;
++constexpr std::uint32_t kIndirectSlots = 32;                 // the superblock's indirect FAT list [mymc] pack_superblock
++
++std::uint16_t u16(const std::uint8_t *p) { return static_cast<std::uint16_t>(p[0] | p[1] << 8); }
++std::uint32_t u32(const std::uint8_t *p) { return static_cast<std::uint32_t>(p[0] | p[1] << 8 | p[2] << 16 | static_cast<std::uint32_t>(p[3]) << 24); }
++std::string num(std::uint64_t n) { return std::to_string(n); }
++
++}
++
++Card::Card(const std::uint8_t *data, std::size_t size) : data_(data) {
++    if (!data || size < 512) {
++        problem_ = "too short for a memory card (" + num(size) + " bytes; its first page alone has 512)";
++        return;
++    }
++    // The superblock is in page 0's data bytes, the same place in both layouts. Its fields, in [mymc] pack_superblock's order
++    // ("<28s12sHHHHLLLLLL8x128s128sbbxx"): magic, version, page size, pages per cluster, pages per erase block, a word, clusters on
++    // the card, the first allocatable cluster, the number of allocatable clusters, the top folder's cluster, the two backup blocks,
++    // 8 unused bytes, the indirect FAT list (32 words), the bad block list (32 words), card type and flags.
++    if (std::memcmp(data, kMagic, sizeof kMagic - 1) != 0) {
++        problem_ = "not a formatted card: its first page does not start with \"Sony PS2 Memory Card Format\"";
++        return;
++    }
++    page_ = u16(data + 40);
++    pages_per_cluster_ = u16(data + 42);
++    clusters_ = u32(data + 48);
++    alloc_offset_ = u32(data + 52);
++    alloc_end_ = u32(data + 56);
++    root_ = u32(data + 60);
++    for (std::uint32_t i = 0; i < kIndirectSlots; ++i) indirect_[i] = u32(data + 80 + 4 * i);
++    if (page_ != 512) {
++        problem_ = "its superblock gives pages of " + num(page_) + " bytes; a card's pages have 512";
++        return;
++    }
++    if (pages_per_cluster_ < 1 || pages_per_cluster_ > 16) {
++        problem_ = "its superblock gives " + num(pages_per_cluster_) + " pages per cluster (a card has 2)";
++        return;
++    }
++    const auto erasePages = u16(data + 44);
++    if (!erasePages || erasePages % pages_per_cluster_ != 0 ||
++        (std::uint64_t{clusters_} * pages_per_cluster_) % erasePages != 0) {
++        problem_ = "invalid erase-block geometry";
++        return;
++    }
++    cluster_ = page_ * pages_per_cluster_;
++    // The image holds every page of the card, with its spare bytes or without them.
++    const std::uint64_t pages = std::uint64_t{clusters_} * pages_per_cluster_, spare = page_ / 32;
++    if (clusters_ && size == pages * (page_ + spare)) stride_ = page_ + static_cast<std::uint32_t>(spare);
++    else if (clusters_ && size == pages * page_) stride_ = page_;
++    else {
++        problem_ = "the image holds " + num(size) + " bytes, but its superblock's " + num(pages) + " pages take " + num(pages * (page_ + spare)) +
++                   " with their spare bytes or " + num(pages * page_) + " without";
++        return;
++    }
++    if (alloc_offset_ == 0 || alloc_offset_ >= clusters_ || alloc_end_ == 0 || std::uint64_t{alloc_offset_} + alloc_end_ > clusters_) {
++        problem_ = "its superblock's areas do not fit the card (first allocatable cluster " + num(alloc_offset_) + ", " + num(alloc_end_) +
++                   " allocatable clusters, " + num(clusters_) + " clusters in all)";
++        return;
++    }
++    if (root_ >= alloc_end_) {
++        problem_ = "its top folder starts at allocatable cluster " + num(root_) + ", past the last one (" + num(alloc_end_ - 1) + ")";
++        return;
++    }
++    const std::uint32_t per = cluster_ / 4;
++    const std::uint64_t fat_clusters = (std::uint64_t{alloc_end_} + per - 1) / per;
++    if ((fat_clusters + per - 1) / per > kIndirectSlots) {
++        problem_ = "its " + num(alloc_end_) + " allocatable clusters need more FAT than the superblock's indirect list can reach";
++        return;
++    }
++    // The top folder must be readable: its "." entry gives its entry count [nr].
++    std::vector<Entry> top;
++    std::string why;
++    if (!entries(Folder{root_, word(alloc_offset_ + root_, 1)}, top, why)) problem_ = why;
++}
++
++std::uint32_t Card::word(std::uint32_t cluster, std::uint32_t index) const {
++    const std::uint64_t at = std::uint64_t{cluster} * cluster_ + std::uint64_t{index} * 4;
++    return u32(data_ + (at / page_) * stride_ + at % page_);
++}
++
++void Card::copyCluster(std::uint32_t cluster, std::uint8_t *out) const {
++    for (std::uint32_t p = 0; p < pages_per_cluster_; ++p)
++        std::memcpy(out + std::size_t{p} * page_, data_ + (std::uint64_t{cluster} * pages_per_cluster_ + p) * stride_, page_);
++}
++
++// The FAT entry of allocatable cluster n. The FAT's clusters are listed by the indirect FAT, whose clusters the superblock lists;
++// both kinds are absolute cluster numbers in the table area before the first allocatable cluster [mymc] read_fat_cluster, read_fat; [nr].
++bool Card::fat(std::uint32_t n, std::uint32_t &entry, std::string &why) const {
++    const std::uint32_t per = cluster_ / 4, fat_index = n / per, slot = fat_index / per;
++    const std::uint32_t indirect = indirect_[slot];
++    if (indirect == 0 || indirect >= alloc_offset_) {
++        why = "the superblock's indirect FAT list gives cluster " + num(indirect) + ", outside the table area (clusters 1 to " +
++              num(alloc_offset_ - 1) + ")";
++        return false;
++    }
++    const std::uint32_t table = word(indirect, fat_index % per);
++    if (table == 0 || table >= alloc_offset_) {
++        why = "the indirect FAT gives cluster " + num(table) + " for FAT cluster " + num(fat_index) + ", outside the table area (clusters 1 to " +
++              num(alloc_offset_ - 1) + ")";
++        return false;
++    }
++    entry = word(table, n % per);
++    return true;
++}
++
++// Validate the complete chain before sizing the caller's output. Extra allocated
++// clusters may follow the logical end of a file, but must still terminate.
++bool Card::chain(std::uint32_t first, std::uint64_t bytes, const std::string &what,
++                 std::vector<std::uint8_t> &out, std::string &why) const {
++    out.clear();
++    if (!bytes) return true;
++    const auto need = (bytes + cluster_ - 1) / cluster_;
++    if (need > alloc_end_) {
++        why = what + " exceeds the card's allocation area";
++        return false;
++    }
++    std::vector<bool> seen(alloc_end_);
++    std::vector<std::uint32_t> used;
++    for (std::uint32_t cur = first; ; ) {
++        if (cur >= alloc_end_ || seen[cur]) {
++            why = what + " has an out-of-range or repeated FAT cluster " + num(cur);
++            return false;
++        }
++        seen[cur] = true;
++        std::uint32_t entry;
++        if (!fat(cur, entry, why)) return false;
++        if (!(entry & kInUse)) {
++            why = what + " references a free cluster";
++            return false;
++        }
++        if (used.size() < need) used.push_back(cur);
++        if (entry == kChainEnd) break;
++        cur = entry & ~kInUse;
++    }
++    if (used.size() != need) {
++        why = what + " ends before its declared length";
++        return false;
++    }
++    out.resize(used.size() * cluster_);
++    for (std::size_t i = 0; i < used.size(); ++i)
++        copyCluster(alloc_offset_ + used[i], out.data() + i * cluster_);
++    out.resize(static_cast<std::size_t>(bytes));
++    return true;
++}
++
++// Every entry of a folder, deleted ones too. An entry, [mymc] ps2mc_dir.py _dirent_fmt ("<HHL8sLL8sL28x448s"): mode, a half word,
++// length, created, first cluster, its index in the parent, modified, attributes, 28 unused bytes, the name (up to its first 0).
++bool Card::entries(const Folder &folder, std::vector<Entry> &out, std::string &why) const {
++    out.clear();
++    if (folder.count < 2) {
++        why = "folder at cluster " + num(folder.cluster) + ": it says it has " + num(folder.count) + " entries; a folder has at least \".\" and \"..\"";
++        return false;
++    }
++    if (std::uint64_t{folder.count} * kEntryBytes > std::uint64_t{alloc_end_} * cluster_) {
++        why = "folder at cluster " + num(folder.cluster) + ": it says it has " + num(folder.count) + " entries, more than the card can hold";
++        return false;
++    }
++    std::vector<std::uint8_t> bytes;
++    if (!chain(folder.cluster, std::uint64_t{folder.count} * kEntryBytes, "folder at cluster " + num(folder.cluster), bytes, why)) return false;
++    for (std::uint32_t i = 0; i < folder.count; ++i) {
++        const std::uint8_t *e = bytes.data() + std::size_t{i} * kEntryBytes;
++        Entry entry;
++        entry.mode = u16(e);
++        entry.length = u32(e + 4);
++        entry.cluster = u32(e + 16);
++        const std::uint8_t *name = e + 64, *end = std::find(name, e + kEntryBytes, std::uint8_t{0});
++        entry.name.assign(reinterpret_cast<const char *>(name), static_cast<std::size_t>(end - name));
++        if (i >= 2 && (entry.mode & kModeExists)) {
++            const bool file = (entry.mode & kModeFile) != 0;
++            const auto bytesNeeded = entry.folder() ? std::uint64_t{entry.length} * kEntryBytes : entry.length;
++            if (file == entry.folder() || (bytesNeeded && entry.cluster >= alloc_end_) ||
++                bytesNeeded > std::uint64_t{alloc_end_} * cluster_) {
++                why = "invalid live directory entry at index " + num(i);
++                out.clear();
++                return false;
++            }
++        }
++        out.push_back(std::move(entry));
++    }
++    const auto dot = [](const Entry &e, const char *name) { return e.name == name && (e.mode & kModeExists) && e.folder(); };
++    if (!dot(out[0], ".") || !dot(out[1], "..")) {
++        why = "folder at cluster " + num(folder.cluster) + ": its first two entries are not \".\" and \"..\" (a damaged folder)";
++        out.clear();
++        return false;
++    }
++    return true;
++}
++
++// Follows `path` from the top folder [mymc] path_search: "." stays, ".." goes up (the top folder's parent is itself), every other name
++// must be an existing entry of the folder reached so far, and only the last one may be a file. `folder` is the folder the path names
++// (or, for a file, the folder that holds it); `entry` the entry of the last name; `top` says the path names the top folder.
++bool Card::walk(const std::string &path, Folder &folder, Entry &entry, bool &top, std::string &why) const {
++    struct Step { Folder folder; Entry entry; };
++    std::vector<Step> steps{{{root_, word(alloc_offset_ + root_, 1)}, {}}};
++    std::vector<bool> ancestors(alloc_end_);
++    ancestors[root_] = true;
++    bool file = false;
++    std::string_view rest(path);
++    while (!rest.empty()) {
++        const auto slash = rest.find('/');
++        const auto name = rest.substr(0, slash);
++        rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1);
++        if (name.empty()) continue;
++        if (file) { why = entry.name + " is a file"; return false; }
++        if (name == ".") continue;
++        if (name == "..") {
++            if (steps.size() > 1) {
++                ancestors[steps.back().folder.cluster] = false;
++                steps.pop_back();
++            }
++            continue;
++        }
++        std::vector<Entry> children;
++        if (!entries(steps.back().folder, children, why)) return false;
++        const auto found = std::find_if(children.begin() + 2, children.end(), [&](const Entry &e) {
++            return (e.mode & kModeExists) && e.name == name;
++        });
++        if (found == children.end()) { why = "entry not found"; return false; }
++        if (found->folder()) {
++            if (found->cluster >= alloc_end_ || ancestors[found->cluster]) {
++                why = "out-of-range or cyclic directory"; return false;
++            }
++            ancestors[found->cluster] = true;
++            steps.push_back({{found->cluster, found->length}, std::move(*found)});
++        } else {
++            file = true;
++            entry = std::move(*found);
++        }
++    }
++    top = !file && steps.size() == 1;
++    folder = steps.back().folder;
++    if (!file) entry = std::move(steps.back().entry);
++    return true;
++}
++
++bool Card::read(const std::string &path, std::vector<std::uint8_t> &out, std::string &why) const {
++    out.clear();
++    why.clear();
++    if (!ok()) { why = problem_; return false; }
++    Folder folder;
++    Entry entry;
++    bool top = false;
++    if (!walk(path, folder, entry, top, why)) return false;
++    if (top || entry.folder()) {
++        why = "requested entry is a folder";   // for a folder, walk gives the folder itself
++        return false;
++    }
++    return chain(entry.cluster, entry.length, "file " + entry.name, out, why);
++}
++
++bool Card::list(const std::string &path, std::vector<Entry> &out, std::string &why) const {
++    out.clear();
++    why.clear();
++    if (!ok()) { why = problem_; return false; }
++    Folder folder;
++    Entry entry;
++    bool top = false;
++    if (!walk(path, folder, entry, top, why)) return false;
++    if (!top && !entry.folder()) {
++        why = entry.name + " is a file, not a folder";
++        return false;
++    }
++    std::vector<Entry> all;
++    if (!entries(folder, all, why)) return false;
++    for (std::size_t i = 2; i < all.size(); ++i)
++        if (all[i].mode & kModeExists) out.push_back(std::move(all[i]));
++    return true;
++}
++
++bool Card::find(const std::string &path, Entry &out, std::string &why) const {
++    out = {};
++    why.clear();
++    if (!ok()) { why = problem_; return false; }
++    Folder folder;
++    bool top = false;
++    if (!walk(path, folder, out, top, why)) return false;
++    if (top) {
++        why = "the top folder has no entry of its own";
++        return false;
++    }
++    return true;
++}
++
++}
+diff --git a/ps2xIOP/tests/iop_sio2_mc_tests.cpp b/ps2xIOP/tests/iop_sio2_mc_tests.cpp
+new file mode 100644
+index 0000000..e5557ea
+--- /dev/null
++++ b/ps2xIOP/tests/iop_sio2_mc_tests.cpp
+@@ -0,0 +1,188 @@
++#include "iop_compat_test_support.h"
++#include "sio2_card_fixture.h"
++#include "emulator/core/iop_sio2.h"
++
++namespace
++{
++    using namespace sio2_test;
++    using namespace ps2x::iop;
++    constexpr uint32_t base = 0x10000, reg = 0x1F808200, inStride = 144, outStride = 20;
++    constexpr uint32_t input1 = 0x1800, input2 = 0x2400;
++    constexpr uint32_t output1 = 0x3000, output2 = 0x3200, output3 = 0x3300;
++    constexpr uint32_t page = static_cast<uint32_t>(cluster(4) / mc::kPageDataBytes);
++
++    // A guest module drives real MMIO stores and both dmacman imports. Its three
++    // channel 11/12 transfers use 16, 4, and 4 descriptors without rewinding SEND3.
++    class TransferModule
++    {
++    public:
++        iop_test::Irx image{base, 0x3800};
++        uint32_t pc = 0;
++        void emit(uint32_t op) { image.words(pc, {op}); pc += 4; }
++        void li(unsigned r, uint32_t value)
++        {
++            emit(0x3C000000u | r << 16 | (value >> 16));
++            emit(0x34000000u | r << 21 | r << 16 | (value & 0xFFFF));
++        }
++        void regWrite(unsigned offset, uint32_t value)
++        {
++            li(25, reg);
++            li(8, value);
++            emit(0xAF280000u | offset); // sw t0,offset(t9)
++        }
++        void saveRegister(unsigned offset, uint32_t dest)
++        {
++            li(25, reg);
++            emit(0x8F280000u | offset); // lw t0,offset(t9)
++            emit(0);
++            li(9, base + dest);
++            emit(0xAD280000u); // sw t0,0(t1)
++        }
++        void packet(uint32_t buffer, unsigned index, int port, const Bytes &bytes, unsigned reply, bool writeDescriptor = true)
++        {
++            check(bytes.size() <= inStride && reply <= outStride, "fixture packet exceeds BCR");
++            if (writeDescriptor)
++                regWrite(4 * index, static_cast<uint32_t>(port | (bytes.size() << 8) | (reply << 18)));
++            auto dst = image.bytes.begin() + 0x100 + buffer + index * inStride;
++            std::fill_n(dst, inStride, 0xC9); // detect accidental use of DMA padding
++            std::copy(bytes.begin(), bytes.end(), dst);
++        }
++        void dma(unsigned channel, uint32_t offset, unsigned words, unsigned blocks)
++        {
++            li(4, channel); li(5, base + offset); li(6, words); li(7, blocks);
++            emit(0x0C000000u | ((base + 0x1014) >> 2)); emit(0); // dmac_request
++            li(4, channel);
++            emit(0x0C000000u | ((base + 0x101C) >> 2)); emit(0); // dmac_transfer
++        }
++        TransferModule()
++        {
++            image.words(0x1000, {0x41E00000,0,0x101,0x63616D64,0x006E616D, // "dmacman"
++                                  0x03E00008,0x2400001C,0x03E00008,0x24000020,0,0});
++            emit(0x27BDFFE0u); emit(0xAFBF001Cu);
++            regWrite(0x68, 0x0C);
++            Bytes pages[2];
++            const auto raw = rawImage();
++            for (int p = 0; p < 2; ++p)
++            {
++                pages[p].resize(mc::kPageBytes);
++                std::copy_n(raw.data() + page * 512, 512, pages[p].data());
++                std::memcpy(pages[p].data(), p ? "two!" : "one!", 4);
++                mc::pageEcc(pages[p].data(), pages[p].data() + 512);
++                packet(input1, p, p + 2, {0x81,0x22,static_cast<uint8_t>(page),0,0,0}, 8);
++            }
++            unsigned index = 2;
++            for (size_t offset = 0; offset < mc::kPageBytes; offset += 128)
++            {
++                const auto n = std::min<size_t>(128, mc::kPageBytes - offset);
++                for (int p = 0; p < 2; ++p)
++                {
++                    Bytes fragment{0x81,0x42,static_cast<uint8_t>(n)};
++                    fragment.insert(fragment.end(), pages[p].begin() + offset, pages[p].begin() + offset + n);
++                    packet(input1, index++, p, fragment, 8);
++                }
++            }
++            for (int p = 0; p < 2; ++p)
++                packet(input1, index++, p, {1,0x42,0,0,0,0,0,0,0}, 9);
++            for (int p = 0; p < 2; ++p)
++                packet(input1, index++, p + 2, {0x81,0x26}, 13);
++            check(index == 16, "full queue");
++            dma(11, input1, inStride / 4, 16);
++            dma(12, output1, outStride / 4, 16);
++            regWrite(0x68, 1);
++            saveRegister(0x80, 0x3500);
++            regWrite(0x80, 1);
++            saveRegister(0x80, 0x3504);
++            for (int p = 0; p < 2; ++p)
++                packet(input2, p, p + 2, {0x81,0x23,static_cast<uint8_t>(page),0,0,0}, 8, false);
++            for (int p = 0; p < 2; ++p)
++                packet(input2, 2 + p, p, {0x81,0x43,4}, 10);
++            regWrite(4 * 4, 0);
++            for (auto dst : {output2, output3})
++            {
++                dma(11, input2, inStride / 4, 4);
++                dma(12, dst, outStride / 4, 4);
++            }
++            saveRegister(0x6C, 0x3508);
++            saveRegister(0x70, 0x350C);
++            emit(0x8FBF001Cu); emit(0x27BD0020u); emit(0x03E00008); emit(0x24020001);
++            check(pc < 0x1000, "module code fits before imports");
++        }
++    };
++
++    void runTransfers(bool useTicks)
++    {
++        TempDir t;
++        const auto a = t.path / "a.ps2", b = t.path / u8"卡 B.ps2";
++        const auto seed = withSpare(rawImage());
++        writeFile(a,seed); writeFile(b,seed);
++        setEnv("PS2_SIO2_MC0", a); setEnv("PS2_SIO2_MC1", b);
++        setEnv("PS2_MC_BACKUP","0");
++        g_dodPadStateProvider = [](int p, uint8_t *data) {
++            data[2] = 0xFF;
++            data[3] = p ? 0xBF : 0xDF;
++            return true;
++        };
++        iop_test::Host host;
++        IopSubsystem system(host);
++        // Host configuration uses the same locked slot as the environment path.
++        check(system.clearMemoryCard(1) && system.configureMemoryCard(1, b), "host remount");
++        TransferModule test;
++        test.image.install(host);
++        const auto started = system.loadModuleBuffer(0x1000);
++        check(started.handled && started.startResult == 1, "synthetic module completed");
++        auto ram = [&](uint32_t offset, size_t count) {
++            Bytes data(count);
++            check(system.readMemory(base + offset, data.data(), count), "read DMA result");
++            return data;
++        };
++        for (unsigned p = 0; p < 2; ++p)
++        {
++            auto reply = ram(output1 + (12 + p) * outStride, 9);
++            check(reply[0] == 255 && reply[1] == 0x41 && reply[2] == 0x5A &&
++                  reply[3] == 0xFF && reply[4] == (p ? 0xBF : 0xDF), "distinct pad polls in DMA batch");
++            reply = ram(output1 + (14 + p) * outStride, outStride);
++            check(reply[2] == 0x2B && reply[11] == 0x52 && reply[12] == 0x55 && reply[13] == 0, "card reply and output BCR stride");
++            for (auto dst : {output2, output3})
++            {
++                reply = ram(dst + (2 + p) * outStride, outStride);
++                check(std::memcmp(reply.data()+4, p ? "two!" : "one!", 4) == 0 &&
++                      reply[8] == (reply[4]^reply[5]^reply[6]^reply[7]) && reply[9] == 0x55, "DMA queue rewind and read XOR");
++            }
++        }
++        check(ram(0x3500, 1)[0] == 1 && ram(0x3504, 1)[0] == 0, "CTRL interrupt set and W1C");
++        check((ram(0x3508, 2)[1] & 0x10) && ram(0x350C, 1)[0] == 0x0F, "SIO2 port status registers");
++        system.saveMemoryCardsAfterCrash();
++        check(fs::exists(t.path / "a.crash.ps2") && fs::exists(t.path / u8"卡 B.crash.ps2"), "public crash hook");
++        if (useTicks)
++        {
++            for (int i = 0; i < 49; ++i) system.tickMemoryCardFlush();
++            check(readFile(a) == seed && readFile(b) == seed, "no early publication");
++            system.tickMemoryCardFlush();
++        }
++        else system.shutdown();
++        for (int p = 0; p < 2; ++p)
++        {
++            auto bytes = readFile(p ? b : a);
++            check(mc::cardProblem(bytes.data(), bytes.size()).empty(), "wire-written page and spare ECC");
++            mcfs::Card card(bytes.data(), bytes.size());
++            std::string why;
++            Bytes out;
++            check(card.ok() && card.read("TOP", out, why) && out.size() == 4 &&
++                  std::memcmp(out.data(), p ? "two!" : "one!", 4) == 0, "read guest-written file through mcfs");
++            check(card.read("DIR/SAVE", out, why) && out == payload(), "other file intact");
++        }
++        system.shutdown();
++        mc::RawMemoryCard reopened;
++        check(reopened.open(b), "shutdown released card lock");
++        g_dodPadStateProvider = nullptr;
++    }
++}
++
++int main()
++{
++    const iop_test::Test tests[] = {
++        {"guest SIO2 MMIO, DMA 11/12 queue reuse, two pads/cards, VBlank and mcfs", []{ runTransfers(true); }},
++        {"dirty subsystem shutdown publishes both images and releases ownership", []{ runTransfers(false); }},
++    };
++    return iop_test::run(tests);
++}
+diff --git a/ps2xIOP/tests/sio2_card_fixture.h b/ps2xIOP/tests/sio2_card_fixture.h
+new file mode 100644
+index 0000000..e57b128
+--- /dev/null
++++ b/ps2xIOP/tests/sio2_card_fixture.h
+@@ -0,0 +1,145 @@
++#pragma once
++
++#include "ps2x/iop/ps2_mc_card.h"
++#include "ps2x/iop/ps2_mcfs.h"
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++
++namespace sio2_test
++{
++    namespace fs = std::filesystem;
++    namespace mc = ps2x::iop::mc_card;
++    namespace mcfs = ps2x::iop::mcfs;
++    using Bytes = std::vector<uint8_t>;
++
++    inline void check(bool condition, const char *what)
++    {
++        if (!condition) throw std::runtime_error(what);
++    }
++
++    struct TempDir
++    {
++        fs::path path;
++        TempDir()
++        {
++            const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
++            for (unsigned n = 0; ; ++n)
++            {
++                path = fs::temp_directory_path() / ("sio2-test-" + std::to_string(id) + "-" + std::to_string(n));
++                if (fs::create_directory(path)) break;
++            }
++        }
++        ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
++    };
++
++    inline void setEnv(const char *key, const fs::path &value)
++    {
++#ifdef _WIN32
++        check(_wputenv_s(fs::path(key).c_str(), value.c_str()) == 0, "set wide environment");
++#else
++        check((value.empty() ? unsetenv(key) : setenv(key, value.c_str(), 1)) == 0, "set environment");
++#endif
++    }
++
++    inline void writeFile(const fs::path &p, const Bytes &data)
++    {
++        std::ofstream out(p, std::ios::binary);
++        if (!data.empty()) out.write(reinterpret_cast<const char *>(data.data()), data.size());
++        out.close();
++        check(bool(out), "write fixture");
++    }
++
++    inline Bytes readFile(const fs::path &p)
++    {
++        std::ifstream in(p, std::ios::binary | std::ios::ate);
++        check(bool(in), "open fixture");
++        const auto size = in.tellg();
++        check(size >= 0, "size fixture");
++        Bytes bytes(static_cast<size_t>(size));
++        in.seekg(0);
++        if (!bytes.empty()) in.read(reinterpret_cast<char *>(bytes.data()), size);
++        check(bool(in), "read fixture");
++        return bytes;
++    }
++
++    inline void put32(Bytes &b, size_t at, uint32_t v)
++    {
++        for (int i = 0; i < 4; ++i) b.at(at + i) = static_cast<uint8_t>(v >> (8 * i));
++    }
++
++    inline constexpr size_t kCluster = 1024, kAlloc = 40, kFat = 2 * kCluster;
++    inline constexpr size_t cluster(size_t n) { return (kAlloc + n) * kCluster; }
++
++    inline void entry(Bytes &b, size_t at, const char *name, uint16_t mode, uint32_t length, uint32_t first)
++    {
++        std::fill_n(b.begin() + at, 512, uint8_t{0});
++        put32(b, at, mode);
++        put32(b, at + 4, length);
++        put32(b, at + 16, first);
++        std::memcpy(b.data() + at + 64, name, std::strlen(name));
++    }
++
++    inline Bytes payload()
++    {
++        Bytes bytes(2603);
++        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 37 + i / 251);
++        return bytes;
++    }
++
++    inline Bytes rawImage()
++    {
++        Bytes b(mc::kPages * mc::kPageDataBytes, 0xFF);
++        std::memcpy(b.data(), "Sony PS2 Memory Card Format ", 28);
++        put32(b, 40, 0x00020200);
++        put32(b, 44, 16);
++        put32(b, 48, 8192);
++        put32(b, 52, kAlloc);
++        put32(b, 56, 8192 - kAlloc - 16);
++        put32(b, 60, 0);
++        put32(b, 80, 1); // first indirect FAT at absolute cluster 1
++        for (unsigned i = 0; i < 32; ++i) put32(b, kCluster + i * 4, 2 + i);
++        std::fill_n(b.begin() + kFat, 32 * kCluster, uint8_t{0});
++        for (int i : {0, 1, 2, 3, 4, 5, 7, 8}) put32(b, kFat + 4 * i, 0xFFFFFFFF);
++        put32(b, kFat, 0x80000005);
++        put32(b, kFat + 4, 0x80000007);
++        put32(b, kFat + 8, 0x80000008);
++        put32(b, kFat + 32, 0x80000003);
++        const uint16_t dir = mcfs::kModeExists | mcfs::kModeFolder;
++        const uint16_t file = mcfs::kModeExists | mcfs::kModeFile;
++        entry(b, cluster(0), ".", dir, 4, 0);
++        entry(b, cluster(0) + 512, "..", dir, 0, 0);
++        entry(b, cluster(5), "DIR", dir, 4, 1);
++        entry(b, cluster(5) + 512, "TOP", file, 4, 4);
++        entry(b, cluster(1), ".", dir, 0, 0);
++        entry(b, cluster(1) + 512, "..", dir, 0, 0);
++        entry(b, cluster(7), "SAVE", file, 2603, 2);
++        entry(b, cluster(7) + 512, "deleted", 0, 0, 0);
++        std::memcpy(b.data() + cluster(4), "top!", 4);
++        const auto content = payload();
++        size_t offset = 0;
++        for (size_t n : {2, 8, 3})
++        {
++            const auto take = std::min(kCluster, content.size() - offset);
++            std::copy_n(content.begin() + offset, take, b.begin() + cluster(n));
++            offset += take;
++        }
++        return b;
++    }
++
++    inline Bytes withSpare(const Bytes &raw)
++    {
++        Bytes image(mc::kCardBytes, 0xFF);
++        for (size_t i = 0; i < mc::kPages; ++i)
++        {
++            auto *p = image.data() + i * mc::kPageBytes;
++            std::copy_n(raw.data() + i * 512, 512, p);
++            if (!std::all_of(p, p + 512, [](uint8_t b) { return b == 0xFF; })) mc::pageEcc(p, p + 512);
++        }
++        return image;
++    }
++}
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 800357c..4c65d63 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -496,0 +497 @@ private:
++    void tickMemoryCardFlush();
+diff --git a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
+index 7755fe6..8d579fd 100644
+--- a/ps2xRuntime/include/runtime/ps2_pad.h
++++ b/ps2xRuntime/include/runtime/ps2_pad.h
+@@ -6,0 +7,5 @@
++bool dodPeekHostPadInput(uint8_t *data, size_t size);
++bool dodPeekHostPadInput(int port, uint8_t *data, size_t size);
++bool dodReadHostPadInputForPoll(uint8_t *data, size_t size);
++bool dodReadHostPadInputForPoll(int port, uint8_t *data, size_t size);
++
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 62a795d..a22cc90 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -2842,0 +2843 @@ void EeScheduler::processEvent(const EeEvent &event)
++        m_runtime.tickMemoryCardFlush();
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index df1fc40..7cbc6fc 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -2,0 +3 @@
++#include "runtime/ps2_pad.h"
+@@ -299 +300 @@ namespace ps2_stubs
+-                if (g_padOverrideEnabled)
++                if (g_padOverrideEnabled && port == 0)
+@@ -320,0 +322 @@ namespace ps2_stubs
++                    if (port != 0) return false;
+@@ -467 +469,7 @@ namespace ps2_stubs
+-        (void)runtime;
++        const auto port = static_cast<int>(getRegU32(ctx, 4));
++        uint8_t snapshot[32];
++        if (port == 1 && runtime && !dodPeekHostPadInput(port, snapshot, sizeof(snapshot)))
++        {
++            setReturnS32(ctx, kPadStateDisconnected);
++            return;
++        }
+@@ -469,2 +477 @@ namespace ps2_stubs
+-        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+-                                                           static_cast<int>(getRegU32(ctx, 5)));
++        PadPortState *portState = lookupPadPortStateLocked(port, static_cast<int>(getRegU32(ctx, 5)));
+diff --git a/ps2xRuntime/src/lib/dod_gamepad.cpp b/ps2xRuntime/src/lib/dod_gamepad.cpp
+index 74d180a..360b6fc 100644
+--- a/ps2xRuntime/src/lib/dod_gamepad.cpp
++++ b/ps2xRuntime/src/lib/dod_gamepad.cpp
+@@ -27,0 +28 @@ struct Api {
++    API(JoystickGetDeviceInstanceID); API(GameControllerGetJoystick); API(JoystickInstanceID);
+@@ -30,3 +31,10 @@ struct Api {
+-SDL_GameController *pad = nullptr;
+-bool attempted = false, ready = false, enabled = true, rumbleAvailable = false;
+-bool failureLogged = false;
++struct Controller {
++    SDL_GameController *pad = nullptr;
++    SDL_JoystickID instanceId = -1;
++    bool rumbleAvailable = false, failureLogged = false;
++    uint64_t lastOutput = 0;
++    uint16_t lastMotors = 0;
++    std::atomic<uint64_t> request{0}; // monotonic milliseconds : large : small
++};
++Controller pads[2];
++bool attempted = false, ready = false, enabled = true;
+@@ -34,3 +42 @@ bool squareStick = true;
+-uint64_t nextScan = 0, lastOutput = 0;
+-uint16_t lastMotors = 0;
+-std::atomic<uint64_t> request{0}; // monotonic milliseconds : large : small
++uint64_t nextScan = 0;
+@@ -63,0 +70,5 @@ bool initialize() {
++#define LOAD_OPTIONAL_SDL(name) api.name = reinterpret_cast<decltype(api.name)>(GetProcAddress(api.dll, "SDL_" #name))
++    LOAD_OPTIONAL_SDL(JoystickGetDeviceInstanceID);
++    LOAD_OPTIONAL_SDL(GameControllerGetJoystick);
++    LOAD_OPTIONAL_SDL(JoystickInstanceID);
++#undef LOAD_OPTIONAL_SDL
+@@ -88,5 +99,5 @@ bool initialize() {
+-void closePad() {
+-    if (pad) {
+-        if (rumbleAvailable) api.GameControllerRumble(pad, 0, 0, 0);
+-        api.GameControllerClose(pad);
+-        pad = nullptr;
++void closePad(Controller &c) {
++    if (c.pad) {
++        if (c.rumbleAvailable) api.GameControllerRumble(c.pad, 0, 0, 0);
++        api.GameControllerClose(c.pad);
++        c.pad = nullptr;
+@@ -94,2 +105,4 @@ void closePad() {
+-    request.store(0, std::memory_order_release);
+-    lastMotors = 0; lastOutput = 0; rumbleAvailable = false;
++    c.instanceId = -1;
++    c.failureLogged = false;
++    c.request.store(0, std::memory_order_release);
++    c.lastMotors = 0; c.lastOutput = 0; c.rumbleAvailable = false;
+@@ -97,2 +110,2 @@ void closePad() {
+-void motors(bool focused, uint64_t now) {
+-    const uint64_t r = request.load(std::memory_order_acquire);
++void motors(Controller &c, bool focused, uint64_t now) {
++    const uint64_t r = c.request.load(std::memory_order_acquire);
+@@ -102,2 +115,2 @@ void motors(bool focused, uint64_t now) {
+-    if (!focused) request.store(0, std::memory_order_release);
+-    if (!rumbleAvailable || (value == lastMotors && (!value || now - lastOutput < 100))) return;
++    if (!focused) c.request.store(0, std::memory_order_release);
++    if (!c.rumbleAvailable || (value == c.lastMotors && (!value || now - c.lastOutput < 100))) return;
+@@ -105 +118 @@ void motors(bool focused, uint64_t now) {
+-    const int result = api.GameControllerRumble(pad, static_cast<Uint16>((value >> 8) * 257u),
++    const int result = api.GameControllerRumble(c.pad, static_cast<Uint16>((value >> 8) * 257u),
+@@ -107,2 +120,2 @@ void motors(bool focused, uint64_t now) {
+-    if (result != 0 && !failureLogged) {
+-        failureLogged = true;
++    if (result != 0 && !c.failureLogged) {
++        c.failureLogged = true;
+@@ -111 +124 @@ void motors(bool focused, uint64_t now) {
+-    lastMotors = value; lastOutput = now;
++    c.lastMotors = value; c.lastOutput = now;
+@@ -117,2 +130,4 @@ void dodRequestPadRumble(int port, uint8_t large, uint8_t small) {
+-    if (port != 0) return;
+-    request.store((nowMs() << 16) | (uint64_t(large) << 8) | (small & 1u), std::memory_order_release);
++    if (port < 0 || port >= 2) return;
++    auto &request = pads[port].request;
++    const auto value = (nowMs() << 16) | (uint64_t(large) << 8) | (small & 1u);
++    const auto old = request.exchange(value, std::memory_order_acq_rel);
+@@ -120,7 +135,4 @@ void dodRequestPadRumble(int port, uint8_t large, uint8_t small) {
+-    static unsigned logged = 0;
+-    static int previous = -1;
+-    const int current = (int(large) << 8) | (small & 1u);
+-    if (trace && current != previous && logged < 128) {
+-        ++logged; previous = current;
+-        std::fprintf(stderr, "[gamepad] guest motors large=%u small=%u\n", large, small & 1u);
+-    }
++    static std::atomic<unsigned> logged[2]{};
++    if (trace && static_cast<uint16_t>(old) != static_cast<uint16_t>(value) &&
++        logged[port].fetch_add(1, std::memory_order_relaxed) < 128)
++        std::fprintf(stderr, "[gamepad] port=%d guest motors large=%u small=%u\n", port, large, small & 1u);
+@@ -129,2 +141,2 @@ bool dodGamepadBackendReady() { return ready; }
+-bool dodPollGamepad(uint8_t *data, bool focused) {
+-    if (!initialize()) return false;
++
++static void updateControllers(uint64_t now) {
+@@ -133,4 +145,5 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
+-    const uint64_t now = nowMs();
+-    if (pad && !api.GameControllerGetAttached(pad)) {
+-        std::fprintf(stderr, "[gamepad] disconnected\n");
+-        closePad(); nextScan = 0;
++    for (auto &c : pads) {
++        if (c.pad && !api.GameControllerGetAttached(c.pad)) {
++            closePad(c);
++            nextScan = 0;
++        }
+@@ -138,11 +151,18 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
+-    if (!pad && now >= nextScan) {
+-        nextScan = now + 500;
+-        for (int i = 0, count = api.NumJoysticks(); i < count; ++i) {
+-            if (!api.IsGameController(i)) continue;
+-            pad = api.GameControllerOpen(i);
+-            if (!pad) continue;
+-            request.store(0, std::memory_order_release); // never replay old-device vibration
+-            failureLogged = false;
+-            rumbleAvailable = api.GameControllerHasRumble(pad) == SDL_TRUE;
+-            std::fprintf(stderr, "[gamepad] connected: %s; rumble=%d\n", api.GameControllerName(pad), rumbleAvailable);
+-            break;
++    if ((pads[0].pad && pads[1].pad) || now < nextScan) return;
++    nextScan = now + 500;
++    for (int i = 0, count = api.NumJoysticks(); i < count; ++i) {
++        if (!api.IsGameController(i)) continue;
++        auto id = api.JoystickGetDeviceInstanceID ? api.JoystickGetDeviceInstanceID(i) : -1;
++        if (id >= 0 && (id == pads[0].instanceId || id == pads[1].instanceId)) continue;
++        SDL_GameController *candidate = api.GameControllerOpen(i);
++        if (!candidate) continue;
++        if (api.GameControllerGetJoystick && api.JoystickInstanceID)
++            if (auto *joystick = api.GameControllerGetJoystick(candidate)) {
++                const auto openedId = api.JoystickInstanceID(joystick);
++                if (openedId >= 0) id = openedId;
++            }
++        // SDL2 also returns a reference to the same controller handle when reopened.
++        if (candidate == pads[0].pad || candidate == pads[1].pad ||
++            (id >= 0 && (id == pads[0].instanceId || id == pads[1].instanceId))) {
++            api.GameControllerClose(candidate);
++            continue;
+@@ -149,0 +170,8 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
++        const int port = pads[0].pad ? 1 : 0;
++        auto &c = pads[port];
++        c.pad = candidate;
++        c.instanceId = id;
++        c.request.store(0, std::memory_order_release);
++        c.rumbleAvailable = api.GameControllerHasRumble(candidate) == SDL_TRUE;
++        std::fprintf(stderr, "[gamepad] port=%d connected: %s; rumble=%d\n", port, api.GameControllerName(candidate), c.rumbleAvailable);
++        if (pads[0].pad && pads[1].pad) break;
+@@ -150,0 +179,11 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
++}
++
++bool dodPollGamepad(uint8_t *data, bool focused) {
++    return dodPollGamepadPort(0, data, focused);
++}
++bool dodPollGamepadPort(int port, uint8_t *data, bool focused) {
++    if (port < 0 || port >= 2 || !data || !initialize()) return false;
++    const uint64_t now = nowMs();
++    updateControllers(now);
++    auto &c = pads[port];
++    auto *pad = c.pad;
+@@ -152 +191 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
+-    motors(focused, now);
++    motors(c, focused, now);
+@@ -177 +216,3 @@ void dodShutdownGamepad() {
+-    closePad();
++    for (auto &c : pads) closePad(c);
++    nextScan = 0;
++    attempted = false;
+@@ -185,0 +227 @@ bool dodPollGamepad(uint8_t *, bool) { return false; }
++bool dodPollGamepadPort(int, uint8_t *, bool) { return false; }
+diff --git a/ps2xRuntime/src/lib/dod_gamepad.h b/ps2xRuntime/src/lib/dod_gamepad.h
+index bcedcec..4a27d82 100644
+--- a/ps2xRuntime/src/lib/dod_gamepad.h
++++ b/ps2xRuntime/src/lib/dod_gamepad.h
+@@ -7,0 +8 @@ void dodRequestPadRumble(int port, uint8_t large, uint8_t small);
++bool dodPollGamepadPort(int port, uint8_t *data32, bool focused);
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 978fc33..f7fa0bb 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -71,0 +72 @@ namespace
++        bool connected = false;
+@@ -75,3 +76,6 @@ namespace
+-    HostPadSnapshot g_hostPadSnapshot;
+-    uint16_t g_pendingHostPresses = 0u;
+-    uint16_t g_previousHostHeld = 0u;
++    struct HostPort
++    {
++        HostPadSnapshot snapshot;
++        uint16_t pending = 0, previousHeld = 0;
++    };
++    HostPort g_ports[2];
+@@ -78,0 +83,6 @@ namespace
++
++    bool forceSecondPad()
++    {
++        const char *v = std::getenv("PS2_PAD2_CONNECTED");
++        return v && std::strcmp(v, "1") == 0;
++    }
+@@ -81,5 +91,8 @@ namespace
+-        auto* data = g_hostPadSnapshot.data;
+-        data[2] = data[3] = 0xFF;
+-        std::fill(data + 4, data + 8, kPadStickCenter);
+-        std::fill(data + 8, data + 32, 0);
+-        g_pendingHostPresses = g_previousHostHeld = 0;
++        for (auto &port : g_ports)
++        {
++            auto *data = port.snapshot.data;
++            data[2] = data[3] = 0xFF;
++            std::fill(data + 4, data + 8, kPadStickCenter);
++            std::fill(data + 8, data + 32, uint8_t{0});
++            port.pending = port.previousHeld = 0;
++        }
+@@ -87,0 +101,18 @@ namespace
++
++    void publish(int port, HostPadSnapshot snapshot, uint16_t held, uint16_t queued)
++    {
++        auto &state = g_ports[port];
++        if (state.snapshot.gamepad != snapshot.gamepad || state.snapshot.connected != snapshot.connected)
++        {
++            state.pending = state.previousHeld = 0;
++            if (port == 0) g_hostReaders.clearPending();
++        }
++        const uint16_t edges = static_cast<uint16_t>(queued | (held & ~state.previousHeld));
++        if (port == 0) g_hostReaders.publish(edges);
++        state.pending |= edges;
++        state.previousHeld = held;
++        const uint16_t buttons = static_cast<uint16_t>(~(held | queued));
++        snapshot.data[2] = static_cast<uint8_t>(buttons);
++        snapshot.data[3] = static_cast<uint8_t>(buttons >> 8);
++        state.snapshot = snapshot;
++    }
+@@ -105,6 +136,2 @@ void dodConfigureKeyboardSticks(const dod_input::StickBindings &sticks)
+-// [DoD] Called on the window thread immediately after EndDrawing polls events.
+-// Capture queued presses as well as held keys: a down/up pair in one event
+-// poll leaves IsKeyDown false, but its press remains in GetKeyPressed's queue.
+-// Publish held state and retain presses until a normal SIO2 input poll samples
+-// them. The IOP thread must not read raylib globals.
+-void dodPollHostPadInput()
++// Only the window thread calls SDL and raylib. The emulation thread reads snapshots.
++static bool sampleGamepad(int port, HostPadSnapshot &snapshot, bool focused, uint16_t &btns)
+@@ -112,7 +139,3 @@ void dodPollHostPadInput()
+-    HostPadSnapshot snapshot;
+-    uint8_t *data = snapshot.data;
+-
+-    uint16_t btns = 0xFFFFu;
+-    constexpr int kGamepad = 0;
+-    const bool sdlGamepad = dodPollGamepad(data, IsWindowFocused());
+-    const bool useGamepad = sdlGamepad || (!dodGamepadBackendReady() && IsGamepadAvailable(kGamepad));
++    auto *data = snapshot.data;
++    const bool sdlGamepad = dodPollGamepadPort(port, data, focused);
++    const bool useGamepad = sdlGamepad || (!dodGamepadBackendReady() && IsGamepadAvailable(port));
+@@ -126 +149 @@ void dodPollHostPadInput()
+-    else if (useGamepad)
++    else if (useGamepad && (port == 0 || focused))
+@@ -128 +151 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_UP))
+@@ -130 +153 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+@@ -132 +155 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+@@ -134 +157 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+@@ -136 +159 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+@@ -138 +161 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+@@ -140 +163 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
+@@ -142 +165 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+@@ -144 +167 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
+@@ -146 +169 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+@@ -148 +171 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
+@@ -150 +173 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
+@@ -152 +175 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_MIDDLE_RIGHT))
+@@ -154 +177 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_MIDDLE_LEFT))
+@@ -156 +179 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_LEFT_THUMB))
+@@ -158 +181 @@ void dodPollHostPadInput()
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
++        if (IsGamepadButtonDown(port, GAMEPAD_BUTTON_RIGHT_THUMB))
+@@ -168 +191 @@ void dodPollHostPadInput()
+-        const auto axis = [kGamepad](int id) { return ps2stick::floatAxisToS16(GetGamepadAxisMovement(kGamepad, id)); };
++        const auto axis = [port](int id) { return ps2stick::floatAxisToS16(GetGamepadAxisMovement(port, id)); };
+@@ -172 +195,20 @@ void dodPollHostPadInput()
+-    else
++    snapshot.gamepad = useGamepad;
++    snapshot.connected = port == 0 || useGamepad || forceSecondPad();
++    return useGamepad;
++}
++
++// [DoD] Called on the window thread immediately after EndDrawing polls events.
++// Capture queued presses as well as held keys: a down/up pair in one event
++// poll leaves IsKeyDown false, but its press remains in GetKeyPressed's queue.
++// Publish held state and retain presses until a normal SIO2 input poll samples
++// them. The IOP thread must not read raylib globals.
++void dodPollHostPadInput()
++{
++    HostPadSnapshot snapshot;
++    uint8_t *data = snapshot.data;
++
++    uint16_t btns = 0xFFFFu;
++    const bool focused = IsWindowFocused();
++    const bool useGamepad = sampleGamepad(0, snapshot, focused, btns);
++    auto clearBit = [&btns](uint16_t mask) { btns &= ~mask; };
++    if (!useGamepad)
+@@ -354 +396,4 @@ void dodPollHostPadInput()
+-    snapshot.gamepad = useGamepad ? 1 : 0;
++    HostPadSnapshot second;
++    uint16_t secondButtons = 0xFFFFu;
++    sampleGamepad(1, second, focused, secondButtons);
++    second.sampledAt = snapshot.sampledAt;
+@@ -385,13 +429,0 @@ void dodPollHostPadInput()
+-    if (captured)
+-    {
+-        btns = 0xFFFFu;
+-        queuedPresses = 0u;
+-        data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+-        std::fill(data + 8, data + 32, 0);
+-    }
+-
+-    // A queued down/up remains visible for this complete host publication,
+-    // including multiple IOP polls before the host publishes another frame.
+-    const uint16_t frameButtons = static_cast<uint16_t>(btns & ~queuedPresses);
+-    data[2] = static_cast<uint8_t>(frameButtons);
+-    data[3] = static_cast<uint8_t>(frameButtons >> 8);
+@@ -398,0 +431,2 @@ void dodPollHostPadInput()
++    publish(0, snapshot, static_cast<uint16_t>(~btns), queuedPresses);
++    publish(1, second, static_cast<uint16_t>(~secondButtons), 0);
+@@ -400,16 +433,0 @@ void dodPollHostPadInput()
+-    if (g_hostPadSnapshot.gamepad != snapshot.gamepad)
+-    {
+-        // Preserve gamepad priority: input retained from the previous source
+-        // must not leak through when the selected device changes.
+-        g_pendingHostPresses = 0u;
+-        g_hostReaders.clearPending();
+-        g_previousHostHeld = 0u;
+-    }
+-    // Track physical held state only; a queued/frame-latched pulse must never
+-    // generate another rising edge when the next host frame releases it.
+-    const uint16_t held = static_cast<uint16_t>(~btns);
+-    g_hostReaders.publish(static_cast<uint16_t>(queuedPresses | (held & ~g_previousHostHeld)));
+-    g_pendingHostPresses = static_cast<uint16_t>(g_pendingHostPresses | queuedPresses |
+-                                                (held & ~g_previousHostHeld));
+-    g_previousHostHeld = held;
+-    g_hostPadSnapshot = snapshot;
+@@ -418 +436 @@ void dodPollHostPadInput()
+-static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
++static bool readHostPadSnapshot(int port, uint8_t *data, size_t size, bool consumePresses)
+@@ -420 +438 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-    if (!data || size < 32)
++    if (port < 0 || port >= 2 || !data || size < 32)
+@@ -425 +443,3 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-    const HostPadSnapshot &snapshot = g_hostPadSnapshot;
++    auto &state = g_ports[port];
++    const auto &snapshot = state.snapshot;
++    if (port == 1 && !snapshot.connected && !forceSecondPad()) return false;
+@@ -427 +447 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-    const uint16_t pending = g_pendingHostPresses;
++    const uint16_t pending = state.pending;
+@@ -437,3 +457,3 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-        g_hostPadSnapshot.data[2] = data[2];
+-        g_hostPadSnapshot.data[3] = data[3];
+-        g_pendingHostPresses = 0u;
++        state.snapshot.data[2] = data[2];
++        state.snapshot.data[3] = data[3];
++        state.pending = 0u;
+@@ -444,3 +464,3 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-    static int lastButtons = -1, lastGamepad = -1;
+-    static unsigned traceCount = 0;
+-    if (tracePad && traceCount < 1024u && (lastButtons != btns || lastGamepad != snapshot.gamepad))
++    static int lastButtons[2] = {-1, -1}, lastGamepad[2] = {-1, -1};
++    static unsigned traceCount[2]{};
++    if (tracePad && traceCount[port] < 1024u && (lastButtons[port] != btns || lastGamepad[port] != snapshot.gamepad))
+@@ -448,2 +468,2 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-        std::fprintf(stderr, "[pad] host t=%.3f gamepad=%d buttons=%04X sticks=%u,%u,%u,%u pending=%04X consume=%d\n",
+-                     snapshot.sampledAt, snapshot.gamepad, static_cast<unsigned>(btns),
++        std::fprintf(stderr, "[pad] host port=%d t=%.3f gamepad=%d buttons=%04X sticks=%u,%u,%u,%u pending=%04X consume=%d\n",
++                     port, snapshot.sampledAt, snapshot.gamepad, static_cast<unsigned>(btns),
+@@ -451,3 +471,3 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-        lastButtons = btns;
+-        lastGamepad = snapshot.gamepad;
+-        ++traceCount;
++        lastButtons[port] = btns;
++        lastGamepad[port] = snapshot.gamepad;
++        ++traceCount[port];
+@@ -458 +478 @@ static bool readHostPadSnapshot(uint8_t *data, size_t size, bool consumePresses)
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+@@ -461 +481 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+-    return readHostPadSnapshot(data, size, true);
++    return readHostPadSnapshot(port, data, size, true);
+@@ -467 +487,6 @@ bool dodPeekHostPadInput(uint8_t *data, size_t size)
+-    return readHostPadSnapshot(data, size, false);
++    return dodPeekHostPadInput(0, data, size);
++}
++
++bool dodPeekHostPadInput(int port, uint8_t *data, size_t size)
++{
++    return readHostPadSnapshot(port, data, size, false);
+@@ -475 +500,6 @@ bool dodReadHostPadInputForPoll(uint8_t *data, size_t size)
+-    return readHostPadSnapshot(data, size, true);
++    return dodReadHostPadInputForPoll(0, data, size);
++}
++
++bool dodReadHostPadInputForPoll(int port, uint8_t *data, size_t size)
++{
++    return readHostPadSnapshot(port, data, size, true);
+@@ -490 +520 @@ bool ps2input::readLatest(Reader token, uint8_t* data, size_t size)
+-    if (!data || size < sizeof(g_hostPadSnapshot.data)) return false;
++    if (!data || size < sizeof(g_ports[0].snapshot.data)) return false;
+@@ -494 +524 @@ bool ps2input::readLatest(Reader token, uint8_t* data, size_t size)
+-    std::memcpy(data, g_hostPadSnapshot.data, sizeof(g_hostPadSnapshot.data));
++    std::memcpy(data, g_ports[0].snapshot.data, sizeof(g_ports[0].snapshot.data));
+@@ -498 +528 @@ bool ps2input::readLatest(Reader token, uint8_t* data, size_t size)
+-        std::memcpy(data, g_hostPadSnapshot.data, sizeof(g_hostPadSnapshot.data));
++        std::memcpy(data, g_ports[0].snapshot.data, sizeof(g_ports[0].snapshot.data));
+@@ -502 +532 @@ bool ps2input::readLatest(Reader token, uint8_t* data, size_t size)
+-    const uint16_t buttons = static_cast<uint16_t>(~(g_previousHostHeld | pending));
++    const uint16_t buttons = static_cast<uint16_t>(~(g_ports[0].previousHeld | pending));
+@@ -511,2 +541 @@ void ps2input::resetSession()
+-    g_hostPadSnapshot = {};
+-    g_pendingHostPresses = g_previousHostHeld = 0;
++    for (auto &port : g_ports) port = {};
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index f1ae9bd..da4c9c6 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -705,0 +706 @@ PS2Runtime::~PS2Runtime()
++        if (m_iopSubsystem) m_iopSubsystem->shutdown();
+@@ -821,0 +823,5 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
++void PS2Runtime::tickMemoryCardFlush()
++{
++    if (m_iopSubsystem) m_iopSubsystem->tickMemoryCardFlush();
++}
++

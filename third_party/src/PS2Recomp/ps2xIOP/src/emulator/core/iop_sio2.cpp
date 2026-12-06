@@ -2,7 +2,10 @@
 
 #include "iop_sio2.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <iterator>
 #include <cstdlib>
 #include <string>
 
@@ -36,10 +39,79 @@ namespace ps2x::iop::detail
         }
     }
 
+    IopSio2::~IopSio2() { flushMemoryCards(); }
+
+    bool IopSio2::configureMemoryCard(int slot, const std::filesystem::path &path)
+    {
+        if (slot < 0 || slot >= 2) return false;
+        auto &s = m_cards[slot];
+        std::lock_guard lock(s.mutex);
+        s.configured = true;
+        s.address = 0;
+        s.term = 0x55;
+        return path.empty() ? s.card.close() : s.card.open(path);
+    }
+
+    bool IopSio2::clearMemoryCard(int slot) { return configureMemoryCard(slot, {}); }
+
+    void IopSio2::loadConfiguredMemoryCards()
+    {
+        for (size_t i = 0; i < m_cards.size(); ++i)
+        {
+            auto &s = m_cards[i];
+            std::lock_guard lock(s.mutex);
+            if (s.configured) continue;
+#ifdef _WIN32
+            const auto *path = _wgetenv(i ? L"PS2_SIO2_MC1" : L"PS2_SIO2_MC0");
+#else
+            const auto *path = std::getenv(i ? "PS2_SIO2_MC1" : "PS2_SIO2_MC0");
+#endif
+            if (path && *path)
+            {
+                s.configured = true; // Keep the mount (or a busy-slot result) across boot resets.
+                s.card.open(path);
+            }
+        }
+    }
+
+    void IopSio2::flushMemoryCards(bool hurry)
+    {
+        for (auto &s : m_cards) s.card.flush(hurry);
+    }
+
+    void IopSio2::tickMemoryCardFlush()
+    {
+        for (auto &s : m_cards) s.card.tick();
+    }
+
+    void IopSio2::saveMemoryCardsAfterCrash()
+    {
+        for (auto &s : m_cards) s.card.saveAfterCrash();
+    }
+
     void IopSio2::reset()
     {
-        if (g_dodPadRumbleOutput) g_dodPadRumbleOutput(0, 0, 0);
-        *this = IopSio2{};
+        flushMemoryCards();
+        loadConfiguredMemoryCards();
+        for (int i = 0; i < 2; ++i)
+        {
+            if (g_dodPadRumbleOutput) g_dodPadRumbleOutput(i, 0, 0);
+            m_pads[i] = Pad{};
+            std::lock_guard lock(m_cards[i].mutex);
+            m_cards[i].term = 0x55;
+            m_cards[i].address = 0;
+        }
+        std::fill(std::begin(m_cmdQueue), std::end(m_cmdQueue), 0u);
+        std::fill(std::begin(m_portCtrl), std::end(m_portCtrl), 0u);
+        softReset();
+        m_fifoOut.clear();
+        m_replyLengths.clear();
+        m_port = 0;
+        m_ctrl = 0x3BC;
+        m_cmdStat = kCmdStatDisconnected;
+        m_portStat = 0xF;
+        m_fifoStat = m_iStat = 0;
+        m_irqPending = false;
     }
 
     void IopSio2::softReset()
@@ -63,15 +135,7 @@ namespace ps2x::iop::detail
         switch (off)
         {
         case 0x64u:
-        {
-            uint8_t value = 0xFFu;
-            if (!m_fifoOut.empty())
-            {
-                value = m_fifoOut.front();
-                m_fifoOut.pop_front();
-            }
-            return value;
-        }
+            return popOut();
         case 0x68u:
             return m_ctrl;
         case 0x6Cu:
@@ -105,10 +169,17 @@ namespace ps2x::iop::detail
         switch (off)
         {
         case 0x60u:
+            m_dmaBlockSize = 0; // FIFO writes use the descriptor length, even after channel 11.
             pushIn(static_cast<uint8_t>(value));
             break;
         case 0x68u:
             m_ctrl = value;
+            if ((value & 0x0Cu) == 0x0Cu)
+            {
+                softReset();
+                m_fifoOut.clear();
+                m_replyLengths.clear();
+            }
             if (value & 1u)
             {
                 if (!m_iStat)
@@ -126,22 +197,46 @@ namespace ps2x::iop::detail
 
     void IopSio2::dmaIn(const uint8_t *data, size_t bytes, uint32_t blockBytes)
     {
+        // New channel 11 transfers reuse SEND3[0] even without a CTRL reset.
+        // Within one DMA, successive blocks advance to successive descriptors.
+        if (m_queuePosition >= 16 || m_queueComplete ||
+            (!m_queueRead && m_queuePosition && (m_dmaBlockSize || !(m_cmdQueue[m_queuePosition] & 0x3FF00u))))
+            softReset();
         m_dmaBlockSize = blockBytes;
         for (size_t i = 0; i < bytes; ++i)
             pushIn(data[i]);
     }
 
-    void IopSio2::dmaOut(uint8_t *data, size_t bytes)
+    uint8_t IopSio2::popOut()
     {
-        for (size_t i = 0; i < bytes; ++i)
+        if (m_fifoOut.empty()) return 0xFF;
+        const auto value = m_fifoOut.front();
+        m_fifoOut.pop_front();
+        if (--m_replyLengths.front() == 0) m_replyLengths.pop_front();
+        return value;
+    }
+
+    void IopSio2::dmaOut(uint8_t *data, size_t bytes, uint32_t blockBytes)
+    {
+        // Channels 11 and 12 can have different BCRs. Each reply occupies one
+        // channel 12 block; input padding is never part of a card reply.
+        // The two-argument API drains wire bytes contiguously, as FIFO reads do.
+        const size_t stride = blockBytes;
+        for (size_t offset = 0; offset < bytes; )
         {
-            uint8_t value = 0xFFu;
-            if (!m_fifoOut.empty())
+            if (!stride || m_replyLengths.empty())
             {
-                value = m_fifoOut.front();
-                m_fifoOut.pop_front();
+                data[offset++] = popOut();
+                continue;
             }
-            data[i] = value;
+            const size_t block = std::min(stride, bytes - offset);
+            const auto length = m_replyLengths.front();
+            const auto copied = std::min(block, length);
+            for (size_t i = 0; i < copied; ++i) data[offset + i] = popOut();
+            if (block == stride)
+                for (size_t i = copied; i < length; ++i) popOut();
+            std::fill_n(data + offset + copied, block - copied, uint8_t{0});
+            offset += block;
         }
     }
 
@@ -159,7 +254,8 @@ namespace ps2x::iop::detail
             if (m_queuePosition >= 16u)
                 return;
             const uint32_t cmd = m_cmdQueue[m_queuePosition];
-            m_port = static_cast<int>(cmd & 1u);
+            const uint32_t rawPort = cmd & 3u;
+            m_port = static_cast<int>(rawPort);
             m_commandLength = (cmd >> 8) & 0x3FFu;
             m_queueRead = true;
             if (m_commandLength == 0u)
@@ -175,22 +271,24 @@ namespace ps2x::iop::detail
         {
             m_queueRead = false;
             ++m_queuePosition;
+            const auto before = m_fifoOut.size();
             runCommand();
-            if (m_dmaBlockSize > 0u)
-            {
-                const size_t rem = m_fifoOut.size() % m_dmaBlockSize;
-                if (rem != 0u)
-                    m_fifoOut.insert(m_fifoOut.end(), m_dmaBlockSize - rem, 0x00u);
-            }
+            const auto length = m_fifoOut.size() - before;
+            if (length) m_replyLengths.push_back(length);
         }
     }
 
     void IopSio2::runCommand()
     {
-        static uint32_t s_logged = 0u; // [DoD] diagnostics: the first SIO2 commands
+        static const bool logPad = [] {
+            const char *p = std::getenv("PS2_PAD_LOG");
+            return p && *p && std::strcmp(p, "0") != 0;
+        }();
+        const bool trace = m_logged[m_port] < 40u || (logPad && m_fifoIn.front() == 1 &&
+                           m_fifoIn.size() > 1 && m_fifoIn[1] != 0x42);
         const size_t outBefore = m_fifoOut.size();
         std::string inText;
-        if (s_logged < 40u)
+        if (trace)
         {
             for (uint8_t b : m_fifoIn)
             {
@@ -204,11 +302,12 @@ namespace ps2x::iop::detail
             IopSio2 &self;
             size_t outBefore;
             const std::string &inText;
+            bool trace;
             ~LogOnExit()
             {
-                if (s_logged >= 40u)
+                if (!trace)
                     return;
-                ++s_logged;
+                ++self.m_logged[self.m_port];
                 std::string outText;
                 for (size_t i = outBefore; i < self.m_fifoOut.size() && i < outBefore + 24u; ++i)
                 {
@@ -219,7 +318,7 @@ namespace ps2x::iop::detail
                 std::fprintf(stderr, "[sio2] port %d in: %s-> out: %s stat=%05X\n", self.m_port, inText.c_str(), outText.c_str(),
                              self.m_cmdStat);
             }
-        } logOnExit{*this, outBefore, inText};
+        } logOnExit{*this, outBefore, inText, trace};
 
         const uint8_t mode = m_fifoIn.front();
         m_fifoIn.pop_front();
@@ -251,20 +350,28 @@ namespace ps2x::iop::detail
         {
         case 0x01: // pad
         {
-            markPortOpened();
-            Pad &pad = m_pads[m_port & 1];
+            if (m_port >= 2)
+            {
+                m_cmdStat = kCmdStatDisconnected;
+                answerNothing();
+                break;
+            }
+            Pad &pad = m_pads[m_port];
             const bool normalPoll = !pad.inConfig &&
                                     (pad.mode == kModeDigital || pad.mode == kModeAnalog || pad.mode == kModeDualShock2) &&
                                     m_commandLength >= 5u && m_fifoIn.size() >= 4u && m_fifoIn.front() == 0x42u;
             const auto provider = normalPoll && g_dodPadPollStateProvider ? g_dodPadPollStateProvider : g_dodPadStateProvider;
-            const bool present = m_port == 0 && provider && provider(m_port, pad.state);
+            const bool present = provider && provider(m_port, pad.state);
             if (!present)
             {
+                pad = Pad{};
                 if (g_dodPadRumbleOutput) g_dodPadRumbleOutput(m_port, 0, 0);
+                if (m_port == 0) markPortOpened();
                 m_cmdStat |= (m_port == 0) ? kCmdStatPort1Missing : kCmdStatPort2Missing;
                 answerNothing();
                 break;
             }
+            markPortOpened();
             const size_t replyStart = m_fifoOut.size();
             m_fifoOut.push_back(0xFFu);
             pad.received = 1u;
@@ -283,14 +390,15 @@ namespace ps2x::iop::detail
                 // Trace the actual wire reply, after the pending press has
                 // been sampled, rather than merely tracing a provider read.
                 static const bool tracePad = std::getenv("DOD_PAD_TRACE") != nullptr;
-                static uint64_t pollSequence = 0u;
-                static unsigned traceCount = 0u;
-                static int lastButtons = -1, lastMode = -1;
+                auto &pollSequence = m_pollSequence[m_port];
+                auto &traceCount = m_traceCount[m_port];
+                auto &lastButtons = m_lastButtons[m_port];
+                auto &lastMode = m_lastMode[m_port];
                 ++pollSequence;
                 const uint16_t buttons = static_cast<uint16_t>(m_fifoOut[replyStart + 3u] |
                                                                (m_fifoOut[replyStart + 4u] << 8));
                 const int replyMode = m_fifoOut[replyStart + 1u];
-                if (tracePad && traceCount < 1024u && (lastButtons != buttons || lastMode != replyMode))
+                if ((tracePad || logPad) && traceCount < 1024u && (lastButtons != buttons || lastMode != replyMode))
                 {
                     const bool hasPressure = replyMode == kModeDualShock2 && m_commandLength >= 21u &&
                                              m_fifoOut.size() - replyStart >= 21u;
@@ -311,9 +419,105 @@ namespace ps2x::iop::detail
             m_cmdStat |= kCmdStatPort1Missing;
             answerNothing();
             break;
-        default: // memory card (0x81), infrared (0x61), unknown: nothing attached yet
+        case 0x81:
+        {
+            loadConfiguredMemoryCards();
+            auto &slot = m_cards[m_port & 1];
+            std::lock_guard lock(slot.mutex);
+            if (!slot.card.present())
+            {
+                m_cmdStat = kCmdStatDisconnected;
+                answerNothing();
+                break;
+            }
+            markPortOpened();
+            const uint32_t cmd = m_cmdQueue[m_queuePosition - 1];
+            const uint32_t outLength = (cmd >> 18) & 0x1FFu;
+            cardCommand(slot, outLength ? outLength : m_commandLength);
+            break;
+        }
+        default: // infrared or unknown device
             m_cmdStat = kCmdStatDisconnected;
             answerNothing();
+            break;
+        }
+    }
+
+    void IopSio2::cardCommand(CardSlot &slot, size_t length)
+    {
+        using namespace mc_card;
+        const size_t start = m_fifoOut.size();
+        m_fifoOut.insert(m_fifoOut.end(), length, 0xFF);
+        auto put = [&](size_t i, uint8_t v) { if (i < length) m_fifoOut[start + i] = v; };
+        // The device byte has already been consumed. Ignore unused DMA block padding.
+        const size_t input = std::min<size_t>(m_commandLength - 1u, m_fifoIn.size());
+        auto ack = [&] {
+            for (size_t i = 2; i + 2 < length; ++i) put(i, 0);
+            if (length >= 2) put(length - 2, 0x2B);
+            if (length) put(length - 1, slot.term);
+        };
+        if (!input) return;
+        switch (m_fifoIn[0])
+        {
+        case 0x21: case 0x22: case 0x23:
+            if (input >= 5)
+            {
+                uint32_t page = 0;
+                for (unsigned i = 0; i < 4; ++i) page |= uint32_t{m_fifoIn[1 + i]} << (8 * i);
+                slot.address = size_t{std::min(page, kPages - 1)} * kPageBytes;
+            }
+            ack();
+            break;
+        case 0x26:
+        {
+            constexpr uint8_t spec[] = {0, 2, kBlockPages, 0, 0, 0x40, 0, 0};
+            uint8_t sum = 0;
+            put(2, 0x2B);
+            for (size_t i = 0; i < sizeof(spec); ++i) { put(3 + i, spec[i]); sum ^= spec[i]; }
+            put(11, sum);
+            put(12, slot.term);
+            break;
+        }
+        case 0x27:
+            ack(); // echo the old terminator
+            if (input >= 2) slot.term = m_fifoIn[1];
+            break;
+        case 0x28:
+            put(2, 0x2B); put(3, slot.term); put(4, 0x55);
+            break;
+        case 0x42:
+        {
+            if (input >= 2)
+            {
+                const size_t count = std::min<size_t>(m_fifoIn[1], input - 2);
+                std::array<uint8_t, 255> payload;
+                std::copy_n(m_fifoIn.begin() + 2, count, payload.begin());
+                slot.address += slot.card.writeBytes(slot.address, payload.data(), count);
+            }
+            ack();
+            if (length >= 2) put(length - 2, 0);
+            put(2, 0x2B); put(3, slot.term);
+            break;
+        }
+        case 0x43:
+        {
+            const size_t count = input >= 2 ? m_fifoIn[1] : 0;
+            std::array<uint8_t, 255> payload;
+            std::fill_n(payload.begin(), count, uint8_t{0xFF});
+            slot.address += slot.card.readBytes(slot.address, payload.data(), count);
+            put(2, 0x2B); put(3, slot.term);
+            uint8_t sum = 0;
+            for (size_t i = 0; i < count; ++i) { put(4 + i, payload[i]); sum ^= payload[i]; }
+            put(4 + count, sum); put(5 + count, slot.term);
+            break;
+        }
+        case 0x82:
+            slot.card.eraseBlock(static_cast<uint32_t>(slot.address / kPageBytes));
+            ack();
+            break;
+        case 0x81:
+        default:
+            ack();
             break;
         }
     }
@@ -361,18 +565,13 @@ namespace ps2x::iop::detail
             case 6: return pad.state[5]; // right stick Y
             case 7: return pad.state[6]; // left stick X
             case 8: return pad.state[7]; // left stick Y
-            case 9: return pressed(buttons, 13) ? 0xFFu : 0u;  // right
-            case 10: return pressed(buttons, 15) ? 0xFFu : 0u; // left
-            case 11: return pressed(buttons, 12) ? 0xFFu : 0u; // up
-            case 12: return pressed(buttons, 14) ? 0xFFu : 0u; // down
-            case 13: return pressed(buttons, 4) ? 0xFFu : 0u;  // triangle
-            case 14: return pressed(buttons, 5) ? 0xFFu : 0u;  // circle
-            case 15: return pressed(buttons, 6) ? 0xFFu : 0u;  // cross
-            case 16: return pressed(buttons, 7) ? 0xFFu : 0u;  // square
-            case 17: return pressed(buttons, 2) ? 0xFFu : 0u;  // L1
-            case 18: return pressed(buttons, 3) ? 0xFFu : 0u;  // R1
-            case 19: return pressed(buttons, 0) ? 0xFFu : 0u;  // L2
-            case 20: return pressed(buttons, 1) ? 0xFFu : 0u;  // R2
+            case 9: case 10: case 11: case 12: case 13: case 14:
+            case 15: case 16: case 17: case 18: case 19: case 20:
+            {
+                constexpr unsigned bits[] = {13,15,12,14,4,5,6,7,2,3,0,1};
+                const auto pressure = pad.state[n - 1];
+                return pressed(buttons, bits[n - 9]) ? (pressure ? pressure : 0xFFu) : 0u;
+            }
             default: return 0x00u;
             }
         case 0x43: // enter / leave config mode

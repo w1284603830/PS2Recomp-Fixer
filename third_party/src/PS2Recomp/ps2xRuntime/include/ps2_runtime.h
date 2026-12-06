@@ -494,6 +494,7 @@ private:
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
     void resetIop();
+    void tickMemoryCardFlush();
 
     friend class PS2IopTransport;
     friend class EeScheduler;

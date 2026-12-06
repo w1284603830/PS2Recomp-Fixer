@@ -1,4 +1,4 @@
-"""Count AES-NI, AVX2/FMA/BMI and AVX instructions in a native PE or COFF object via dumpbin /disasm (streamed).
+"""Count POPCNT, AES-NI, AVX2/FMA/BMI and AVX instructions in a native PE or COFF object via dumpbin /disasm (streamed).
 
   isa_scan.py <exe-dll-or-obj> <out.json>
 
@@ -22,7 +22,8 @@ for line in proc.stdout:
     decoded += 1
     addr, mn, ops = m.groups()
     kind = None
-    if AES.match(mn): kind = 'aes'
+    if mn == 'popcnt': kind = 'popcnt'
+    elif AES.match(mn): kind = 'aes'
     elif AVX2.match(mn) or (mn.startswith('vp') and 'ymm' in ops): kind = 'avx2'
     elif FMA.match(mn): kind = 'fma'
     elif BMI.match(mn): kind = 'bmi'

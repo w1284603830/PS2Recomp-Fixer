@@ -25,15 +25,21 @@ struct Api {
     API(GameControllerGetAttached); API(GameControllerGetButton); API(GameControllerGetAxis);
     API(GameControllerName); API(GameControllerRumble); API(GameControllerHasRumble);
     API(GameControllerEventState); API(JoystickEventState);
+    API(JoystickGetDeviceInstanceID); API(GameControllerGetJoystick); API(JoystickInstanceID);
 #undef API
 } api;
-SDL_GameController *pad = nullptr;
-bool attempted = false, ready = false, enabled = true, rumbleAvailable = false;
-bool failureLogged = false;
+struct Controller {
+    SDL_GameController *pad = nullptr;
+    SDL_JoystickID instanceId = -1;
+    bool rumbleAvailable = false, failureLogged = false;
+    uint64_t lastOutput = 0;
+    uint16_t lastMotors = 0;
+    std::atomic<uint64_t> request{0}; // monotonic milliseconds : large : small
+};
+Controller pads[2];
+bool attempted = false, ready = false, enabled = true;
 bool squareStick = true;
-uint64_t nextScan = 0, lastOutput = 0;
-uint16_t lastMotors = 0;
-std::atomic<uint64_t> request{0}; // monotonic milliseconds : large : small
+uint64_t nextScan = 0;
 uint64_t nowMs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -61,6 +67,11 @@ bool initialize() {
     LOAD(GameControllerName); LOAD(GameControllerRumble); LOAD(GameControllerHasRumble);
     LOAD(GameControllerEventState); LOAD(JoystickEventState);
 #undef LOAD
+#define LOAD_OPTIONAL_SDL(name) api.name = reinterpret_cast<decltype(api.name)>(GetProcAddress(api.dll, "SDL_" #name))
+    LOAD_OPTIONAL_SDL(JoystickGetDeviceInstanceID);
+    LOAD_OPTIONAL_SDL(GameControllerGetJoystick);
+    LOAD_OPTIONAL_SDL(JoystickInstanceID);
+#undef LOAD_OPTIONAL_SDL
     SDL_version version{}; api.GetVersion(&version);
     if (version.major != 2 || SDL_VERSIONNUM(version.major, version.minor, version.patch) < SDL_VERSIONNUM(2, 0, 18)) {
         std::fprintf(stderr, "[gamepad] SDL 2.0.18+ required; using fallback\n");
@@ -85,71 +96,99 @@ bool initialize() {
                  version.major, version.minor, version.patch, enabled, api.NumJoysticks());
     return true;
 }
-void closePad() {
-    if (pad) {
-        if (rumbleAvailable) api.GameControllerRumble(pad, 0, 0, 0);
-        api.GameControllerClose(pad);
-        pad = nullptr;
+void closePad(Controller &c) {
+    if (c.pad) {
+        if (c.rumbleAvailable) api.GameControllerRumble(c.pad, 0, 0, 0);
+        api.GameControllerClose(c.pad);
+        c.pad = nullptr;
     }
-    request.store(0, std::memory_order_release);
-    lastMotors = 0; lastOutput = 0; rumbleAvailable = false;
+    c.instanceId = -1;
+    c.failureLogged = false;
+    c.request.store(0, std::memory_order_release);
+    c.lastMotors = 0; c.lastOutput = 0; c.rumbleAvailable = false;
 }
-void motors(bool focused, uint64_t now) {
-    const uint64_t r = request.load(std::memory_order_acquire);
+void motors(Controller &c, bool focused, uint64_t now) {
+    const uint64_t r = c.request.load(std::memory_order_acquire);
     const uint64_t published = r >> 16;
     const uint64_t age = now >= published ? now - published : 0;
     const uint16_t value = enabled && focused && r && age < 750 ? static_cast<uint16_t>(r) : 0;
-    if (!focused) request.store(0, std::memory_order_release);
-    if (!rumbleAvailable || (value == lastMotors && (!value || now - lastOutput < 100))) return;
+    if (!focused) c.request.store(0, std::memory_order_release);
+    if (!c.rumbleAvailable || (value == c.lastMotors && (!value || now - c.lastOutput < 100))) return;
     // Large PS2 motor: variable low frequency. Small motor: binary high frequency.
-    const int result = api.GameControllerRumble(pad, static_cast<Uint16>((value >> 8) * 257u),
+    const int result = api.GameControllerRumble(c.pad, static_cast<Uint16>((value >> 8) * 257u),
                                                (value & 1u) ? 65535u : 0u, value ? 250u : 0u);
-    if (result != 0 && !failureLogged) {
-        failureLogged = true;
+    if (result != 0 && !c.failureLogged) {
+        c.failureLogged = true;
         std::fprintf(stderr, "[gamepad] rumble failed: %s\n", api.GetError());
     }
-    lastMotors = value; lastOutput = now;
+    c.lastMotors = value; c.lastOutput = now;
 }
 }
 
 void dodConfigureGamepad(bool rumbleEnabled) { enabled = rumbleEnabled; }
 void dodRequestPadRumble(int port, uint8_t large, uint8_t small) {
-    if (port != 0) return;
-    request.store((nowMs() << 16) | (uint64_t(large) << 8) | (small & 1u), std::memory_order_release);
+    if (port < 0 || port >= 2) return;
+    auto &request = pads[port].request;
+    const auto value = (nowMs() << 16) | (uint64_t(large) << 8) | (small & 1u);
+    const auto old = request.exchange(value, std::memory_order_acq_rel);
     static const bool trace = std::getenv("DOD_PAD_TRACE") != nullptr;
-    static unsigned logged = 0;
-    static int previous = -1;
-    const int current = (int(large) << 8) | (small & 1u);
-    if (trace && current != previous && logged < 128) {
-        ++logged; previous = current;
-        std::fprintf(stderr, "[gamepad] guest motors large=%u small=%u\n", large, small & 1u);
-    }
+    static std::atomic<unsigned> logged[2]{};
+    if (trace && static_cast<uint16_t>(old) != static_cast<uint16_t>(value) &&
+        logged[port].fetch_add(1, std::memory_order_relaxed) < 128)
+        std::fprintf(stderr, "[gamepad] port=%d guest motors large=%u small=%u\n", port, large, small & 1u);
 }
 bool dodGamepadBackendReady() { return ready; }
-bool dodPollGamepad(uint8_t *data, bool focused) {
-    if (!initialize()) return false;
+
+static void updateControllers(uint64_t now) {
     api.PumpEvents();
     api.GameControllerUpdate();
-    const uint64_t now = nowMs();
-    if (pad && !api.GameControllerGetAttached(pad)) {
-        std::fprintf(stderr, "[gamepad] disconnected\n");
-        closePad(); nextScan = 0;
-    }
-    if (!pad && now >= nextScan) {
-        nextScan = now + 500;
-        for (int i = 0, count = api.NumJoysticks(); i < count; ++i) {
-            if (!api.IsGameController(i)) continue;
-            pad = api.GameControllerOpen(i);
-            if (!pad) continue;
-            request.store(0, std::memory_order_release); // never replay old-device vibration
-            failureLogged = false;
-            rumbleAvailable = api.GameControllerHasRumble(pad) == SDL_TRUE;
-            std::fprintf(stderr, "[gamepad] connected: %s; rumble=%d\n", api.GameControllerName(pad), rumbleAvailable);
-            break;
+    for (auto &c : pads) {
+        if (c.pad && !api.GameControllerGetAttached(c.pad)) {
+            closePad(c);
+            nextScan = 0;
         }
     }
+    if ((pads[0].pad && pads[1].pad) || now < nextScan) return;
+    nextScan = now + 500;
+    for (int i = 0, count = api.NumJoysticks(); i < count; ++i) {
+        if (!api.IsGameController(i)) continue;
+        auto id = api.JoystickGetDeviceInstanceID ? api.JoystickGetDeviceInstanceID(i) : -1;
+        if (id >= 0 && (id == pads[0].instanceId || id == pads[1].instanceId)) continue;
+        SDL_GameController *candidate = api.GameControllerOpen(i);
+        if (!candidate) continue;
+        if (api.GameControllerGetJoystick && api.JoystickInstanceID)
+            if (auto *joystick = api.GameControllerGetJoystick(candidate)) {
+                const auto openedId = api.JoystickInstanceID(joystick);
+                if (openedId >= 0) id = openedId;
+            }
+        // SDL2 also returns a reference to the same controller handle when reopened.
+        if (candidate == pads[0].pad || candidate == pads[1].pad ||
+            (id >= 0 && (id == pads[0].instanceId || id == pads[1].instanceId))) {
+            api.GameControllerClose(candidate);
+            continue;
+        }
+        const int port = pads[0].pad ? 1 : 0;
+        auto &c = pads[port];
+        c.pad = candidate;
+        c.instanceId = id;
+        c.request.store(0, std::memory_order_release);
+        c.rumbleAvailable = api.GameControllerHasRumble(candidate) == SDL_TRUE;
+        std::fprintf(stderr, "[gamepad] port=%d connected: %s; rumble=%d\n", port, api.GameControllerName(candidate), c.rumbleAvailable);
+        if (pads[0].pad && pads[1].pad) break;
+    }
+}
+
+bool dodPollGamepad(uint8_t *data, bool focused) {
+    return dodPollGamepadPort(0, data, focused);
+}
+bool dodPollGamepadPort(int port, uint8_t *data, bool focused) {
+    if (port < 0 || port >= 2 || !data || !initialize()) return false;
+    const uint64_t now = nowMs();
+    updateControllers(now);
+    auto &c = pads[port];
+    auto *pad = c.pad;
     if (!pad) return false;
-    motors(focused, now);
+    motors(c, focused, now);
     if (!focused) return true; // retain controller priority, publish neutral input
     uint16_t buttons = 0xFFFFu;
     const struct { SDL_GameControllerButton button; uint16_t mask; } bindings[] = {
@@ -174,7 +213,9 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
     return true;
 }
 void dodShutdownGamepad() {
-    closePad();
+    for (auto &c : pads) closePad(c);
+    nextScan = 0;
+    attempted = false;
     if (ready) api.QuitSubSystem(SDL_INIT_GAMECONTROLLER);
     ready = false;
     if (api.dll) { FreeLibrary(api.dll); api.dll = nullptr; }
@@ -183,6 +224,7 @@ void dodShutdownGamepad() {
 void dodConfigureGamepad(bool) {}
 void dodRequestPadRumble(int, uint8_t, uint8_t) {}
 bool dodPollGamepad(uint8_t *, bool) { return false; }
+bool dodPollGamepadPort(int, uint8_t *, bool) { return false; }
 bool dodGamepadBackendReady() { return false; }
 void dodShutdownGamepad() {}
 #endif

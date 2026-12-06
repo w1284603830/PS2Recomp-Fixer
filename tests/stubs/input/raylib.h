@@ -8,3 +8,4 @@ enum { GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTO
 enum { GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y, GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y };
 bool IsWindowFocused(); bool IsGamepadAvailable(int); bool IsGamepadButtonDown(int,int);
 float GetGamepadAxisMovement(int,int); bool IsKeyDown(int); int GetKeyPressed(); double GetTime();
+void *GetWindowHandle();

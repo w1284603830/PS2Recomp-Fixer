@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Pad.h"
+#include "runtime/ps2_pad.h"
 #include "GuestAddress.h"
 #include "../../dod_gamepad.h"
 
@@ -296,7 +297,7 @@ namespace ps2_stubs
             bool useOverride = false;
             {
                 std::lock_guard<std::mutex> lock(g_padOverrideMutex);
-                if (g_padOverrideEnabled)
+                if (g_padOverrideEnabled && port == 0)
                 {
                     state = g_padOverrideState;
                     useOverride = true;
@@ -318,6 +319,7 @@ namespace ps2_stubs
                 }
                 else
                 {
+                    if (port != 0) return false;
                     applyGamepadState(state);
                     applyKeyboardState(state, portState.analogMode);
                 }
@@ -464,10 +466,15 @@ namespace ps2_stubs
     void scePadGetState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
-        (void)runtime;
+        const auto port = static_cast<int>(getRegU32(ctx, 4));
+        uint8_t snapshot[32];
+        if (port == 1 && runtime && !dodPeekHostPadInput(port, snapshot, sizeof(snapshot)))
+        {
+            setReturnS32(ctx, kPadStateDisconnected);
+            return;
+        }
         std::lock_guard<std::mutex> lock(g_padStateMutex);
-        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
-                                                           static_cast<int>(getRegU32(ctx, 5)));
+        PadPortState *portState = lookupPadPortStateLocked(port, static_cast<int>(getRegU32(ctx, 5)));
         int32_t state = kPadStateDisconnected;
         if (portState && portState->open)
         {

@@ -120,3 +120,26 @@ endforeach()
 if(WIN32)
     add_test(NAME encoding-windows-native COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_vfs_fixture.py" "$<TARGET_FILE:vfs_encoding>" native utf8)
 endif()
+
+add_executable(sio2_mc_tests sio2_mc_tests.cpp
+    "${IOP}/src/sio2/ps2_mc_card.cpp" "${IOP}/src/sio2/ps2_mcfs.cpp"
+    "${IOP}/src/emulator/core/iop_sio2.cpp")
+target_include_directories(sio2_mc_tests PRIVATE "${IOP}/include" "${IOP}/src" "${IOP}/tests")
+add_executable(sio2_host_pad_tests input_readers_tests.cpp "${RT}/src/lib/ps2_pad.cpp")
+target_include_directories(sio2_host_pad_tests PRIVATE "stubs/input" "${RT}/include" "${RT}/src/lib")
+foreach(target sio2_mc_tests sio2_host_pad_tests)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /utf-8 /W4 /UNDEBUG)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    else()
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    endif()
+endforeach()
+foreach(case ecc mcfs protocol durability)
+    add_test(NAME "sio2-${case}" COMMAND sio2_mc_tests "${case}")
+endforeach()
+add_test(NAME sio2-pad-2p COMMAND "${Python3_EXECUTABLE}" "-c"
+    "import subprocess, sys; subprocess.run([sys.argv[1], 'pad-2p'], check=True); subprocess.run([sys.argv[2], 'ports'], check=True)"
+    "$<TARGET_FILE:sio2_mc_tests>" "$<TARGET_FILE:sio2_host_pad_tests>")

@@ -11,6 +11,8 @@ add_library(ps2_iop STATIC
     src/disc/chd_codecs.cpp
     src/disc/chd_flac.cpp
     src/disc/chd_zstd.cpp
+    src/sio2/ps2_mc_card.cpp
+    src/sio2/ps2_mcfs.cpp
     src/ps2_path.cpp
     src/iop_module_manager.cpp
     src/iop_subsystem.cpp
@@ -88,6 +90,11 @@ if(PS2X_IOP_BUILD_TESTS)
     target_link_libraries(ps2_iop_sif_dma_intr_tests PRIVATE ps2_iop)
     target_include_directories(ps2_iop_sif_dma_intr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME ps2_iop_sif_dma_intr_tests COMMAND ps2_iop_sif_dma_intr_tests)
+
+    add_executable(ps2_iop_sio2_mc_tests tests/iop_sio2_mc_tests.cpp)
+    target_link_libraries(ps2_iop_sio2_mc_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_sio2_mc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_sio2_mc_tests COMMAND ps2_iop_sio2_mc_tests)
 endif()
 
 install(TARGETS ps2_iop

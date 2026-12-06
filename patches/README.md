@@ -27,6 +27,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1b_wsola_audio_20261
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1c_host_utils_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase2b_runtime_disc_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3a_vu0_microvu_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3b_sio2_mc_2p_20261207.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -38,3 +39,7 @@ The Phase 2B delta contains the shared EE/IOP disc reader, its self-contained co
 
 Patch 19 (Phase 3A, Y1) adds the runtime VU0 backend callback, VU memory ownership, resumable VIF0 MPG uploads and
 the VU backend integration tests. The companion kzvu changes live in the separately vendored kzvu source tree.
+
+Patch 20 (Phase 3B, Y2) adds two opt-in raw memory card slots, the read-only card filesystem reader, independent
+DualShock 2 input and rumble, and the IOP MMIO/DMA integration suite. The host runner examples and standalone
+durability tests live in the Fixer checkout.

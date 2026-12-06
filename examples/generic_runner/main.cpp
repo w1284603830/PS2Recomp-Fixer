@@ -26,6 +26,7 @@
 #include "ps2_host_cpu.h"
 #include "ps2_host_os.h"
 #include "ps2_runtime.h"
+#include "runtime/ps2_pad.h"
 #include "runtime/ee_scheduler.h"
 #include "../lib/gs/dod_pcsx2_gs.h"
 #include "../lib/Kernel/Stubs/IPU.h"
@@ -49,10 +50,10 @@
 bool dodKzvuInstall(PS2Runtime &runtime, const char *mode); // lib/vu/dod_kzvu.cpp
 void dodConfigureGamepad(bool enabled);
 void dodRequestPadRumble(int port, uint8_t large, uint8_t small);
-bool dodPeekHostPadInput(uint8_t *data, size_t size); // lib/ps2_pad.cpp
 namespace ps2x::iop
 {
     extern void (*g_dodPadRumbleOutput)(int port, uint8_t large, uint8_t small);
+    extern bool (*g_dodPadPollStateProvider)(int port, uint8_t *data32);
     extern bool (*g_dodPadStateProvider)(int port, uint8_t *data32); // ps2xIOP iop_sio2.cpp
 }
 namespace ps2_stubs
@@ -209,9 +210,8 @@ int main(int argc, char *argv[])
 
         dodConfigureGamepad(get("rumble", "1") != "0");
         ps2x::iop::g_dodPadRumbleOutput = dodRequestPadRumble;
-        // The game's own pad stack runs on the emulated IOP; its SIO2 sees a DualShock 2 in port 1 driven by the
-        // keyboard / host gamepad mapping.
-        ps2x::iop::g_dodPadStateProvider = [](int port, uint8_t *data32) { return port == 0 && dodPeekHostPadInput(data32, 32u); };
+        ps2x::iop::g_dodPadStateProvider = [](int port, uint8_t *data) { return dodPeekHostPadInput(port, data, 32); };
+        ps2x::iop::g_dodPadPollStateProvider = [](int port, uint8_t *data) { return dodReadHostPadInputForPoll(port, data, 32); };
 
         PS2Runtime runtime;
         const std::string title = get("title", "PS2Recomp game");

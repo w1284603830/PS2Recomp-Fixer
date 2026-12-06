@@ -11,6 +11,7 @@
 
 namespace ps2x::iop::detail
 {
+    class IopSio2;
     class IopEmulator
     {
     public:
@@ -21,6 +22,7 @@ namespace ps2x::iop::detail
         IopEmulator &operator=(const IopEmulator &) = delete;
 
         void reset();
+        IopSio2 &sio2() noexcept;
         [[nodiscard]] ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize);
         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize);
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);

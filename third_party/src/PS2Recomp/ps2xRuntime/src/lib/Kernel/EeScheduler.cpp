@@ -2840,6 +2840,7 @@ void EeScheduler::processEvent(const EeEvent &event)
     case EeEventType::VBlankStart:
         if (auto *perf = dodWaitPerf(this)) perf->report();
         ++m_vsyncTick;
+        m_runtime.tickMemoryCardFlush();
         if (m_ipuWorkThisRefresh)
         {
             m_paceHold.decoder(m_vsyncTick);
