@@ -260,3 +260,23 @@ EE 在安全切換點延後執行，保留暫存器。遊戲查詢該執行緒�
 記憶卡備份目錄在 Windows 遇到分享衝突或拒絕存取時，會以 50 毫秒間隔嘗試，最多 20 次。
 POSIX 重新命名後會同步父目錄。原始碼變更收錄於
 [PS2Recomp_phase1c_host_utils_20261207.diff](patches/PS2Recomp_phase1c_host_utils_20261207.diff).
+
+## 二十四、Phase 2A 離線光碟與 CHD 工具（2026-12-07）
+
+`python -I tools/new_port.py --disc image.chd --out <移植目錄>` 與原有的 `--iso` 均可讀取 ISO、2048 或 2352 位元組的 BIN、CUE、CISO v1/v2 和 CHD v5。
+工具直接讀取映像內的開機 ELF，在 `port.json` 記錄 `disc_format` 與原始路徑，並將原始路徑寫入 `game.ini`。執行階段的容器支援屬於 Phase 2B。
+
+`python -I tools/iso_extract.py <光碟> <目錄> <位元組上限> [路徑前綴 ...]` 可擷取 DVD9 的兩層檔案。
+兩層出現同名路徑時，第 0 層保留原路徑，第 1 層的副本放在 `layer1/`。若光碟已有這個目錄名，工具會加上底線避開衝突。
+路徑前綴比對原始 ISO 路徑。`python -I tools/ps2_disc_toolkit/cli.py --help` 列出檢視、擷取與驗證指令。
+PS2PACK 封裝功能使用明確指定的相容執行器與已擷取的光碟目錄。
+
+以 `cmake -S tools/chdunpack -B build/chdunpack` 和 `cmake --build build/chdunpack --config Release` 可單獨建置 C++20 解包器。
+Visual Studio x64 的邊界測試建置也會產生 `build/boundaries/chdunpack/Release/chdunpack.exe`。
+`chdunpack [--jobs N] input.chd output.iso` 可匯出 DVD 或 CD 的第一條資料軌。
+兩個讀取器皆支援未壓縮、zlib、LZMA、Huffman、FLAC、Zstandard、cdzl、cdlz、cdzs、cdfl。
+Python 隨附純 Python Zstandard 解碼器。讀取壓縮映像時會驗證區塊索引和所讀區塊的 CRC，原生 DVD 匯出還會核對映像內提供的原始 SHA-1。
+使用父映像的 CHD 須先轉為獨立映像。
+
+CTest 涵蓋原始 deflate、Zstandard 與 CLI 錯誤處理。Python 測試使用已建置的解包器，逐位元組核對各種 DVD 編碼，
+以及兩種 CD 資料模式與尾端音軌的合成樣本。

@@ -1,59 +1,16 @@
 """tools/new_port.py on synthetic disc images (no game data): python -m unittest discover -s tests -v."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
-SECTOR = 2048
-
-
-def mips_elf(entry=0x00100008, machine=8, cls=1, data=1):
-    header = bytearray(52)
-    header[:4] = b"\x7fELF"
-    header[4], header[5], header[6] = cls, data, 1
-    struct.pack_into("<HHIIIIIHHHHHH", header, 16, 2, machine, 1, entry, 0, 0, 0, 52, 32, 0, 40, 0, 0)
-    return bytes(header) + b"\0" * 64
-
-
-def record(name, lba, size, directory=False):
-    raw = name.encode("ascii")
-    length = 33 + len(raw) + (1 - len(raw) % 2)
-    rec = bytearray(length)
-    rec[0] = length
-    struct.pack_into("<I", rec, 2, lba)
-    struct.pack_into(">I", rec, 6, lba)
-    struct.pack_into("<I", rec, 10, size)
-    struct.pack_into(">I", rec, 14, size)
-    rec[25] = 0x02 if directory else 0
-    rec[32] = len(raw)
-    rec[33:33 + len(raw)] = raw
-    return bytes(rec)
-
-
-def iso_image(files, pvd=True):
-    """files: {ISO name: bytes} in the root directory, each in its own extent from sector 21 on."""
-    sectors = {}
-    entries = [record("\x00", 20, SECTOR, True), record("\x01", 20, SECTOR, True)]
-    lba = 21
-    for name, content in files.items():
-        entries.append(record(name, lba, len(content)))
-        sectors[lba] = content
-        lba += max(1, (len(content) + SECTOR - 1) // SECTOR)
-    image = bytearray(lba * SECTOR)
-    if pvd:
-        image[16 * SECTOR] = 1
-        image[16 * SECTOR + 1:16 * SECTOR + 6] = b"CD001"
-        image[16 * SECTOR + 156:16 * SECTOR + 190] = record("\x00", 20, SECTOR, True)
-    root = b"".join(entries)
-    image[20 * SECTOR:20 * SECTOR + len(root)] = root
-    for start, content in sectors.items():
-        image[start * SECTOR:start * SECTOR + len(content)] = content
-    return bytes(image)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from disc_fixtures import SECTOR, boot_image, cso_image, iso_image, mips_elf, raw_bin, write_chd
 
 
 class NewPortTests(unittest.TestCase):
@@ -68,6 +25,7 @@ class NewPortTests(unittest.TestCase):
         tools.mkdir(parents=True)
         for script in ("new_port.py", "iso_extract.py"):
             shutil.copyfile(TOOLS / script, tools / script)
+        shutil.copytree(TOOLS / "ps2_disc_toolkit", tools / "ps2_disc_toolkit", ignore=shutil.ignore_patterns("__pycache__"))
 
     def run_tool(self, *args):
         return subprocess.run([sys.executable, "-I", str(self.repo / "tools/new_port.py"), "--no-analyzer", *args], capture_output=True,
@@ -108,6 +66,64 @@ class NewPortTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("# iso =", (out / "game.ini").read_text(encoding="utf-8"))
         self.assertEqual(json.loads((out / "port.json").read_text(encoding="utf-8"))["serial"], "SLES-50123")
+
+    def test_container_inputs_and_isolated_extractor(self):
+        image = boot_image()
+        elf = mips_elf(entry=0x00123450)
+        paths = []
+        plain = self.dir / "boot.iso"
+        plain.write_bytes(image)
+        paths.append((plain, "ISO-2048"))
+        for mode in (1, 2):
+            binary = self.dir / f"boot{mode}.bin"
+            binary.write_bytes(raw_bin(image, mode))
+            cue = self.dir / f"boot{mode}.cue"
+            name = f'"{binary.name}"' if mode == 1 else binary.name
+            cue.write_text(f"FILE {name} BINARY\n  TRACK 01 MODE{mode}/2352\n    INDEX 01 00:00:00\n")
+            paths.extend(((binary, "BIN-2352"), (cue, "BIN-2352")))
+        for version, fmt in ((1, "CSO-ZLIB"), (2, "CSO-v2")):
+            cso = self.dir / f"v{version}.cso"
+            cso.write_bytes(cso_image(image, version))
+            paths.append((cso, fmt))
+        for codec in ("zlib", "lzma", "cdzl"):
+            paths.append((write_chd(self.dir, f"boot-{codec}"), f"CHD-v5({codec})"))
+
+        for index, (path, fmt) in enumerate(paths):
+            with self.subTest(container=path.name):
+                out = self.dir / f"port-{index}"
+                result = self.run_tool("--iso", path, "--out", out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((out / "game/BOOT.ELF").read_bytes(), elf)
+                info = json.loads((out / "port.json").read_text(encoding="utf-8"))
+                self.assertEqual(info["disc_format"], fmt)
+                self.assertEqual(info["iso"], str(path))
+                self.assertEqual(info["serial"], "BOOT.ELF")
+                self.assertEqual(info["elf_sha1"], hashlib.sha1(elf).hexdigest())
+                self.assertEqual(info["entry"], 0x00123450)
+                self.assertIn((out / "game/BOOT.ELF").as_posix(), (out / "recomp.toml").read_text(encoding="utf-8"))
+                self.assertIn(f"iso = {path}", (out / "game.ini").read_text(encoding="utf-8"))
+                extracted = self.dir / f"extracted-{index}"
+                result = subprocess.run([sys.executable, "-I", self.repo / "tools/iso_extract.py",
+                                         path, extracted, str(len(elf)), "/boot"], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"/BOOT.ELF\tlba=22\tsize={len(elf)}\n")
+                self.assertEqual([f.name for f in extracted.iterdir()], ["BOOT.ELF"])
+                self.assertEqual((extracted / "BOOT.ELF").read_bytes(), elf)
+        out = self.dir / "alias"
+        result = self.run_tool("--disc", self.dir / "boot2.cue", "--out", out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((out / "game/BOOT.ELF").read_bytes(), elf)
+
+    def test_dvd9_boot_extent_on_second_layer(self):
+        elf = mips_elf()
+        first = iso_image({"SYSTEM.CNF;1": b"BOOT2=cdrom0:\\SECOND.ELF;1\r\n"})
+        second = iso_image({"SYSTEM.CNF;1": b"unused second-layer configuration", "SECOND.ELF;1": elf})
+        path = self.dir / "two.iso"
+        path.write_bytes(first + second[16 * SECTOR:])
+        out = self.dir / "layered-port"
+        result = self.run_tool("--disc", path, "--out", out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((out / "game/SECOND.ELF").read_bytes(), elf)
 
     def test_invalid_inputs_are_rejected(self):
         cases = {

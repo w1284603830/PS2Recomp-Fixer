@@ -335,3 +335,27 @@ An absent or invalid value disables pacing. Each switch accepts the correspondin
 Memory card backup publication retries Windows sharing or access errors up to 20 attempts, 50 ms apart.
 The POSIX path syncs the parent directory after rename. The vendored changes are in
 [PS2Recomp_phase1c_host_utils_20261207.diff](patches/PS2Recomp_phase1c_host_utils_20261207.diff).
+
+## 24. Phase 2A offline disc and CHD tools (2026-12-07)
+
+`python -I tools/new_port.py --disc image.chd --out <port-directory>` and the existing `--iso` option accept
+ISO, cooked or raw BIN, CUE, CISO v1/v2 and CHD v5. Port creation reads the boot ELF directly through the container
+and records `disc_format` alongside the original image path in `port.json`. The generated `game.ini` keeps that
+path. Runtime support for these containers belongs to Phase 2B.
+
+`python -I tools/iso_extract.py <disc> <directory> <max_bytes> [path_prefix ...]` reads both DVD9 layers.
+Layer 0 keeps its original paths. A path also present on layer 1 is extracted under `layer1/`
+(with an added underscore if that directory name already exists on the disc). Prefixes match the original ISO path.
+The toolkit can inspect or extract a virtual disc with `python -I tools/ps2_disc_toolkit/cli.py --help`.
+The optional PS2PACK bundler takes an explicitly supplied compatible runner and an extracted disc directory.
+
+Build the standalone C++20 unpacker with `cmake -S tools/chdunpack -B build/chdunpack` and
+`cmake --build build/chdunpack --config Release`. The boundary build also produces
+`build/boundaries/chdunpack/Release/chdunpack.exe` on Visual Studio x64. Run
+`chdunpack [--jobs N] input.chd output.iso` to export a DVD or the first CD data track.
+Both readers handle uncompressed, zlib, LZMA, Huffman, FLAC, Zstandard, cdzl, cdlz, cdzs and cdfl.
+The Python reader includes a pure-Python Zstandard fallback. Compressed map and hunk CRCs are checked as read.
+Complete native DVD exports also verify the raw SHA-1 when present. Parent-dependent CHDs require a standalone image.
+
+CTest exercises raw deflate, Zstandard and CLI error handling. The Python suite requires a built unpacker and
+compares both readers against synthetic data for each DVD codec and both CD data modes, including trailing audio.

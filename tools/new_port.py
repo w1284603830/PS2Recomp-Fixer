@@ -16,6 +16,7 @@ Exit status: 0 done, 2 bad arguments or input, 3 output folder refused.
 """
 import argparse
 import datetime
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -28,7 +29,6 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-SECTOR = 2048
 
 
 class PortError(Exception):
@@ -37,40 +37,31 @@ class PortError(Exception):
         self.code = code
 
 
-def _iso_walk():
-    # iso_extract.py's directory walker. Loaded by path: under `python -I` the script folder is not on sys.path.
+@lru_cache(maxsize=1)
+def disc_toolkit():
+    # Reuse the extractor's isolated-mode package loader.
     spec = importlib.util.spec_from_file_location("ps2fixer_iso_extract", HERE / "iso_extract.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.walk
+    return module.disc_toolkit()
+
+
+def _file_index(device):
+    files = {}
+    for entry in disc_toolkit().IsoFileSystem(device).list_files():
+        files.setdefault(entry.path.upper(), (entry.sector, entry.size))
+    return files
 
 
 def iso_files(iso):
-    """{upper-case path: (lba, size)} of every file in the image."""
-    with open(iso, "rb") as f:
-        f.seek(16 * SECTOR)
-        pvd = f.read(SECTOR)
-        if len(pvd) < 190 or pvd[0] != 1 or pvd[1:6] != b"CD001":
-            raise PortError(f"{iso}: no ISO9660 primary volume descriptor at sector 16 (a .bin/.chd must be "
-                            "converted to a plain .iso first)")
-        root = pvd[156:156 + 34]
-        lba, size = struct.unpack_from("<I", root, 2)[0], struct.unpack_from("<I", root, 10)[0]
-        out = []
-        try:
-            _iso_walk()(f, lba, size, "", out)
-        except (UnicodeDecodeError, struct.error, IndexError) as error:
-            raise PortError(f"{iso}: unreadable ISO9660 directory ({error})")
-    return {path.upper(): (lba, size) for path, lba, size in out}
+    """Map each upper-case ISO path to its absolute (sector, size); layer 0 wins duplicates."""
+    with disc_toolkit().open_disc_device(iso) as device:
+        return _file_index(device)
 
 
 def read_iso_file(iso, entry):
-    lba, size = entry
-    with open(iso, "rb") as f:
-        f.seek(lba * SECTOR)
-        data = f.read(size)
-    if len(data) != size:
-        raise PortError(f"{iso}: file extent past the end of the image")
-    return data
+    with disc_toolkit().open_disc_device(iso) as device:
+        return device.read_extent(*entry)
 
 
 def boot_path(system_cnf):
@@ -207,7 +198,7 @@ def write_steps(out, info, analyzer_used):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Lay out a new port folder from a disc image or boot ELF you own.")
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--iso", help="plain ISO9660 disc image (.iso)")
+    source.add_argument("--iso", "--disc", dest="iso", help="disc image (.iso, .bin, .cue, .cso, .chd)")
     source.add_argument("--elf", help="boot ELF already copied from the disc")
     parser.add_argument("--out", required=True, help="new port folder (outside this repository)")
     parser.add_argument("--title", help="window title (default: the disc serial)")
@@ -224,17 +215,20 @@ def main(argv=None):
             raise PortError(f"--out {out} is not empty (use --force to replace the files new_port writes)", 3)
 
         iso = None
+        disc_format = None
         if args.iso:
             iso = Path(args.iso).resolve()
             if not iso.is_file():
                 raise PortError(f"--iso {args.iso}: no such file")
-            files = iso_files(iso)
-            if "SYSTEM.CNF" not in files:
-                raise PortError(f"{iso}: no SYSTEM.CNF in the root directory")
-            elf_path = boot_path(read_iso_file(iso, files["SYSTEM.CNF"]))
-            if elf_path not in files:
-                raise PortError(f"{iso}: SYSTEM.CNF names {elf_path}, which is not on the disc")
-            elf_data = read_iso_file(iso, files[elf_path])
+            with disc_toolkit().open_disc_device(iso) as device:
+                disc_format = device.format_name
+                files = _file_index(device)
+                if "SYSTEM.CNF" not in files:
+                    raise PortError(f"{iso}: no SYSTEM.CNF in the root directory")
+                elf_path = boot_path(device.read_extent(*files["SYSTEM.CNF"]))
+                if elf_path not in files:
+                    raise PortError(f"{iso}: SYSTEM.CNF names {elf_path}, which is not on the disc")
+                elf_data = device.read_extent(*files[elf_path])
             elf_name = Path(elf_path).name
         else:
             source_elf = Path(args.elf)
@@ -256,6 +250,7 @@ def main(argv=None):
             "elf_sha1": hashlib.sha1(elf_data).hexdigest(),
             "entry": entry,
             "iso": str(iso) if iso else None,
+            "disc_format": disc_format,
             "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "created_by": "PS2Recomp-Fixer tools/new_port.py",
         }
@@ -291,7 +286,7 @@ def main(argv=None):
     except PortError as error:
         print(f"[new_port] {error}", file=sys.stderr)
         return error.code
-    except OSError as error:
+    except (OSError, ValueError) as error:
         print(f"[new_port] {error}", file=sys.stderr)
         return 2
 
