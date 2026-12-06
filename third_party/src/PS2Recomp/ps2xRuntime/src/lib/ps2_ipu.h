@@ -10,11 +10,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ps2_ipu
 {
     void reset();
+    // Shared by the two IPU register backends. Called on a new IPU_CMD write.
+    void noteDecoderCommand(uint32_t value, const std::function<void()> &onDecode);
 
     // Register offsets relative to 0x10002000: 0x00/0x04 IPU_CMD (data, busy), 0x10 IPU_CTRL, 0x20 IPU_BP,
     // 0x30/0x34 IPU_TOP (data, busy).

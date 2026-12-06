@@ -3,6 +3,7 @@
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
 #include "ps2_host_os.h"
+#include "runtime/ee_scheduler.h"
 
 #include <filesystem>
 #include <fstream>
@@ -173,11 +174,11 @@ namespace
 
     namespace fs = std::filesystem;
 
-    struct ScopedMcEnv
+    struct ScopedTestEnv
     {
         const char *name;
         std::optional<std::string> before;
-        ScopedMcEnv(const char *key, const char *value) : name(key)
+        ScopedTestEnv(const char *key, const char *value) : name(key)
         {
             if (const char *old = std::getenv(key))
                 before = old;
@@ -194,7 +195,7 @@ namespace
                 unsetenv(name);
 #endif
         }
-        ~ScopedMcEnv() { set(before ? before->c_str() : nullptr); }
+        ~ScopedTestEnv() { set(before ? before->c_str() : nullptr); }
     };
 
     std::string mcContents(const fs::path &path)
@@ -207,8 +208,8 @@ namespace
 
     struct McTest : TestContext
     {
-        ScopedMcEnv locking{"PS2_MC_LOCK", "1"};
-        ScopedMcEnv cut{"PS2_TEST_CUT_BEFORE_RENAME", "0"};
+        ScopedTestEnv locking{"PS2_MC_LOCK", "1"};
+        ScopedTestEnv cut{"PS2_TEST_CUT_BEFORE_RENAME", "0"};
         static constexpr int pathAddr = GUEST_STRING_AREA_START;
         static constexpr int dataAddr = GUEST_BUFFER_AREA_START;
         using Command = decltype(&ps2_stubs::sceMcOpen);
@@ -257,12 +258,204 @@ namespace
             t.Equals(close(fd), 0, "publish the save on close");
         }
     };
+
+    constexpr uint32_t kDraw = 0x100000, kAfterDraw = kDraw + 4, kClock = kDraw + 8, kInterruptDraw = kDraw + 12;
+    constexpr uint32_t kDisplay1 = 0x12000070, kDisplay2 = 0x12000090;
+    enum class PaceGame { Flip, Copy, Film, Interrupt, Off };
+    struct PaceTrace
+    {
+        PaceGame mode{};
+        std::vector<uint64_t> pictures, heldAt;
+        bool registersPreserved = true, statusHidden = true, workFiltered = true;
+    };
+    PaceTrace paceTrace;
+
+    void flipDisplay(PS2Memory &memory)
+    {
+        // Alternate between 64-bit writes to DISPFB1 and high-dword writes to DISPFB2.
+        if (paceTrace.pictures.size() % 2)
+            memory.write64(kDisplay1, memory.read64(kDisplay1) ^ 0x40u);
+        else
+            memory.write32(kDisplay2 + 4, memory.read32(kDisplay2 + 4) ^ 1u);
+    }
+
+    void submitCopy(PS2Runtime &runtime)
+    {
+        auto &memory = runtime.memory();
+        auto &ee = runtime.eeScheduler();
+        const auto before = ee.picturePaceCounters().pictures;
+        const auto send = [&](GifPathId path, const uint64_t *words, uint32_t bytes) {
+            memory.submitGifPacket(path, reinterpret_cast<const uint8_t *>(words), bytes);
+        };
+        const uint64_t ad = 1ull << 60 | 1ull << 15 | 1;
+        const uint64_t work[] = {ad, 0xE, 0x70, 0x4C};
+        // IMAGE pixels and REGLIST values deliberately look like a FRAME write.
+        const uint64_t image[] = {2ull << 58 | 2, 0, ad, 0xE, 0x46, 0x4C};
+        const uint64_t reglist[] = {ad | 1ull << 58, 0xE, 0x46, 0x4D};
+        send(GifPathId::Path3, image, 16);
+        send(GifPathId::Path3, image + 2, 32);
+        send(GifPathId::Path1, reglist, sizeof(reglist));
+        send(GifPathId::Path2, work, sizeof(work));
+        // Zero NREG encodes 16. Only the second of these PACKED descriptors is A+D.
+        uint64_t mixed[34] = {1ull << 15 | 1, 0xE0, 0x46, 0x4C, 0x46, 0x4D};
+        send(GifPathId::Path2, mixed, 32);
+        send(GifPathId::Path1, work, sizeof(work));
+        paceTrace.workFiltered &= before == ee.picturePaceCounters().pictures;
+        send(GifPathId::Path2, mixed + 4, sizeof(mixed) - 32);
+        const uint64_t front[] = {ad, 0xE, 0x46, 0x4C};
+        send(GifPathId::Path3, front, sizeof(front));
+    }
+
+    void paceDraw(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto &ee = runtime->eeScheduler();
+        auto &memory = runtime->memory();
+        paceTrace.pictures.push_back(ee.currentVSyncTick());
+        setRegU32(*ctx, 2, 0x23456789u); // a pacing hold has no guest syscall return value
+        ctx->pc = kAfterDraw;
+        if (paceTrace.mode == PaceGame::Interrupt)
+        {
+            GuestInvocation irq;
+            irq.context.pc = kInterruptDraw;
+            ee.invokeCurrent(std::move(irq));
+        }
+        const auto count = ee.picturePaceCounters().pictures;
+        memory.write64(kDisplay1, memory.read64(kDisplay1));
+        memory.write32(kDisplay2 + 4, memory.read32(kDisplay2 + 4));
+        paceTrace.workFiltered &= ee.picturePaceCounters().pictures == count;
+        if (paceTrace.mode == PaceGame::Copy)
+            submitCopy(*runtime);
+        else
+            flipDisplay(memory);
+    }
+
+    void afterPaceDraw(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto &ee = runtime->eeScheduler();
+        const uint64_t tick = ee.currentVSyncTick();
+        paceTrace.registersPreserved &= ::getRegU32(ctx, 2) == 0x23456789u;
+        if (paceTrace.mode == PaceGame::Film)
+        {
+            if (tick == 4) ee.noteIpuDecoderWork();
+            // Refresh the film window via actual IPU_CMD MMIO before it expires.
+            if (tick == 7 || tick == 10 || tick == 13 || tick == 16)
+            {
+                const uint32_t commands[] = {7, 3, 2, 1}; // CSC, VDEC, BDEC, IDEC
+                runtime->memory().write32(0x10002000u, commands[(tick - 7) / 3] << 28);
+            }
+        }
+        if (paceTrace.pictures.size() >= 26) { ee.requestStop(); return; }
+        ctx->pc = kDraw;
+        // A flip happens at VBlank. A copy finishes in the preceding refresh.
+        if (paceTrace.mode != PaceGame::Copy || tick == paceTrace.pictures.back())
+            ee.waitVSync(tick);
+    }
+
+    void paceClock(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto &ee = runtime->eeScheduler();
+        const GuestThread *main = ee.thread(EeScheduler::kMainThreadId);
+        if (main->wait.reason == EeWaitReason::Pace)
+        {
+            paceTrace.heldAt.push_back(ee.currentVSyncTick());
+            const auto visibleAs = [&](int status) {
+                setRegU32(*ctx, 4, main->id);
+                setRegU32(*ctx, 5, GUEST_BUFFER_AREA_START);
+                return dispatchNumericSyscall(0x30, rdram, ctx, runtime) && getRegS32(ctx, 2) == 0 &&
+                       readGuestS32(rdram, GUEST_BUFFER_AREA_START) == status &&
+                       readGuestU32(rdram, GUEST_BUFFER_AREA_START + 0x24) == 0 &&
+                       readGuestU32(rdram, GUEST_BUFFER_AREA_START + 0x28) == 0;
+            };
+            paceTrace.statusHidden &= main->invocations.empty() && visibleAs(0x02);
+            ee.suspendThread(main->id, true);
+            paceTrace.statusHidden &= visibleAs(0x08);
+            ee.resumeThread(main->id, true);
+        }
+        if (main->status == EeThreadStatus::Waiting)
+            ee.postEvent({EeEventType::VBlankStart});
+        ee.transferIfRequested(false);
+    }
+
+    void runPaceGame(TestCase &test, PaceGame mode)
+    {
+        ScopedTestEnv fallback("DOD_PACE", nullptr);
+        ScopedTestEnv setting("PS2_PACE", mode == PaceGame::Off ? nullptr : mode == PaceGame::Copy ? "30 copy" : "30");
+        PS2Runtime runtime;
+        auto &memory = runtime.memory();
+        test.IsTrue(memory.initialize(), "allocate EE memory");
+        auto &ee = runtime.eeScheduler();
+        R5900Context ctx{};
+        ctx.pc = kDraw;
+        ee.configurePicturePace({1, ps2pace::Sign::Flip});
+        memory.write64(0x12000000u, 1);
+        memory.write64(kDisplay1, 0x46);
+        memory.write64(kDisplay2, 0x70);
+        // The normal session reset reads the environment and starts counting guest draws.
+        ee.reset(memory.getRDRAM(), ctx);
+        runtime.registerFunction(kDraw, paceDraw);
+        runtime.registerFunction(kAfterDraw, afterPaceDraw);
+        runtime.registerFunction(kInterruptDraw, [](uint8_t *, R5900Context *irq, PS2Runtime *rt) {
+            flipDisplay(rt->memory());
+            irq->pc = 0;
+        });
+        runtime.registerFunction(kClock, paceClock);
+        const int clock = ee.createThread(EeThreadCreateParams{0, kClock, 0x20000, 0x400, 0, 50, 0});
+        test.Equals(ee.startThread(clock, 0, ctx, true), 0, "start VBlank driver");
+        paceTrace = {};
+        paceTrace.mode = mode;
+        ee.run();
+        const auto counts = ee.picturePaceCounters();
+        test.IsTrue(paceTrace.registersPreserved && paceTrace.statusHidden, "guest registers and ReferThreadStatus ABI");
+        test.IsTrue(paceTrace.workFiltered, "unchanged DISPFB, work buffers, other GIF formats and descriptors are ignored");
+        test.Equals(paceTrace.pictures.size(), size_t{26}, "guest completed every picture");
+        if (mode == PaceGame::Off)
+        {
+            test.Equals(counts.holds, uint64_t{0}, "unset pace never holds");
+            test.Equals(counts.pictures, uint64_t{0}, "off installs no watchers");
+        }
+        else
+        {
+            test.Equals(counts.pictures, uint64_t{26}, "one sign counted per guest picture");
+            test.IsTrue(counts.holds > 0 && !paceTrace.heldAt.empty(), "observed a real pending scheduler wait");
+        }
+        bool recovered = false;
+        for (size_t i = 2; i < paceTrace.pictures.size(); ++i)
+        {
+            const uint64_t tick = paceTrace.pictures[i];
+            const uint64_t gap = tick - paceTrace.pictures[i - 1];
+            if (mode == PaceGame::Film && tick >= 5 && tick <= 21)
+            {
+                if (tick > 5) test.Equals(gap, uint64_t{1}, "IPU film advances on consecutive fields");
+            }
+            else
+            {
+                test.Equals(gap, uint64_t{mode == PaceGame::Off ? 1u : 2u}, "guest picture cadence in VBlanks");
+                recovered |= tick > 21;
+            }
+        }
+        if (mode == PaceGame::Film)
+        {
+            for (auto tick : paceTrace.heldAt)
+                test.IsTrue(tick < 5 || tick >= 21, "no hold inside the decoder window");
+            test.IsTrue(recovered, "holds resume after decoder stops");
+        }
+        setting.set(nullptr);
+        ee.reset(memory.getRDRAM(), ctx);
+        flipDisplay(memory);
+        test.Equals(ee.picturePaceCounters().pictures, uint64_t{0}, "reset clears counters and rereads environment");
+    }
 }
 
 void register_ps2_runtime_io_tests()
 {
     MiniTest::Case("PS2RuntimeIO", [](TestCase &tc)
     {
+        tc.Run("picture pace flip cadence and guest-ready status", [](TestCase &t) { runPaceGame(t, PaceGame::Flip); });
+        tc.Run("picture pace PACKED copies into shown buffer", [](TestCase &t) { runPaceGame(t, PaceGame::Copy); });
+        tc.Run("picture pace IPU film bypass and recovery", [](TestCase &t) { runPaceGame(t, PaceGame::Film); });
+        tc.Run("picture pace defers interrupt-originated holds", [](TestCase &t) { runPaceGame(t, PaceGame::Interrupt); });
+        tc.Run("picture pace defaults off", [](TestCase &t) { runPaceGame(t, PaceGame::Off); });
+
         tc.Run("ROM0 ROMVER is exposed as the 14-byte firmware pseudo-file", [](TestCase &t)
         {
             TestContext test;
@@ -751,7 +944,7 @@ void register_ps2_runtime_io_tests()
 
         tc.Run("sceMc backup rotation deduplication pruning and disable switch", [](TestCase &t)
         {
-            ScopedMcEnv backup("PS2_MC_BACKUP", "1"), interval("PS2_MC_BACKUP_INTERVAL_SEC", "0");
+            ScopedTestEnv backup("PS2_MC_BACKUP", "1"), interval("PS2_MC_BACKUP_INTERVAL_SEC", "0");
             McTest card;
             const auto root = card.paths.mcRoot;
             auto dir = root;

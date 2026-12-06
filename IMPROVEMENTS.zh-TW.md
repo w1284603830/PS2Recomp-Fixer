@@ -243,3 +243,20 @@ libmc HLE 沿用 `mc0/`、`mc1/` 目錄。可寫的檔案描述符會先修改�
 
 三組離線 CTest 涵蓋 DSP 逐樣本一致性與音高、虛擬時間下的停頓與速度控制，以及正式 sinc 到 WSOLA 路徑上的時鐘漂移、
 半速播放和恢復原速。原始碼變更收錄於 [PS2Recomp_phase1b_wsola_audio_20261207.diff](patches/PS2Recomp_phase1b_wsola_audio_20261207.diff)。
+
+## 二十三、Phase 1C 主機端工具（2026-12-07）
+
+SDL 與 raylib 將每支搖桿的圓形行程映射到 PS2 類比輸入範圍，斜向推到底時兩軸均能抵達端點。
+設定 `PS2_STICK_SQUARE=0` 可採用線性映射。
+
+診斷 ZIP 的文字與崩潰訊息中的傾印路徑會將使用者家目錄縮寫為 `~`。Windows 支援 UTF-8 使用者名稱、
+8.3 短路徑及 Git Bash 路徑。二進位傾印保留原始位元組，超過單檔上限 256 MiB 時略過。啟動前設定 `PS2_LOG_FULL_PATHS=1` 可顯示完整路徑。
+
+畫面節奏預設關閉。每次載入時，`PS2_PACE=30`、`20`、`15` 分別指定每張畫面間隔兩、三、四次垂直空白。
+預設依 DISPFB1/2 變更辨識畫面，附加 `copy` 則偵測以 PACKED A+D 的 FRAME 寫入目前顯示的緩衝區。
+EE 在安全切換點延後執行，保留暫存器。遊戲查詢該執行緒時會看到就緒或暫停。IPU 解碼工作的四次刷新寬限期
+可維持影片播放節奏。設定值無效或缺省時關閉節奏控制。上述三項設定在 `PS2_` 值缺省或為空時均採用相應的 `DOD_` 值。
+
+記憶卡備份目錄在 Windows 遇到分享衝突或拒絕存取時，會以 50 毫秒間隔嘗試，最多 20 次。
+POSIX 重新命名後會同步父目錄。原始碼變更收錄於
+[PS2Recomp_phase1c_host_utils_20261207.diff](patches/PS2Recomp_phase1c_host_utils_20261207.diff).

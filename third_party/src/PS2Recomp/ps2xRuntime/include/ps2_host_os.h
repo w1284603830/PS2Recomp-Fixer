@@ -25,6 +25,7 @@ namespace ps2host
     std::FILE *openFile(const std::filesystem::path &path, const char *mode);
     bool flushFileToDisk(std::FILE *file);
     bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why = nullptr);
+    bool renameDirectoryAtomic(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why = nullptr);
     bool commitStagedFile(const std::filesystem::path &stagedPath, const std::filesystem::path &targetPath, std::string *why = nullptr);
     bool replaceFileAtomic(const std::filesystem::path &target, const void *data, std::size_t size, std::string *why = nullptr);
 

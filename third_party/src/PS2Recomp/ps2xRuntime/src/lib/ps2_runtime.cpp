@@ -1007,6 +1007,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     // A runner configures these after loading its game/revision, never for a preceding ELF.
     ps2input::resetSession();
     m_eeScheduler->resetPresentationProfile();
+    m_eeScheduler->configurePicturePace(ps2pace::readSettingFromEnv());
     ps2_stubs::resetIpuInitConfig();
     ps2_stubs::resetFontGameProfile();
     ps2_stubs::resetGsGameProfile();

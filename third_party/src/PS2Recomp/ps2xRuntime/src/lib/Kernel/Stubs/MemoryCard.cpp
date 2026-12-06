@@ -629,10 +629,10 @@ namespace ps2_stubs
                     return false;
             }
             fs::last_write_time(temp, fs::file_time_type::clock::now());
-            // [Fixer] target does not exist; renaming a directory without MOVEFILE_REPLACE_EXISTING works on NTFS, FAT32, exFAT and POSIX.
-            std::error_code renameEc;
-            fs::rename(temp, target, renameEc);
-            partial.published = !renameEc;
+            std::string why;
+            partial.published = ps2host::renameDirectoryAtomic(temp, target, &why);
+            if (!partial.published)
+                std::fprintf(stderr, "[mc] could not publish backup directory: %s\n", why.c_str());
             return partial.published;
         }
 

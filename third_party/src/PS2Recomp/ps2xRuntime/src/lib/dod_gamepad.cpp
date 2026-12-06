@@ -1,4 +1,5 @@
 #include "dod_gamepad.h"
+#include "ps2_stick_map.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -29,6 +30,7 @@ struct Api {
 SDL_GameController *pad = nullptr;
 bool attempted = false, ready = false, enabled = true, rumbleAvailable = false;
 bool failureLogged = false;
+bool squareStick = true;
 uint64_t nextScan = 0, lastOutput = 0;
 uint16_t lastMotors = 0;
 std::atomic<uint64_t> request{0}; // monotonic milliseconds : large : small
@@ -39,6 +41,7 @@ uint64_t nowMs() {
 bool initialize() {
     if (attempted) return ready;
     attempted = true;
+    squareStick = ps2stick::squareMappingEnabled();
     wchar_t filename[32768];
     const DWORD n = GetModuleFileNameW(nullptr, filename, 32768);
     if (!n || n >= 32768) return false;
@@ -162,12 +165,12 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
     if (api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8192) buttons &= ~0x100u;
     if (api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8192) buttons &= ~0x200u;
     data[2] = static_cast<uint8_t>(buttons); data[3] = static_cast<uint8_t>(buttons >> 8);
-    const SDL_GameControllerAxis axes[] = {SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY,
-                                          SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY};
-    for (int i = 0; i < 4; ++i) {
-        const int value = api.GameControllerGetAxis(pad, axes[i]);
-        data[4+i] = static_cast<uint8_t>((value + 32768) >> 8);
-    }
+    const int rx = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+    const int ry = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
+    const int lx = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+    const int ly = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+    ps2stick::mapPair(rx, ry, data[4], data[5], squareStick);
+    ps2stick::mapPair(lx, ly, data[6], data[7], squareStick);
     return true;
 }
 void dodShutdownGamepad() {

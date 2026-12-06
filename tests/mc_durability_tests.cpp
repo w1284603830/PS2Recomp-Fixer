@@ -140,6 +140,37 @@ namespace
         check(!ps2host::flushFileToDisk(nullptr), "null stream fails");
     }
 
+    void directoryRename(const fs::path &root)
+    {
+        const auto staged = root / "snapshot.tmp", target = root / "snapshot";
+        fs::create_directory(staged);
+        std::ofstream(staged / "save").put('x');
+        std::string why;
+#ifdef _WIN32
+        HANDLE file = CreateFileW((staged / "save").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(file != INVALID_HANDLE_VALUE, "hold snapshot member without delete sharing");
+        const BOOL moved = MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
+        const DWORD error = GetLastError();
+        std::thread release([file] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            CloseHandle(file);
+        });
+        const bool published = ps2host::renameDirectoryAtomic(staged, target, &why);
+        release.join();
+        check(!moved && (error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED),
+              "open member blocks a single directory rename");
+#else
+        const bool published = ps2host::renameDirectoryAtomic(staged, target, &why);
+#endif
+        check(published && why.empty() && !fs::exists(staged) && contents(target / "save") == "x",
+              "publish complete snapshot after release");
+        fs::create_directory(staged);
+        std::ofstream(staged / "save").put('y');
+        check(!ps2host::renameDirectoryAtomic(staged, target, &why) && !why.empty(), "report occupied target");
+        check(contents(staged / "save") == "y" && contents(target / "save") == "x", "collision preserves both snapshots");
+    }
+
     void atomicReplace(const fs::path &root)
     {
         const auto save = root / "save", temp = root / "save.tmp";
@@ -180,6 +211,8 @@ int main(int argc, char **argv)
         TempDir temp;
         if (mode == "unicode-open")
             unicodeOpen(temp.root);
+        else if (mode == "dir-rename")
+            directoryRename(temp.root);
         else if (mode == "atomic-replace")
             atomicReplace(temp.root);
         else if (mode == "cut-before-rename")

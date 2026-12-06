@@ -337,6 +337,9 @@ public:
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
 
+    // Installed at session setup on the EE executor. An empty callback disables the watch.
+    void setPicturePaceCallbacks(std::function<void()> picture, bool copyWatch, std::function<void()> decoder);
+
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
@@ -420,6 +423,19 @@ public:
     };
 
     std::vector<TLBEntry> m_tlbEntries;
+
+    struct PaceGifTag
+    {
+        uint64_t regs = 0;
+        uint32_t remaining = 0; // payload quadwords still owed by this GIF path
+        unsigned nreg = 0;     // zero for REGLIST/IMAGE payload
+        unsigned reg = 0;
+    };
+    std::array<PaceGifTag, 3> m_paceGifTags{};
+    std::function<void()> m_pacePicture, m_paceDecoder;
+    bool m_paceCopyWatch = false;
+    void scanPictureCopy(GifPathId path, const uint8_t *data, uint32_t size);
+    void writeGsDisplayRegister(uint32_t offset, uint64_t &reg, uint64_t value);
 
     GifPacketCallback m_gifPacketCallback;
     GifArbiter *m_gifArbiter = nullptr;

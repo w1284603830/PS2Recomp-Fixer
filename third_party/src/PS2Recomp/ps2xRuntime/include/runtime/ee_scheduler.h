@@ -2,6 +2,7 @@
 
 #include "ps2_runtime.h"
 #include "ps2_presentation_policy.h"
+#include "ps2_picture_pace.h"
 
 #include <array>
 #include <atomic>
@@ -42,6 +43,7 @@ enum class EeWaitReason : uint8_t
     VSync,
     External,
     Mpeg,
+    Pace,
 };
 
 struct EeSemaphoreWait
@@ -280,6 +282,12 @@ public:
     void configurePresentation(ps2host::PresentationPhase phase) { m_presentation.configure(phase); }
     void resetPresentationProfile() { m_presentation.reset(); }
     void setPresentationMovieActive(bool active) { m_presentation.setMovieActive(active); }
+    void configurePicturePace(ps2pace::Setting setting);
+    void notePictureDispfbChange();
+    void notePictureCopyIntoShown();
+    void noteIpuDecoderWork() { m_ipuWorkThisRefresh = true; }
+    [[nodiscard]] ps2pace::Count picturePaceCounters() const;
+
     void run();
     void requestStop();
     void postEvent(EeEvent event);
@@ -380,6 +388,8 @@ private:
         uint64_t sequence = 0;
     };
 
+    void latchPicturePace(uint64_t until);
+    void applyPicturePace(GuestThread &running);
     void assertExecutor() const;
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
@@ -455,6 +465,13 @@ private:
     uint64_t m_eventSequence = 0;
     uint64_t m_invocationSequence = 0;
     uint64_t m_vsyncTick = 0;
+    ps2pace::Setting m_paceSetting{1, ps2pace::Sign::Flip};
+    ps2pace::Hold m_paceHold{};
+    ps2pace::Count m_paceFlipCount{}, m_paceCopyCount{};
+    uint64_t m_paceHoldCount = 0;
+    uint64_t m_pendingPaceUntil = 0;
+    int m_pendingPaceThreadId = -1;
+    bool m_ipuWorkThisRefresh = false;
     ps2host::FieldPresentation m_presentation;
     uint32_t m_vsyncFlagAddress = 0;
     uint32_t m_vsyncTickAddress = 0;

@@ -315,3 +315,23 @@ report playback tempo, queue depth, underruns and dropped input frames.
 Three offline CTests cover DSP identity and pitch, virtual-time pauses and pacing, and the production sinc-to-WSOLA
 path under clock drift, half-speed emulation and recovery. The vendored changes are in
 [PS2Recomp_phase1b_wsola_audio_20261207.diff](patches/PS2Recomp_phase1b_wsola_audio_20261207.diff).
+
+## 23. Phase 1C host micro-utilities (2026-12-07)
+
+SDL and raylib map each analog stick from a circular gate to the full PS2 byte range. A full diagonal reaches
+both corners of the corresponding axes. Set `PS2_STICK_SQUARE=0` to select linear mapping.
+
+Diagnostics ZIP text and the crash handler's minidump path abbreviate the home directory as `~`.
+Windows recognizes UTF-8 profile names, short paths and Git Bash paths. Binary dump entries retain their
+original bytes. Dumps larger than the 256 MiB per-entry limit are omitted. Set `PS2_LOG_FULL_PATHS=1` before startup for full paths.
+
+Picture pacing is opt-in for each session. `PS2_PACE=30`, `20` or `15` selects two, three or four VBlanks
+per picture. The default sign is a change to DISPFB1/2. Append `copy` to detect PACKED A+D FRAME writes into
+an enabled display buffer. The EE dispatcher holds the originating thread at a safe checkpoint, preserves
+its registers and reports it to the guest as ready or suspended. IPU decoding bypasses holds for four refreshes.
+An absent or invalid value disables pacing. Each switch accepts the corresponding `DOD_` alias when the
+`PS2_` value is empty or absent.
+
+Memory card backup publication retries Windows sharing or access errors up to 20 attempts, 50 ms apart.
+The POSIX path syncs the parent directory after rename. The vendored changes are in
+[PS2Recomp_phase1c_host_utils_20261207.diff](patches/PS2Recomp_phase1c_host_utils_20261207.diff).

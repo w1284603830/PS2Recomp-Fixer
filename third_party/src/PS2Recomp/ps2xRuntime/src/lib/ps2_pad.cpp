@@ -2,6 +2,7 @@
 #include "ps2_host_backend.h"
 #include "dod_input_settings.h"
 #include "dod_gamepad.h"
+#include "ps2_stick_map.h"
 #include "ps2_cheats.h"
 #include "ps2_trainer.h"
 #include "ps2_input_readers.h"
@@ -157,14 +158,16 @@ void dodPollHostPadInput()
         if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
             clearBit(PAD_R3);
 
-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
-        data[6] = static_cast<uint8_t>(128 + lx * 127);
-        data[7] = static_cast<uint8_t>(128 + ly * 127);
-        data[4] = static_cast<uint8_t>(128 + rx * 127);
-        data[5] = static_cast<uint8_t>(128 + ry * 127);
+        // The window thread owns this fallback and its configuration.
+        static bool s_squareChecked = false, s_squareStick = true;
+        if (!s_squareChecked)
+        {
+            s_squareStick = ps2stick::squareMappingEnabled();
+            s_squareChecked = true;
+        }
+        const auto axis = [kGamepad](int id) { return ps2stick::floatAxisToS16(GetGamepadAxisMovement(kGamepad, id)); };
+        ps2stick::mapPair(axis(GAMEPAD_AXIS_RIGHT_X), axis(GAMEPAD_AXIS_RIGHT_Y), data[4], data[5], s_squareStick);
+        ps2stick::mapPair(axis(GAMEPAD_AXIS_LEFT_X), axis(GAMEPAD_AXIS_LEFT_Y), data[6], data[7], s_squareStick);
     }
     else
     {

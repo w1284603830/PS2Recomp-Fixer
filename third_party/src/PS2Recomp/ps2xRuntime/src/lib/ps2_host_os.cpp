@@ -1,5 +1,6 @@
 // [Fixer] Host file services, scheduling and crash reporting.
 #include "ps2_host_os.h"
+#include "ps2_hide_home.h"
 
 #include <atomic>
 #include <cerrno>
@@ -123,7 +124,7 @@ namespace
 
     void writeDump(EXCEPTION_POINTERS *exception, const char *reason)
     {
-        char line[512];
+        char line[4 * (MAX_PATH + 64) + 64];
         if (exception && exception->ExceptionRecord)
         {
             const EXCEPTION_RECORD &record = *exception->ExceptionRecord;
@@ -173,7 +174,12 @@ namespace
         if (ok)
         {
             g_dumpsWritten.fetch_add(1u, std::memory_order_relaxed);
-            std::snprintf(line, sizeof(line), "[crash] minidump: %ls\n", path);
+            char utf8Path[4 * (MAX_PATH + 64)]{};
+            const int converted = WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8Path, sizeof(utf8Path), nullptr, nullptr);
+            std::snprintf(line, sizeof(line), "[crash] minidump: %s\n", converted ? utf8Path : "(path unavailable)");
+            char prev = 0;
+            const auto hidden = ps2host::hideHome(line, std::strlen(line), ps2host::homeNames(), true, prev);
+            line[hidden.out] = '\0';
         }
         else
         {
@@ -202,6 +208,35 @@ namespace
 
 namespace ps2host
 {
+    const HomeNames &homeNames()
+    {
+        static const HomeNames names = [] {
+            HomeNames home;
+            const char *full = std::getenv("PS2_LOG_FULL_PATHS");
+            if (!full || !*full) full = std::getenv("DOD_LOG_FULL_PATHS");
+            if (full && std::strcmp(full, "1") == 0) return home;
+#ifdef _WIN32
+            const wchar_t *profile = _wgetenv(L"USERPROFILE");
+            if (!profile || !*profile) return home;
+            const auto utf8 = [](const wchar_t *path) {
+                const auto bytes = std::filesystem::path(path).u8string();
+                return std::string(bytes.begin(), bytes.end());
+            };
+            const std::string path = utf8(profile);
+            if (!addHome(home, path, true)) return home;
+            wchar_t shortName[520];
+            const DWORD count = GetShortPathNameW(profile, shortName, 520);
+            if (count && count < 520) addHome(home, utf8(shortName), true);
+            if (path.size() > 2 && path[1] == ':')
+                addHome(home, "/" + path.substr(0, 1) + path.substr(2), true);
+#else
+            if (const char *path = std::getenv("HOME")) addHome(home, path, false);
+#endif
+            return home;
+        }();
+        return names;
+    }
+
     std::FILE *openFile(const std::filesystem::path &path, const char *mode)
     {
 #ifdef _WIN32
@@ -223,12 +258,14 @@ namespace ps2host
 #endif
     }
 
-    bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
+    static bool publishRename(const std::filesystem::path &from, const std::filesystem::path &to,
+                              [[maybe_unused]] bool replace, std::string *why)
     {
+        if (why) why->clear();
 #ifdef _WIN32
         for (int attempt = 1; ; ++attempt)
         {
-            if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
                 return true;
             const DWORD code = GetLastError();
             if (attempt == 20 || (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED))
@@ -258,6 +295,16 @@ namespace ps2host
         }
         return true;
 #endif
+    }
+
+    bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
+    {
+        return publishRename(from, to, true, why);
+    }
+
+    bool renameDirectoryAtomic(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
+    {
+        return publishRename(from, to, false, why);
     }
 
     bool commitStagedFile(const std::filesystem::path &stagedPath, const std::filesystem::path &targetPath, std::string *why)
@@ -347,6 +394,7 @@ namespace ps2host
 
     void configureHostProcess()
     {
+        (void)homeNames();
 #if defined(_WIN32)
         static std::atomic<bool> done{false};
         if (done.exchange(true))
@@ -406,6 +454,7 @@ namespace ps2host
 
     void installCrashHandler()
     {
+        (void)homeNames();
 #if defined(_WIN32)
         if (g_crashInstalled.exchange(true))
             return;

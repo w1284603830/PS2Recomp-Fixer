@@ -37,9 +37,11 @@ namespace ps2_syscalls
 
     namespace
     {
-        int rawThreadStatus(EeThreadStatus status)
+        int rawThreadStatus(const GuestThread &thread)
         {
-            switch (status)
+            if (thread.wait.reason == EeWaitReason::Pace)
+                return thread.status == EeThreadStatus::WaitingSuspended ? THS_SUSPEND : THS_READY;
+            switch (thread.status)
             {
             case EeThreadStatus::Running:
                 return THS_RUN;
@@ -72,6 +74,7 @@ namespace ps2_syscalls
             case EeWaitReason::External:
             case EeWaitReason::Mpeg:
                 return 5;
+            case EeWaitReason::Pace:
             case EeWaitReason::None:
                 return TSW_NONE;
             }
@@ -384,7 +387,7 @@ namespace ps2_syscalls
             return;
         }
         *status = {};
-        status->status = rawThreadStatus(thread->status);
+        status->status = rawThreadStatus(*thread);
         dodThreadTrace(ee, ctx, "ReferThreadStatus", id, status->status);
         status->func = thread->entry;
         status->stack = thread->stack;

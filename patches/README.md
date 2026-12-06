@@ -24,6 +24,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_iop_lead_vif_memo_2026112
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase0_isa_ioptest_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1a_mc_durability_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1b_wsola_audio_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1c_host_utils_20261207.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it

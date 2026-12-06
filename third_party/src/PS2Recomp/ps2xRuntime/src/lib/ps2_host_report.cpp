@@ -4,6 +4,7 @@
 #include "gs/dod_pcsx2_gs.h"
 #include "ps2_host_cpu.h"
 #include "ps2_host_os.h"
+#include "ps2_hide_home.h"
 
 #include <algorithm>
 #include <atomic>
@@ -70,7 +71,7 @@ namespace ps2_host_report
             return fs::current_path(ec);
         }
 
-        std::string readFile(const fs::path &path, size_t limit = static_cast<size_t>(-1));
+        std::string readFile(const fs::path &path, size_t limit = static_cast<size_t>(-1), bool redact = false);
         std::string cpuLine();
 
         std::string percent(double cpuNow, double cpuThen, double seconds)
@@ -120,12 +121,15 @@ namespace ps2_host_report
             g_summary = std::move(summary);
         }
 
-        std::string readFile(const fs::path &path, size_t limit)
+        std::string readFile(const fs::path &path, size_t limit, bool redact)
         {
             std::ifstream in(path, std::ios::binary); // MSVC opens shared (the launcher keeps last-run.log open)
             if (!in)
                 return {};
             std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            // Match the complete home name even when it straddles the retained log tail.
+            if (redact)
+                data = ps2host::hideHome(std::move(data));
             if (data.size() > limit)
                 data.erase(0, data.size() - limit); // keep the end of a long log
             return data;
@@ -185,7 +189,7 @@ namespace ps2_host_report
 
         std::string gpuLines(const fs::path &dir)
         {
-            std::string text = readFile(dir / "logs" / "gpu.txt", 2048);
+            std::string text = readFile(dir / "logs" / "gpu.txt", 2048, true);
             while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
                 text.pop_back();
             return text.empty() ? "unknown (logs\\gpu.txt not written yet)" : text;
@@ -352,20 +356,20 @@ namespace ps2_host_report
                     summary += "  " + line + "\n";
             }
             summary += "gpu.txt:\n  " + gpuLines(dir) + "\n";
-            files.emplace_back("summary.txt", summary);
+            files.emplace_back("summary.txt", ps2host::hideHome(std::move(summary)));
 
-            const auto add = [&](const fs::path &path, const std::string &name, size_t limit) {
+            const auto addText = [&](const fs::path &path, const std::string &name, size_t limit) {
                 std::error_code e3;
                 if (!fs::is_regular_file(path, e3))
                     return;
-                std::string data = readFile(path, limit);
+                std::string data = readFile(path, limit, true);
                 if (!data.empty())
                     files.emplace_back(name, std::move(data));
             };
-            add(logs / "last-run.log", "logs/last-run.log", 16u << 20);
-            add(logs / "gpu.txt", "logs/gpu.txt", 1u << 20);
+            addText(logs / "last-run.log", "logs/last-run.log", 16u << 20);
+            addText(logs / "gpu.txt", "logs/gpu.txt", 1u << 20);
             if (!settingsFile.empty())
-                add(dir / settingsFile, settingsFile, 1u << 20);
+                addText(dir / settingsFile, fs::path(settingsFile).filename().string(), 1u << 20);
             std::vector<fs::path> dumps;
             for (const auto &entry : fs::directory_iterator(logs, ec))
             {
@@ -375,7 +379,14 @@ namespace ps2_host_report
             }
             std::sort(dumps.begin(), dumps.end());
             for (size_t i = dumps.size() > 2u ? dumps.size() - 2u : 0u; i < dumps.size(); ++i)
-                add(dumps[i], "logs/" + dumps[i].filename().string(), 256u << 20);
+            {
+                // A truncated minidump is unusable. Include only complete dumps within the package limit.
+                const auto bytes = fs::file_size(dumps[i], ec);
+                if (ec || !bytes || bytes > (256u << 20)) continue;
+                std::string data = readFile(dumps[i]);
+                if (data.size() == bytes)
+                    files.emplace_back("logs/" + dumps[i].filename().string(), std::move(data));
+            }
 
             const std::string name = "diagnostics-" + timestamp(true) + ".zip";
             if (writeZip(logs / name, files))
