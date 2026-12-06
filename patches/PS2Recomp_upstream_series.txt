@@ -16,3 +16,4 @@ PS2Recomp_phase0_isa_ioptest_20261207.diff
 PS2Recomp_phase1a_mc_durability_20261207.diff
 PS2Recomp_phase1b_wsola_audio_20261207.diff
 PS2Recomp_phase1c_host_utils_20261207.diff
+PS2Recomp_phase2b_runtime_disc_20261207.diff

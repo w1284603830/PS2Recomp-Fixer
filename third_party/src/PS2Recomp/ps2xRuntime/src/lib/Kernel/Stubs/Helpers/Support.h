@@ -1,3 +1,4 @@
+#include "../../../ps2_disc.h"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -16,6 +17,7 @@ namespace
         uint32_t sizeBytes = 0;
         uint32_t baseLbn = 0;
         uint32_t sectors = 0;
+        bool isDirectory = false;
     };
 
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
@@ -24,9 +26,7 @@ namespace
     std::filesystem::path g_cdLeafIndexRoot;
     bool g_cdLeafIndexBuilt = false;
     uint32_t g_nextPseudoLbn = kCdPseudoLbnStart;
-    std::filesystem::path g_cdImageSizePath;
-    uint64_t g_cdImageSizeBytes = 0;
-    bool g_cdImageSizeValid = false;
+    uint64_t g_cdMediaVersion = 0;
     int32_t g_lastCdError = 0;
     uint32_t g_cdMode = 0;
     uint32_t g_cdStreamingLbn = 0;
@@ -82,6 +82,7 @@ namespace
 
     std::string normalizeCdPathNoPrefix(std::string path)
     {
+        path.erase(0, path.find_first_not_of(" \t\r\n"));
         path = normalizePathSeparators(std::move(path));
         std::string lower = toLowerAscii(path);
         if (lower.rfind("cdrom0:", 0) == 0)
@@ -185,148 +186,23 @@ namespace
         return PS2Runtime::getIoPaths().cdImage;
     }
 
-    // [DoD] File table of the configured disc image (ISO9660), keyed by upper-case path without ";1".
-    // With a disc image the game gets the files' real sector numbers, the same ones the IOP side (CRI ADX)
-    // reads from the image, instead of pseudo LBNs (which start at 0x100000 and overlap real DVD sectors).
-    struct IsoFileEntry
+    std::shared_ptr<ps2x::iop::Ps2DiscImage> currentCdImage()
     {
-        uint32_t lbn = 0;
-        uint32_t size = 0;
-    };
-    std::unordered_map<std::string, IsoFileEntry> g_isoFiles;
-    std::filesystem::path g_isoFilesImage;
-
-    // lbnBase: first sector of the layer the directory belongs to (0, or a DVD9's layer 1 start, whose own file system
-    // counts sectors from there); entries are stored with absolute sector numbers.
-    void indexIsoDirectory(std::ifstream &image, uint32_t lbn, uint32_t size, const std::string &prefix, int depth,
-                           uint32_t lbnBase = 0u)
-    {
-        if (depth > 8 || size == 0u || size > 0x100000u)
-            return;
-        std::vector<uint8_t> dir(size);
-        image.seekg((static_cast<std::streamoff>(lbnBase) + lbn) * 2048, std::ios::beg);
-        if (!image.read(reinterpret_cast<char *>(dir.data()), size))
-            return;
-        for (uint32_t pos = 0; pos < size;)
+        uint64_t version;
+        auto disc = ps2GetSharedDiscImage(&version);
+        if (version != g_cdMediaVersion)
         {
-            const uint8_t len = dir[pos];
-            if (len == 0u)
-            {
-                pos = (pos / 2048u + 1u) * 2048u;
-                continue;
-            }
-            if (pos + 33u > size || pos + len > size)
-                break;
-            uint32_t entryLbn = 0, entrySize = 0;
-            std::memcpy(&entryLbn, &dir[pos + 2u], 4);
-            std::memcpy(&entrySize, &dir[pos + 10u], 4);
-            const bool isDir = (dir[pos + 25u] & 2u) != 0u;
-            const uint8_t nameLen = dir[pos + 32u];
-            std::string name(reinterpret_cast<const char *>(&dir[pos + 33u]), std::min<uint32_t>(nameLen, len - 33u));
-            pos += len;
-            if (nameLen == 1u && (name[0] == 0 || name[0] == 1))
-                continue;
-            name = stripIsoVersionSuffix(std::move(name));
-            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            const std::string path = prefix.empty() ? name : prefix + "/" + name;
-            if (isDir)
-                indexIsoDirectory(image, entryLbn, entrySize, path, depth + 1, lbnBase);
-            else
-                g_isoFiles.try_emplace(path, IsoFileEntry{lbnBase + entryLbn, entrySize}); // layer 0 first
+            g_cdFilesByKey.clear();
+            g_cdLeafIndex.clear();
+            g_cdLoosePathIndex.clear();
+            g_cdLeafIndexRoot.clear();
+            g_cdLeafIndexBuilt = false;
+            g_nextPseudoLbn = kCdPseudoLbnStart;
+            g_cdStreamingLbn = 0;
+            g_cdStreamingEndLbn = UINT32_MAX;
+            g_cdMediaVersion = version;
         }
-    }
-
-    // [DoD] A PS2 DVD9 whose layer 1 has its own volume descriptors (Onimusha_JP_DVD9.iso, the merged release: disc 1's
-    // files on layer 0, disc 2's own files on layer 1) answers sceCdLayerSearchFile(..., 1) with layer start + the
-    // sector in that file system. Layer 0's volume size marks the end of the layer; its descriptors sit 16 sectors
-    // past the layer start. Returns the start sector, or 0 when the image has no such second layer.
-    uint32_t isoLayer1Start(std::ifstream &image, const std::array<uint8_t, 2048> &pvd0, uint64_t imageSectors)
-    {
-        uint32_t volume = 0;
-        std::memcpy(&volume, &pvd0[80], 4);
-        for (const uint32_t start : {volume - 16u, volume})
-        {
-            if (volume < 32u || static_cast<uint64_t>(start) + 17u > imageSectors)
-                continue;
-            std::array<uint8_t, 2048> pvd{};
-            image.clear();
-            image.seekg((static_cast<std::streamoff>(start) + 16) * 2048, std::ios::beg);
-            if (image.read(reinterpret_cast<char *>(pvd.data()), pvd.size()) && pvd[0] == 1u &&
-                std::memcmp(&pvd[1], "CD001", 5) == 0)
-                return start;
-        }
-        return 0u;
-    }
-
-    bool findIsoFile(const std::string &ps2Path, IsoFileEntry &out)
-    {
-        const std::filesystem::path image = getCdImagePath();
-        if (image.empty())
-            return false;
-        if (g_isoFilesImage != image)
-        {
-            g_isoFiles.clear();
-            g_isoFilesImage = image;
-            std::ifstream in(image, std::ios::binary);
-            std::array<uint8_t, 2048> pvd{};
-            in.seekg(16 * 2048, std::ios::beg);
-            if (in.read(reinterpret_cast<char *>(pvd.data()), pvd.size()) && std::memcmp(&pvd[1], "CD001", 5) == 0)
-            {
-                uint32_t rootLbn = 0, rootSize = 0;
-                std::memcpy(&rootLbn, &pvd[156 + 2], 4);
-                std::memcpy(&rootSize, &pvd[156 + 10], 4);
-                indexIsoDirectory(in, rootLbn, rootSize, "", 0);
-                std::error_code sizeError;
-                const uint64_t imageSectors = std::filesystem::file_size(image, sizeError) / 2048u;
-                if (const uint32_t layer1 = sizeError ? 0u : isoLayer1Start(in, pvd, imageSectors))
-                {
-                    std::array<uint8_t, 2048> pvd1{};
-                    in.clear();
-                    in.seekg((static_cast<std::streamoff>(layer1) + 16) * 2048, std::ios::beg);
-                    if (in.read(reinterpret_cast<char *>(pvd1.data()), pvd1.size()))
-                    {
-                        const size_t before = g_isoFiles.size();
-                        std::memcpy(&rootLbn, &pvd1[156 + 2], 4);
-                        std::memcpy(&rootSize, &pvd1[156 + 10], 4);
-                        indexIsoDirectory(in, rootLbn, rootSize, "", 0, layer1);
-                        std::cerr << "[cd] DVD9 layer 1 at sector " << layer1 << ": " << (g_isoFiles.size() - before)
-                                  << " more files" << std::endl;
-                    }
-                }
-            }
-            std::cerr << "[cd] indexed " << g_isoFiles.size() << " files of " << image.string() << std::endl;
-        }
-        std::string key = normalizeCdPathNoPrefix(ps2Path);
-        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        auto it = g_isoFiles.find(key);
-        if (it == g_isoFiles.end())
-            return false;
-        out = it->second;
-        return true;
-    }
-
-    bool tryGetCdImageTotalSectors(uint64_t &totalSectorsOut)
-    {
-        const std::filesystem::path imagePath = getCdImagePath();
-        if (imagePath.empty())
-        {
-            return false;
-        }
-
-        if (!g_cdImageSizeValid || g_cdImageSizePath != imagePath)
-        {
-            std::error_code ec;
-            g_cdImageSizeBytes = static_cast<uint64_t>(std::filesystem::file_size(imagePath, ec));
-            g_cdImageSizePath = imagePath;
-            g_cdImageSizeValid = !ec;
-        }
-        if (!g_cdImageSizeValid)
-        {
-            return false;
-        }
-
-        totalSectorsOut = g_cdImageSizeBytes / static_cast<uint64_t>(kCdSectorSize);
-        return true;
+        return disc;
     }
 
     uint32_t sectorsForBytes(uint64_t byteCount)
@@ -446,15 +322,17 @@ namespace
         }
     }
 
-    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
+    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut, int layer = 0)
     {
-        const std::string key = cdPathKey(ps2Path);
+        const auto disc = currentCdImage();
+        std::string key = cdPathKey(ps2Path);
         if (key.empty())
         {
             g_lastCdError = -1;
             return false;
         }
 
+        if (disc) key.insert(0, layer == 0 ? "0:" : "1:");
         auto existing = g_cdFilesByKey.find(key);
         if (existing != g_cdFilesByKey.end())
         {
@@ -463,27 +341,15 @@ namespace
             return true;
         }
 
-        IsoFileEntry isoFile;
-        if (findIsoFile(ps2Path, isoFile))
+        if (disc)
         {
-            // No host path: reads of these sectors go straight to the disc image.
-            CdFileEntry entry;
-            entry.sizeBytes = isoFile.size;
-            entry.baseLbn = isoFile.lbn;
-            entry.sectors = sectorsForBytes(isoFile.size);
-            g_cdFilesByKey.emplace(key, entry);
-            entryOut = entry;
+            // A search miss is a successful drive command. The mounted disc defines its entire namespace.
             g_lastCdError = 0;
+            ps2x::iop::DiscFileEntry found;
+            if (!disc->findFile(ps2Path, found, layer)) return false;
+            entryOut = {{}, found.size, found.lbn, sectorsForBytes(found.size), found.isDirectory};
+            g_cdFilesByKey.emplace(key, entryOut);
             return true;
-        }
-        // [DoD] With a disc image the image's own directory is the disc. The host folder beside the ELF holds disc 1's
-        // boot files, and finding disc 1's boot file there while disc 2 is in makes a multi-disc game take disc 2 for
-        // disc 1. The search itself worked: sceCdGetError stays SCECdErNO, which games read as "not on this disc"
-        // (DoD's 0x153390 retries the search on any other error).
-        if (!g_isoFiles.empty() && g_isoFilesImage == getCdImagePath())
-        {
-            g_lastCdError = 0;
-            return false;
         }
 
         const std::filesystem::path root = getCdRootPath();
@@ -609,6 +475,7 @@ namespace
             ++s_readLogCount;
             std::cerr << "[cd] EE read lbn=" << lbn << " sectors=" << sectors << " bytes=" << byteCount << std::endl;
         }
+        const auto disc = currentCdImage();
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
             if (entry.hostPath.empty())
@@ -624,23 +491,29 @@ namespace
             return readHostRange(entry.hostPath, offset, dst, byteCount);
         }
 
-        const std::filesystem::path cdImage = getCdImagePath();
-        if (!cdImage.empty())
+        if (disc)
         {
-            uint64_t totalSectors = 0;
-            if (tryGetCdImageTotalSectors(totalSectors))
+            const uint64_t fullBytes = uint64_t{sectors} * kCdSectorSize;
+            g_lastCdError = -1;
+            if (!dst || byteCount > fullBytes || uint64_t{lbn} + sectors > disc->sectorCount()) return false;
+            if (byteCount == fullBytes)
             {
-                const uint64_t start = static_cast<uint64_t>(lbn);
-                const uint64_t end = start + static_cast<uint64_t>(sectors);
-                if (start >= totalSectors || end > totalSectors)
+                if (!disc->readSectors(lbn, sectors, dst)) return false;
+            }
+            else
+            {
+                // The guest buffer ends partway through the request. Only the final partial sector needs scratch.
+                const uint32_t whole = static_cast<uint32_t>(byteCount / kCdSectorSize);
+                if (!disc->readSectors(lbn, whole, dst)) return false;
+                if (const size_t tail = byteCount % kCdSectorSize)
                 {
-                    g_lastCdError = -1;
-                    return false;
+                    std::array<uint8_t, kCdSectorSize> sector;
+                    if (!disc->readSectors(lbn + whole, 1, sector.data())) return false;
+                    std::memcpy(dst + byteCount - tail, sector.data(), tail);
                 }
             }
-
-            const uint64_t offset = static_cast<uint64_t>(lbn) * kCdSectorSize;
-            return readHostRange(cdImage, offset, dst, byteCount);
+            g_lastCdError = 0;
+            return true;
         }
 
         std::cerr << "sceCdRead unresolved LBN 0x" << std::hex << lbn
@@ -652,6 +525,7 @@ namespace
 
     bool isResolvableCdLbn(uint32_t lbn)
     {
+        const auto disc = currentCdImage();
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
             const uint32_t endLbn = entry.baseLbn + entry.sectors;
@@ -661,17 +535,12 @@ namespace
             }
         }
 
-        uint64_t totalSectors = 0;
-        if (tryGetCdImageTotalSectors(totalSectors))
-        {
-            return static_cast<uint64_t>(lbn) < totalSectors;
-        }
-
-        return false;
+        return disc && lbn < disc->sectorCount();
     }
 
     bool findRegisteredCdFileForLbn(uint32_t lbn, CdFileEntry &entryOut)
     {
+        currentCdImage();
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
             const uint32_t endLbn = entry.baseLbn + entry.sectors;
@@ -707,10 +576,12 @@ namespace
         std::memcpy(packed.data() + 0, &entry.baseLbn, sizeof(entry.baseLbn));
         std::memcpy(packed.data() + 4, &entry.sizeBytes, sizeof(entry.sizeBytes));
 
-        std::filesystem::path leafPath(normalizeCdPathNoPrefix(ps2Path));
-        std::string leaf = leafPath.filename().string();
-        leaf = stripIsoVersionSuffix(std::move(leaf));
-        std::strncpy(reinterpret_cast<char *>(packed.data() + 8), leaf.c_str(), 15);
+        const std::string normalized = normalizeCdPathNoPrefix(ps2Path);
+        std::string leaf = normalized.substr(normalized.find_last_of('/') + 1);
+        for (char &c : leaf)
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        std::memcpy(packed.data() + 8, leaf.data(), std::min<size_t>(leaf.size(), 16));
+        packed[24] = entry.isDirectory ? 2u : 0u;
 
         std::memcpy(fileStruct, packed.data(), packed.size());
         return true;

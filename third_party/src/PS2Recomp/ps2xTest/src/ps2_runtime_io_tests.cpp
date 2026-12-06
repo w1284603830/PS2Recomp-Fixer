@@ -1,4 +1,8 @@
 #include "MiniTest.h"
+#include "ps2_disc.h"
+#include "ps2_iop_host.h"
+#include "Kernel/Stubs/CD.h"
+#include "../../ps2xIOP/tests/disc_test_image.h"
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
@@ -1249,6 +1253,95 @@ void register_ps2_runtime_io_tests()
                      "sceCdSearchFile should assign a pseudo LSN for the resolved host file");
         });
 
+        tc.Run("EE and IOP share mounted media, DVD9 layers and the CHD cache", [](TestCase &t)
+        {
+            using namespace disc_test;
+            TestContext test;
+            PS2IopHostAdapter host(test.runtime);
+            const fs::path dvd = test.paths.base / u8"光碟.iso", cd = test.paths.base / "data.bin";
+            const fs::path packed = test.paths.base / "data.chd";
+            write(dvd, iso(volume));
+            write(cd, bin(iso(), 1));
+            write(packed, chd(iso(volume - 16)));
+            text(test.paths.cdRoot / "loose.dat", "loose");
+            constexpr uint32_t name = 0x1000, file = 0x2200, buf = 0x3000;
+            const auto call = [&](auto fn, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, a0);
+                setRegU32(test.ctx, 5, a1);
+                setRegU32(test.ctx, 6, a2);
+                fn(test.rdram.data(), &test.ctx, nullptr);
+                return getRegS32(&test.ctx, 2);
+            };
+            const auto search = [&](const char *key, int layer = -1)
+            {
+                writeGuestString(test.rdram.data(), name, key);
+                return layer < 0 ? call(ps2_stubs::sceCdSearchFile, file, name) :
+                                   call(ps2_stubs::sceCdLayerSearchFile, file, name, layer);
+            };
+            t.Equals(search("loose.dat"), 1, "loose file registered before mounting");
+            auto paths = PS2Runtime::getIoPaths();
+            paths.cdImage = dvd;
+            PS2Runtime::setIoPaths(paths);
+            auto old = host.sharedDiscImage();
+            t.IsTrue(old && old == ps2GetSharedDiscImage(), "adapter and EE share the mount");
+            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x14, "DVD type");
+            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "DVD dual info");
+            t.Equals(readGuestU32(test.rdram.data(), buf), 1u, "dual flag");
+            t.Equals(readGuestU32(test.rdram.data(), buf + 4), volume, "standard DVD9");
+            t.Equals(search("cdrom0:\\dir\\same.bin;1"), 1, "plain search");
+            t.Equals(readGuestU32(test.rdram.data(), file), payload, "layer zero LBN");
+            t.Equals(search("dir/same.bin", 1), 1, "same path on layer one");
+            t.Equals(readGuestU32(test.rdram.data(), file), volume + payload, "layer one LBN");
+            t.Equals(readGuestU32(test.rdram.data(), file + 4), 37u, "layer one size");
+            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN", 8), 0, "uppercase leaf");
+            t.Equals(call(ps2_stubs::sceCdRead, volume + payload, 1, buf), 1, "layer one read");
+            t.Equals(test.rdram[buf], uint8_t{0xb2}, "layer one bytes");
+            t.Equals(search("dir/same.bin", 0), 1, "layer zero after layer one");
+            t.Equals(readGuestU32(test.rdram.data(), file), payload, "distinct cache keys");
+            t.Equals(search("DIR", 1), 1, "directory search");
+            t.Equals(test.rdram[file + 24], uint8_t{2}, "directory flag");
+            t.Equals(search("loose.dat"), 0, "mounted disc hides registered loose file");
+            t.Equals(call(ps2_stubs::sceCdGetError), 0, "file absent on current disc");
+
+            ps2ChangeCdImage(cd);
+            t.IsTrue(old && !old->isOpen() && fs::remove(dvd), "swapping closes outstanding handles");
+            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x12, "raw CD type");
+            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "CD dual info");
+            t.Equals(readGuestU32(test.rdram.data(), buf), 0u, "CD dual flag");
+            t.Equals(readGuestU32(test.rdram.data(), buf + 4), 0u, "CD layer start");
+            t.Equals(call(ps2_stubs::sceCdRead, payload, 1, PS2_RAM_SIZE - 19), 1, "RAM-end read");
+            t.Equals(test.rdram.back(), uint8_t{0xa1}, "last valid guest byte");
+
+            paths.cdImage = packed;
+            PS2Runtime::setIoPaths(paths);
+            t.IsTrue(fs::remove(cd), "setIoPaths releases the BIN");
+            auto shared = host.sharedDiscImage();
+            t.IsTrue(shared && shared == ps2GetSharedDiscImage(), "CHD mount shared with IOP");
+            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x14, "CHD media");
+            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "CHD dual info");
+            t.Equals(readGuestU32(test.rdram.data(), buf + 4), volume - 16, "merged DVD9 in CHD");
+            t.Equals(search("dir/same.bin", 1), 1, "new disc directory");
+            const auto lba = readGuestU32(test.rdram.data(), file);
+            t.Equals(lba, volume - 16 + payload, "new disc LBN");
+            t.Equals(call(ps2_stubs::sceCdRead, lba, 1, buf), 1, "CHD read");
+            const auto stats = shared ? shared->cacheStats() : ps2x::iop::DiscCacheStats{};
+            t.Equals(call(ps2_stubs::sceCdRead, lba, 1, buf), 1, "repeated CHD read");
+            t.IsTrue(shared && shared->cacheStats().hits == stats.hits + 1, "EE read hits shared cache");
+            t.Equals(test.rdram[buf], uint8_t{0xb2}, "CHD payload");
+            const auto snap = ps2_stubs::getCdDebugSnapshot();
+            t.IsTrue(snap.imageSizeValid && snap.imageSizeBytes == uint64_t{2 * volume - 16} * sector,
+                     "debug size is the logical disc size");
+
+            paths.cdImage.clear();
+            PS2Runtime::setIoPaths(paths);
+            t.IsTrue(shared && !shared->isOpen() && !host.sharedDiscImage() && fs::remove(packed), "eject closes CHD");
+            t.Equals(search("loose.dat"), 1, "loose namespace after eject");
+            t.Equals(call(ps2_stubs::sceCdRead, readGuestU32(test.rdram.data(), file), 1, buf), 1, "loose read");
+            t.Equals(std::memcmp(test.rdram.data() + buf, "loose", 5), 0, "loose bytes");
+        });
+
         tc.Run("sceCdRead reads from explicit cdImage path", [](TestCase &t)
         {
             TestContext test;
@@ -1283,6 +1376,7 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRead should succeed when cdImage is configured");
             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
                      "sceCdRead should copy sector data from the configured image");
+            ps2ChangeCdImage({});
         });
     });
 }

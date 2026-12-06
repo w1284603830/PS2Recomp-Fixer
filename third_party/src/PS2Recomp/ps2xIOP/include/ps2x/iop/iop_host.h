@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -52,6 +53,8 @@ namespace ps2x::iop
         // The fifth argument is carried in $t0 by the EE n32 ABI
         std::array<uint32_t, 5> arguments{};
     };
+
+    class Ps2DiscImage;
 
     class IopHost
     {
@@ -102,6 +105,7 @@ namespace ps2x::iop
             (void)frames;
         }
 
+        virtual std::shared_ptr<Ps2DiscImage> sharedDiscImage() const { return nullptr; }
         virtual std::string hostPath(HostPathKind kind) const = 0;
         virtual std::string translateGuestPath(std::string_view path) const = 0;
         virtual uint64_t openHostFile(std::string_view path) = 0;

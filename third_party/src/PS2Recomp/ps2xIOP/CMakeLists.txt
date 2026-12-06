@@ -5,6 +5,12 @@ project(ps2xIOP LANGUAGES CXX)
 option(PS2X_IOP_BUILD_TESTS "Build ps2xIOP emulator smoke tests" OFF)
 
 add_library(ps2_iop STATIC
+    src/disc/ps2_disc_image.cpp
+    src/disc/chd_reader.cpp
+    src/disc/chd_inflate.cpp
+    src/disc/chd_codecs.cpp
+    src/disc/chd_flac.cpp
+    src/disc/chd_zstd.cpp
     src/ps2_path.cpp
     src/iop_module_manager.cpp
     src/iop_subsystem.cpp
@@ -41,6 +47,10 @@ target_include_directories(ps2_iop
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+
+if(NOT WIN32)
+    target_compile_definitions(ps2_iop PRIVATE _FILE_OFFSET_BITS=64)
+endif()
 
 add_library(ps2x::iop ALIAS ps2_iop)
 

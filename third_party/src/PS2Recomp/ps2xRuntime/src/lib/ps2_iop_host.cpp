@@ -1,5 +1,6 @@
 #include "ps2_iop_host.h"
 #include "ps2_iop_post.h"
+#include "ps2_disc.h"
 #include "ps2x/iop/iop_subsystem.h"
 
 #include "ps2_runtime.h"
@@ -923,6 +924,11 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
                                             receive.size);
 }
 
+std::shared_ptr<ps2x::iop::Ps2DiscImage> PS2IopHostAdapter::sharedDiscImage() const
+{
+    return ps2GetSharedDiscImage();
+}
+
 std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
 {
     const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
@@ -931,7 +937,10 @@ std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
     case ps2x::iop::HostPathKind::CdRoot:
         return paths.cdRoot.string();
     case ps2x::iop::HostPathKind::CdImage:
-        return paths.cdImage.string();
+    {
+        const auto utf8 = paths.cdImage.u8string();
+        return {utf8.begin(), utf8.end()};
+    }
     case ps2x::iop::HostPathKind::HostRoot:
         return paths.hostRoot.string();
     case ps2x::iop::HostPathKind::MemoryCardRoot:

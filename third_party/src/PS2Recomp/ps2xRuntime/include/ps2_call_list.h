@@ -307,6 +307,8 @@
     X(sceCdReadClock)                         \
     X(sceCdReadIOPm)                          \
     X(sceCdSearchFile)                        \
+    X(sceCdLayerSearchFile)                   \
+    X(sceCdReadDvdDualInfo)                   \
     X(sceCdSeek)                              \
     X(sceCdStInit)                            \
     X(sceCdStPause)                           \

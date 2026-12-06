@@ -1,3 +1,5 @@
+#include "disc_test_image.h"
+#include "ps2x/iop/ps2_disc_image.h"
 #include "emulator/core/iop_cpu.h"
 #include "emulator/core/iop_kernel.h"
 #include "emulator/core/iop_memory.h"
@@ -60,8 +62,13 @@ namespace
 
         std::string hostPath(HostPathKind kind) const override
         {
+            if (kind == HostPathKind::CdImage) return image;
             return kind == HostPathKind::CdRoot ? root.string() : std::string{};
         }
+
+        std::shared_ptr<Ps2DiscImage> sharedDiscImage() const override { return shared; }
+        std::string image;
+        std::shared_ptr<Ps2DiscImage> shared;
 
     private:
         std::filesystem::path root;
@@ -275,6 +282,76 @@ namespace
         return passed;
     }
 
+    bool testCdvdDiscImages()
+    {
+        namespace fs = std::filesystem;
+        using namespace disc_test;
+        const auto folder = fs::temp_directory_path() / ("ps2-iop-disc-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directory(folder);
+        struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{folder};
+        write(folder / "dual.iso", iso(volume));
+        write(folder / "data.bin", bin(iso(), 2));
+        text(folder / "disc.cue", "FILE data.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n");
+        text(folder / "loose.txt", "loose");
+
+        CdRootHost host(folder);
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        IopCdvd cdvd(host, memory, kernel);
+        const auto call = [&](uint16_t ordinal, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0)
+        {
+            IopCpuState cpu{};
+            cpu.gpr[4] = a0;
+            cpu.gpr[5] = a1;
+            cpu.gpr[6] = a2;
+            return cdvd.dispatchImport(ordinal, cpu) ? cpu.gpr[2] : UINT32_MAX;
+        };
+        constexpr uint32_t result = 0x2400, path = 0x2480;
+        const uint32_t buf = memory.allocate(sector);
+        if (!expect(buf != 0, "allocate IOP transfer buffer")) return false;
+        const auto search = [&](uint16_t ordinal, const char *name, unsigned layer = 0)
+        {
+            memory.writeRam(path, name, std::strlen(name) + 1);
+            return call(ordinal, result, path, layer);
+        };
+        const auto setImage = [&](const char *name)
+        {
+            const auto bytes = (folder / name).u8string();
+            host.image.assign(bytes.begin(), bytes.end());
+        };
+        setImage("dual.iso");
+        if (!expect(call(12) == 0x14 && call(50, static_cast<uint32_t>(-22)) == 1, "DVD media and layer control") ||
+            !expect(call(83, buf, buf + 4) == 1 && memory.read32(buf) == 1 && memory.read32(buf + 4) == volume, "DVD9 geometry") ||
+            !expect(search(10, "cdrom0:\\Dir\\Same.bin;1") == 1 && memory.read32(result) == payload &&
+                    memory.readString(result + 8, 16) == "SAME.BIN", "plain search selects layer zero") ||
+            !expect(search(84, "dir/same.bin", 1) == 1 && memory.read32(result) == volume + payload &&
+                    memory.read32(result + 4) == 37, "layer one duplicate") ||
+            !expect(search(84, "dir/same.bin", 0) == 1 && memory.read32(result) == payload, "layer zero duplicate") ||
+            !expect(search(84, "DIR", 1) == 1 && memory.read8(result + 24) == 2, "IOP directory flag") ||
+            !expect(search(10, "loose.txt") == 0, "mounted image hides the loose root"))
+            return false;
+
+        cdvd.changeMedia();
+        if (!expect(fs::remove(folder / "dual.iso"), "changeMedia releases the old image")) return false;
+        setImage("disc.cue");
+        if (!expect(call(12) == 0x12 && call(83, buf, buf + 4) == 1 &&
+                    memory.read32(buf) == 0 && memory.read32(buf + 4) == 0, "CD media and geometry") ||
+            !expect(call(6, payload, 1, buf) == 1 && memory.read8(buf) == 0xa1, "2352-byte BIN user data") ||
+            !expect(call(6, volume, 1, buf) == 0, "image read failures do not use the loose root"))
+            return false;
+        cdvd.reset();
+        if (!expect(fs::remove(folder / "data.bin"), "reset releases CUE backing file")) return false;
+        host.shared = std::make_shared<Ps2DiscImage>();
+        write(folder / "shared.chd", chd(iso()));
+        if (!expect(host.shared->open(folder / "shared.chd"), "shared CHD")) return false;
+        if (!expect(call(6, payload, 1, buf) == 1, "shared host image takes priority")) return false;
+        const auto hits = host.shared->cacheStats().hits;
+        return expect(call(6, payload, 1, buf) == 1 && host.shared->cacheStats().hits == hits + 1,
+                      "cdvdman uses the host's hunk cache");
+    }
+
     bool testTimrmanPeriodicCallback()
     {
         IopTimrman timrman;
@@ -398,7 +475,7 @@ namespace
 int main()
 {
     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
-        !testTimrmanPeriodicCallback() || !testSysmemUnifiedPool())
+        !testCdvdDiscImages() || !testTimrmanPeriodicCallback() || !testSysmemUnifiedPool())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

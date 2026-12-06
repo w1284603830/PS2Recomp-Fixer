@@ -280,3 +280,15 @@ Python 隨附純 Python Zstandard 解碼器。讀取壓縮映像時會驗證區�
 
 CTest 涵蓋原始 deflate、Zstandard 與 CLI 錯誤處理。Python 測試使用已建置的解包器，逐位元組核對各種 DVD 編碼，
 以及兩種 CD 資料模式與尾端音軌的合成樣本。
+
+## 二十五、Phase 2B 執行階段共享光碟讀取（G4b，2026-12-07）
+
+EE 與獨立執行緒上的 IOP 共用 `cdImage` 掛載的 `Ps2DiscImage`。ISO、2352 位元組 BIN、CUE、採用未壓縮或
+原始 deflate 區塊的 CISO v1/v2，以及獨立 CHD v5，均以 2048 位元組邏輯扇區讀取。CUE 與 CD CHD 掛載第一條資料軌。
+CISO v2 若含 LZ4 壓縮區塊，掛載會回報錯誤。CHD 支援未壓縮、zlib、LZMA、Huffman、FLAC、Zstandard 及四種 CD 編碼。
+讀取時同步解碼所需區塊，檢查壓縮索引與區塊 CRC。共享 LRU 快取預設為 8 MiB，單一區塊超過上限時可保留該區塊。
+換片或退片會關閉舊映像並清除舊檔案登錄。
+
+DVD9 的兩層各有目錄索引。搜尋優先使用指定層，單層獨有的路徑也能從另一層找到。EE 與 IOP 均回傳絕對 LBN，
+並可查詢第 1 層起點。未掛載映像時可從 `cdRoot` 讀取散裝檔案。六項 `disc-*` 邊界測試涵蓋扇區內容、損壞資料、
+Unicode 路徑，以及跨過 4 GiB 的稀疏 DVD9。EE 與 IOP 整合測試另涵蓋客體 CDVD 呼叫與換片。

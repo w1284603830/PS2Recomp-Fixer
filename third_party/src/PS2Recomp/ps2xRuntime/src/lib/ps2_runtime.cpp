@@ -356,6 +356,27 @@ namespace
         return absolute.lexically_normal();
     }
 
+    struct DiscManager
+    {
+        std::mutex mutex;
+        uint64_t pathsVersion = 1;
+        uint64_t mediaVersion = 1;
+        std::shared_ptr<ps2x::iop::Ps2DiscImage> image;
+
+        void resetImage()
+        {
+            if (image) image->close(); // Outstanding EE/IOP references must release the old OS handle too.
+            image.reset();
+            ++mediaVersion;
+        }
+    };
+
+    DiscManager &discManager()
+    {
+        static DiscManager manager;
+        return manager;
+    }
+
     PS2Runtime::IoPaths &runtimeIoPaths()
     {
         static PS2Runtime::IoPaths paths = []()
@@ -1276,7 +1297,40 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
 
 const PS2Runtime::IoPaths &PS2Runtime::getIoPaths()
 {
-    return runtimeIoPaths();
+    // Preserve the reference-returning API without letting a writer mutate another thread's paths.
+    thread_local IoPaths snapshot;
+    thread_local uint64_t version = 0;
+    auto &manager = discManager();
+    std::lock_guard lock(manager.mutex);
+    if (version != manager.pathsVersion)
+    {
+        snapshot = runtimeIoPaths();
+        version = manager.pathsVersion;
+    }
+    return snapshot;
+}
+
+std::shared_ptr<ps2x::iop::Ps2DiscImage> ps2GetSharedDiscImage(uint64_t *generation)
+{
+    auto &manager = discManager();
+    std::lock_guard lock(manager.mutex);
+    if (generation) *generation = manager.mediaVersion;
+    const auto &path = runtimeIoPaths().cdImage;
+    if (path.empty()) return nullptr;
+    if (!manager.image)
+    {
+        auto image = std::make_shared<ps2x::iop::Ps2DiscImage>();
+        image->open(path);
+        manager.image = std::move(image);
+    }
+    return manager.image->isOpen() ? manager.image : nullptr;
+}
+
+void ps2ResetSharedDiscImage()
+{
+    auto &manager = discManager();
+    std::lock_guard lock(manager.mutex);
+    manager.resetImage();
 }
 
 void PS2Runtime::setIoPaths(const IoPaths &paths)
@@ -1308,7 +1362,15 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
     }
 
     ps2_stubs::setMemoryCardRootPath(normalized.mcRoot);
-    runtimeIoPaths() = normalized;
+    auto &manager = discManager();
+    std::lock_guard lock(manager.mutex);
+    auto &current = runtimeIoPaths();
+    if (current.cdImage != normalized.cdImage)
+        manager.resetImage();
+    else if (current.cdRoot != normalized.cdRoot)
+        ++manager.mediaVersion;
+    current = std::move(normalized);
+    ++manager.pathsVersion;
 }
 
 void ps2ChangeCdImage(const std::filesystem::path &image)
@@ -1316,6 +1378,8 @@ void ps2ChangeCdImage(const std::filesystem::path &image)
     const auto update = [&image]()
     {
         PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();
+        if (paths.cdImage == normalizeAbsolutePath(image))
+            ps2ResetSharedDiscImage();
         paths.cdImage = image;
         PS2Runtime::setIoPaths(paths);
     };
@@ -1327,7 +1391,7 @@ void ps2ChangeCdImage(const std::filesystem::path &image)
 
 void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
 {
-    IoPaths paths = runtimeIoPaths();
+    IoPaths paths = getIoPaths();
     paths.elfPath = normalizeAbsolutePath(std::filesystem::path(elfPath));
     if (!paths.elfPath.empty())
     {

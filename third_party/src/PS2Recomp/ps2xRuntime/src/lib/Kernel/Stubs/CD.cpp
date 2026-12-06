@@ -197,14 +197,15 @@ namespace ps2_stubs
 
         void restartCdStreamAt(uint32_t lbn, PS2Runtime *runtime)
         {
-            g_cdStreamingLbn = lbn;
             g_cdStreamingEndLbn = cdStreamingEndLbnForStart(lbn);
+            g_cdStreamingLbn = lbn;
             resetCdStreamProduction(runtime);
         }
     }
 
     CdDebugSnapshot getCdDebugSnapshot()
     {
+        const auto disc = currentCdImage();
         CdDebugSnapshot snapshot{};
         snapshot.initialized = g_cdInitialized;
         snapshot.lastError = g_lastCdError;
@@ -212,11 +213,11 @@ namespace ps2_stubs
         snapshot.streamingLbn = g_cdStreamingLbn;
         snapshot.streamingEndLbn = g_cdStreamingEndLbn;
         snapshot.nextPseudoLbn = g_nextPseudoLbn;
-        snapshot.imageSizeBytes = g_cdImageSizeBytes;
-        snapshot.imageSizeValid = g_cdImageSizeValid;
+        snapshot.imageSizeBytes = disc ? disc->sectorCount() * kCdSectorSize : 0;
+        snapshot.imageSizeValid = disc != nullptr;
         snapshot.cdRoot = getCdRootPath();
         snapshot.cdImage = getCdImagePath();
-        snapshot.imageSizePath = g_cdImageSizePath;
+        snapshot.imageSizePath = snapshot.cdImage;
         snapshot.leafIndexRoot = g_cdLeafIndexRoot;
         snapshot.leafIndexBuilt = g_cdLeafIndexBuilt;
         snapshot.leafIndexCount = g_cdLeafIndex.size();
@@ -415,8 +416,8 @@ namespace ps2_stubs
 
     void sceCdGetDiskType(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        // SCECdPS2DVD
-        setReturnS32(ctx, 0x14);
+        const auto disc = currentCdImage();
+        setReturnS32(ctx, disc ? static_cast<int32_t>(disc->mediaType()) : 0x14);
     }
 
     void sceCdGetReadPos(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -582,7 +583,7 @@ namespace ps2_stubs
         sceCdRead(rdram, ctx, runtime);
     }
 
-    void sceCdSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    static void cdSearchFile(uint8_t *rdram, R5900Context *ctx, int layer)
     {
         uint32_t fileAddr = getRegU32(ctx, 4);
         uint32_t pathAddr = getRegU32(ctx, 5);
@@ -640,11 +641,7 @@ namespace ps2_stubs
         }
 
         CdFileEntry entry;
-        bool found = registerCdFile(path, entry);
-        CdFileEntry resolvedEntry = entry;
-        std::string resolvedPath;
-
-        if (!found)
+        if (!registerCdFile(path, entry, layer))
         {
             static std::string lastFailedPath;
             static uint32_t samePathFailCount = 0;
@@ -668,31 +665,56 @@ namespace ps2_stubs
             return;
         }
 
-        if (!writeCdSearchResult(rdram, fileAddr, path, resolvedEntry))
+        if (!writeCdSearchResult(rdram, fileAddr, path, entry))
         {
             g_lastCdError = -1;
             setReturnS32(ctx, 0);
             return;
         }
 
-        g_cdStreamingLbn = resolvedEntry.baseLbn;
-        g_cdStreamingEndLbn = resolvedEntry.baseLbn + resolvedEntry.sectors;
+        g_cdStreamingLbn = entry.baseLbn;
+        g_cdStreamingEndLbn = entry.baseLbn + entry.sectors;
         {
             // [DoD] DOD_CD_LOG=1: every file the game looks up on the disc (area tests).
             static const bool cdLog = std::getenv("DOD_CD_LOG") != nullptr;
             static uint32_t cdLogged = 0;
             if (cdLog && cdLogged++ < 4000u)
-                std::fprintf(stderr, "[cd-search] %s lsn %u size %u\n", sanitizeForLog(path).c_str(), resolvedEntry.baseLbn,
-                             resolvedEntry.sizeBytes);
+                std::fprintf(stderr, "[cd-search] %s lsn %u size %u\n", sanitizeForLog(path).c_str(), entry.baseLbn,
+                             entry.sizeBytes);
         }
         if (shouldTrace)
         {
             RUNTIME_LOG("[sceCdSearchFile:ok] path=\"" << sanitizeForLog(path)
-                                                       << "\" lsn=0x" << std::hex << resolvedEntry.baseLbn
-                                                       << " size=0x" << resolvedEntry.sizeBytes
-                                                       << " sectors=0x" << resolvedEntry.sectors
+                                                       << "\" lsn=0x" << std::hex << entry.baseLbn
+                                                       << " size=0x" << entry.sizeBytes
+                                                       << " sectors=0x" << entry.sectors
                                                        << std::dec << std::endl);
         }
+        setReturnS32(ctx, 1);
+    }
+
+    void sceCdSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        cdSearchFile(rdram, ctx, 0);
+    }
+
+    void sceCdLayerSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        cdSearchFile(rdram, ctx, static_cast<int>(getRegU32(ctx, 6)));
+    }
+
+    void sceCdReadDvdDualInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        const auto disc = currentCdImage();
+        const uint32_t start = disc ? disc->layer1Start() : 0u;
+        const uint32_t dual = start != 0 ? 1u : 0u;
+        const auto store = [&](uint32_t address, uint32_t value)
+        {
+            if (address)
+                if (auto *dst = getMemPtr(rdram, address, sizeof(value))) std::memcpy(dst, &value, sizeof(value));
+        };
+        store(getRegU32(ctx, 4), dual);
+        store(getRegU32(ctx, 5), start);
         setReturnS32(ctx, 1);
     }
 
@@ -1061,8 +1083,9 @@ namespace ps2_stubs
             from = end + 1;
             if (path.empty())
                 continue;
-            IsoFileEntry entry;
-            if (!findIsoFile(path, entry))
+            ps2x::iop::DiscFileEntry entry;
+            const auto disc = currentCdImage();
+            if (!disc || !disc->findFile(path, entry))
             {
                 std::cerr << "[cd-selftest] " << path << ": not found" << std::endl;
                 continue;

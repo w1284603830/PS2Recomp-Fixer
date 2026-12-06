@@ -25,9 +25,12 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase0_isa_ioptest_202612
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1a_mc_durability_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1b_wsola_audio_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1c_host_utils_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase2b_runtime_disc_20261207.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
 to the specified base after the first patch, not to an arbitrary port fork. The headless patch test reverses the
 series, reapplies it in order and checks that every vendored file is reproduced byte for byte. Future changes must
 update the appropriate delta or append a new one to the series and preserve that check.
+
+The Phase 2B delta contains the shared EE/IOP disc reader, its self-contained codecs, DVD9 search and media-change handling, and the vendored CDVD tests.

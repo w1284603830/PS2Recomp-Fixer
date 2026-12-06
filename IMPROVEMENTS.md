@@ -359,3 +359,18 @@ Complete native DVD exports also verify the raw SHA-1 when present. Parent-depen
 
 CTest exercises raw deflate, Zstandard and CLI error handling. The Python suite requires a built unpacker and
 compares both readers against synthetic data for each DVD codec and both CD data modes, including trailing audio.
+
+## 25. Phase 2B shared runtime disc access (G4b, 2026-12-07)
+
+The EE and threaded IOP mount the same `Ps2DiscImage` from `cdImage`. ISO, 2352-byte BIN, CUE,
+CISO v1/v2 with stored or raw-deflate blocks, and standalone CHD v5 expose 2048-byte logical sectors.
+CUE and CD CHD mount the first data track. A CISO v2 image containing LZ4-compressed blocks reports an open error.
+CHD supports stored, zlib, LZMA, Huffman, FLAC, Zstandard and the four CD codecs. Reads decode the requested
+hunks synchronously and check compressed-map and hunk CRCs. The shared LRU stores 8 MiB by default and can retain
+one oversized block. Changing or ejecting the image closes its backing file and invalidates guest file registrations.
+
+Each DVD9 layer has its own directory index. A search prefers the requested layer and falls back to the other
+for a path present only there. Both processors return absolute LBNs and expose the layer break to the guest.
+Loose-file mounts remain available through `cdRoot` when the image is absent. The six `disc-*` boundary tests
+cover sector data, malformed metadata, Unicode paths and a sparse DVD9 crossing 4 GiB. EE/IOP integration tests
+exercise the guest CDVD calls and media swaps.

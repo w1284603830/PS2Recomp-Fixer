@@ -71,6 +71,7 @@ public:
                       ps2x::iop::GuestBuffer receive) override;
     void audioOutput(const int16_t *samples, size_t frames) override; // [DoD] emulated SPU2 (ran-j/PS2Recomp#308)
 
+    std::shared_ptr<ps2x::iop::Ps2DiscImage> sharedDiscImage() const override;
     std::string hostPath(ps2x::iop::HostPathKind kind) const override;
     std::string translateGuestPath(std::string_view path) const override;
     uint64_t openHostFile(std::string_view path) override;
