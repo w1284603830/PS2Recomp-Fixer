@@ -279,3 +279,22 @@ guarded in the linked code. They include STL algorithms, the SDK's wide-memory f
 AVX2 branches in IOP CDVD and raylib's Vorbis decoder. None of the four images contained an FMA hit.
 
 The vendored changes are in [PS2Recomp_phase0_isa_ioptest_20261207.diff](patches/PS2Recomp_phase0_isa_ioptest_20261207.diff).
+
+## 21. Phase 1A memory card durability (2026-12-07)
+
+The libmc HLE keeps the existing `mc0/` and `mc1/` directories. Writable handles edit private sibling files.
+`sceMcFlush` publishes a durable copy and preserves the handle's position. Closing a dirty handle flushes and
+renames its stage over the save. A cut before either rename leaves the previous save intact. Host paths support
+Unicode, and directory listings hide staging files.
+
+Each port takes a sibling OS lock on its first mutation. A second process can read the card and receives
+`sceMcResDeniedPermit` for writes until the owner releases it. Changing the card root or ending libmc commits
+pending writes and releases the old locks. `PS2_MC_LOCK=0` disables writer exclusion.
+
+Before changing committed data, the runtime snapshots a nonempty card into `mc0.backups/mc_YYYY-MM-DD_HH-MM-SS/`
+(likewise for port 1). It compares relative paths and file contents with the latest snapshot, skips duplicates
+and retains the ten newest copies. The default interval is 900 seconds. `PS2_MC_BACKUP_INTERVAL_SEC=0` checks
+every mutation and `PS2_MC_BACKUP=0` disables backups. The host CTests cover Unicode paths, blocked replacement,
+a child process interrupted before rename and lock contention. The runtime tests exercise the libmc call sequence.
+
+The vendored changes are in [PS2Recomp_phase1a_mc_durability_20261207.diff](patches/PS2Recomp_phase1a_mc_durability_20261207.diff).

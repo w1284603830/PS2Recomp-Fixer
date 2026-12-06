@@ -2,6 +2,7 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "ps2_host_os.h"
 
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,12 @@
 #include <vector>
 #include <cstring>
 #include <chrono>
+#include <cstdlib>
+#include <initializer_list>
+#include <iterator>
+#include <optional>
+#include <set>
+#include <stdexcept>
 
 using namespace ps2_syscalls;
 
@@ -160,6 +167,94 @@ namespace
             ioPaths.cdRoot = paths.cdRoot;
             ioPaths.mcRoot = paths.mcRoot;
             PS2Runtime::setIoPaths(ioPaths);
+        }
+        ~TestContext() { ps2_stubs::sceMcEnd(rdram.data(), &ctx, nullptr); }
+    };
+
+    namespace fs = std::filesystem;
+
+    struct ScopedMcEnv
+    {
+        const char *name;
+        std::optional<std::string> before;
+        ScopedMcEnv(const char *key, const char *value) : name(key)
+        {
+            if (const char *old = std::getenv(key))
+                before = old;
+            set(value);
+        }
+        void set(const char *value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value ? value : "");
+#else
+            if (value)
+                setenv(name, value, 1);
+            else
+                unsetenv(name);
+#endif
+        }
+        ~ScopedMcEnv() { set(before ? before->c_str() : nullptr); }
+    };
+
+    std::string mcContents(const fs::path &path)
+    {
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+            throw std::runtime_error("could not open expected memory card file");
+        return {std::istreambuf_iterator<char>(input), {}};
+    }
+
+    struct McTest : TestContext
+    {
+        ScopedMcEnv locking{"PS2_MC_LOCK", "1"};
+        ScopedMcEnv cut{"PS2_TEST_CUT_BEFORE_RENAME", "0"};
+        static constexpr int pathAddr = GUEST_STRING_AREA_START;
+        static constexpr int dataAddr = GUEST_BUFFER_AREA_START;
+        using Command = decltype(&ps2_stubs::sceMcOpen);
+
+        McTest() { ps2_stubs::sceMcInit(rdram.data(), &ctx, nullptr); }
+
+        void bind(const fs::path &root)
+        {
+            auto io = PS2Runtime::getIoPaths();
+            paths.mcRoot = root;
+            io.mcRoot = root;
+            PS2Runtime::setIoPaths(io);
+            ps2_stubs::sceMcInit(rdram.data(), &ctx, nullptr);
+        }
+
+        int call(Command command, std::initializer_list<int> args)
+        {
+            clearContext(ctx);
+            int reg = 4;
+            for (int arg : args)
+                setRegU32(ctx, reg++, static_cast<uint32_t>(arg));
+            command(rdram.data(), &ctx, nullptr);
+            writeGuestU32(rdram.data(), GUEST_MC_SYNC_RESULT_ADDR, 0x7fffffff);
+            return syncMc(rdram);
+        }
+
+        int open(const std::string &name, int flags, int port = 0)
+        {
+            writeGuestString(rdram.data(), pathAddr, name);
+            return call(ps2_stubs::sceMcOpen, {port, 0, pathAddr, flags});
+        }
+
+        int write(int fd, std::string_view bytes)
+        {
+            std::memcpy(rdram.data() + dataAddr, bytes.data(), bytes.size());
+            return call(ps2_stubs::sceMcWrite, {fd, dataAddr, static_cast<int>(bytes.size())});
+        }
+
+        int close(int fd) { return call(ps2_stubs::sceMcClose, {fd}); }
+
+        void save(TestCase &t, const std::string &name, const std::string &bytes)
+        {
+            const int fd = open(name, PS2_FIO_WRITE_CREATE_TRUNC);
+            t.IsTrue(fd >= 0, "open for overwrite");
+            t.Equals(write(fd, bytes), static_cast<int>(bytes.size()), "write all save bytes");
+            t.Equals(close(fd), 0, "publish the save on close");
         }
     };
 }
@@ -580,6 +675,221 @@ void register_ps2_runtime_io_tests()
                          payload, "reopened handle should read the saved bytes");
                 close(handle);
             }
+        });
+
+        tc.Run("sceMc Unicode host path open flush close roundtrip", [](TestCase &t)
+        {
+            McTest card;
+            const auto root = card.paths.base / u8"測試_中文_存档🌱";
+            card.bind(root / "");
+            const std::string guest = "/\xe8\xa8\x98\xe9\x8c\x84.bin";
+            const auto file = root / u8"記錄.bin";
+            const int fd = card.open(guest, PS2_FIO_O_CREAT | PS2_FIO_O_RDWR);
+            t.Equals(fd, 0, "open Unicode card and guest filename");
+            const std::string payload("a\0b", 3);
+            t.Equals(card.write(fd, payload), 3, "write binary payload");
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {fd}), 0, "publish without closing");
+            t.Equals(card.call(ps2_stubs::sceMcSeek, {fd, 0, PS2_FIO_SEEK_SET}), 0, "rewind stage");
+            t.Equals(card.call(ps2_stubs::sceMcRead, {fd, card.dataAddr, 3}), 3, "read from staged stream");
+            t.Equals(std::string(reinterpret_cast<char *>(card.rdram.data() + card.dataAddr), 3), payload, "readback bytes");
+
+            const int other = card.open("/empty", PS2_FIO_O_CREAT);
+            t.IsTrue(other >= 0 && !fs::exists(root / "empty"), "create-only open is staged");
+            std::ofstream(root / "orphan.tmp").put('x');
+            writeGuestString(card.rdram.data(), card.pathAddr, "/*");
+            const int count = card.call(ps2_stubs::sceMcGetDir, {0, 0, card.pathAddr, 0, 10, GUEST_MC_TABLE_ADDR});
+            t.Equals(count, 3, "only dot entries and the committed file are visible");
+            const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(card.rdram.data() + GUEST_MC_TABLE_ADDR);
+            t.Equals(std::string(entries[2].entryName), guest.substr(1), "Unicode name survives sorting/listing");
+            t.Equals(card.close(other), 0, "closing create-only publishes the empty file");
+            t.Equals(fs::file_size(root / "empty"), uintmax_t{0}, "empty file size");
+            const int existingEmpty = card.open("/empty", PS2_FIO_O_WRONLY);
+            t.Equals(card.write(existingEmpty, "x"), 1, "seed a stage from an existing zero-byte file");
+            t.Equals(card.close(existingEmpty), 0, "publish overwrite of empty file");
+            t.Equals(mcContents(root / "empty"), std::string("x"), "empty file overwrite bytes");
+            t.Equals(card.close(fd), 0, "close clean flushed stage");
+            t.Equals(mcContents(file), payload, "committed Unicode path");
+            for (const auto &entry : fs::directory_iterator(root))
+                t.IsTrue(entry.path().filename().u8string().find(u8".ps2mc_tmp") == std::u8string::npos, "clean up all stages");
+            const int second = card.open("/slot.bin", PS2_FIO_O_CREAT, 1);
+            t.Equals(card.close(second), 0, "write on second Unicode port");
+            auto slot = root;
+            slot += "_slot1";
+            t.IsTrue(fs::exists(slot / "slot.bin"), "second port uses a sibling of the Unicode root");
+        });
+
+        tc.Run("sceMc atomic flush keeps existing file intact until flush or close", [](TestCase &t)
+        {
+            McTest card;
+            const auto save = card.paths.mcRoot / "save";
+            std::ofstream(save, std::ios::binary) << "OLD_SAVE_V1";
+            const int fd = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_TRUNC);
+            t.Equals(card.write(fd, "NEW_PARTIAL"), 11, "stage truncated save");
+            t.Equals(mcContents(save), std::string("OLD_SAVE_V1"), "old bytes survive open and write");
+            const auto temp = card.paths.mcRoot / "save.tmp";
+            fs::create_directory(temp);
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {fd}), -5, "report blocked atomic replacement");
+            t.Equals(mcContents(save), std::string("OLD_SAVE_V1"), "failed flush preserves old bytes");
+            fs::remove(temp);
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {fd}), 0, "retry dirty flush");
+            t.Equals(mcContents(save), std::string("NEW_PARTIAL"), "flush publishes the complete stage");
+            t.Equals(card.write(fd, "_END"), 4, "flush preserves stream position");
+            t.Equals(card.close(fd), 0, "close publishes remaining changes");
+            t.Equals(mcContents(save), std::string("NEW_PARTIAL_END"), "complete final payload");
+
+            const int partial = card.open("/save", PS2_FIO_O_WRONLY);
+            t.Equals(card.call(ps2_stubs::sceMcSeek, {partial, 4, PS2_FIO_SEEK_SET}), 4, "seek into existing save");
+            t.Equals(card.write(partial, "OK"), 2, "overwrite selected bytes");
+            ps2_stubs::sceMcInit(card.rdram.data(), &card.ctx, nullptr);
+            t.Equals(mcContents(save), std::string("NEW_OKRTIAL_END"), "init commits partial overwrite, retaining the tail");
+            const int append = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_APPEND);
+            t.Equals(card.call(ps2_stubs::sceMcSeek, {append, 0, PS2_FIO_SEEK_SET}), 0, "seek append stream");
+            t.Equals(card.write(append, "!"), 1, "append after seek");
+            ps2_stubs::sceMcEnd(card.rdram.data(), &card.ctx, nullptr);
+            t.Equals(mcContents(save), std::string("NEW_OKRTIAL_END!"), "end commits the append at EOF");
+        });
+
+        tc.Run("sceMc backup rotation deduplication pruning and disable switch", [](TestCase &t)
+        {
+            ScopedMcEnv backup("PS2_MC_BACKUP", "1"), interval("PS2_MC_BACKUP_INTERVAL_SEC", "0");
+            McTest card;
+            const auto root = card.paths.mcRoot;
+            auto dir = root;
+            dir += ".backups";
+            fs::create_directories(root / "sub" / "empty");
+            fs::create_directories(dir / "mc_2099-01-01_00-00-00.tmp");
+            std::ofstream(root / "sub" / "bytes", std::ios::binary).write("a\0b", 3);
+            std::ofstream(root / "save", std::ios::binary) << "state0";
+            std::ofstream(root / "old.ps2mc_tmp.1") << "discarded";
+            auto snapshots = [&] {
+                std::vector<fs::path> paths;
+                for (const auto &entry : fs::directory_iterator(dir))
+                    if (!entry.path().filename().u8string().ends_with(u8".tmp"))
+                        paths.push_back(entry.path());
+                return paths;
+            };
+            card.save(t, "/save", "state1");
+            auto copies = snapshots();
+            t.Equals(copies.size(), size_t{1}, "one snapshot for first overwrite");
+            if (copies.empty())
+                return;
+            t.Equals(mcContents(copies.front() / "save"), std::string("state0"), "snapshot contains pre-overwrite bytes");
+            t.Equals(mcContents(copies.front() / "sub" / "bytes"), std::string("a\0b", 3), "binary subtree snapshot");
+            t.IsTrue(fs::is_directory(copies.front() / "sub" / "empty"), "preserve empty directories");
+            t.IsFalse(fs::exists(copies.front() / "old.ps2mc_tmp.1"), "skip abandoned stages");
+            std::ofstream(root / "save", std::ios::binary) << "state0";
+            card.save(t, "/save", "state1");
+            t.Equals(snapshots().size(), size_t{1}, "deduplicate the identical pre-state");
+            interval.set("900");
+            card.save(t, "/save", "state2");
+            t.Equals(snapshots().size(), size_t{1}, "default cadence suppresses immediate second snapshot");
+            interval.set("0");
+            for (int i = 3; i <= 15; ++i)
+                card.save(t, "/save", "state" + std::to_string(i));
+            copies = snapshots();
+            t.Equals(copies.size(), size_t{10}, "prune to ten completed snapshots");
+            std::set<std::string> states;
+            for (const auto &path : copies)
+                states.insert(mcContents(path / "save"));
+            for (int i = 5; i <= 14; ++i)
+                t.IsTrue(states.count("state" + std::to_string(i)) == 1, "retain each of the ten newest pre-states");
+            t.IsTrue(fs::exists(dir / "mc_2099-01-01_00-00-00.tmp"), "ignore unrelated partial snapshots");
+
+            backup.set("0");
+            const auto other = card.paths.base / "other-card";
+            card.bind(other);
+            std::ofstream(other / "save") << "old";
+            card.save(t, "/save", "new");
+            auto disabledDir = other;
+            disabledDir += ".backups";
+            t.IsFalse(fs::exists(disabledDir), "disabled backups create no directory");
+            backup.set("1");
+            interval.set("900");
+            int dirty = card.open("/save", PS2_FIO_WRITE_CREATE_TRUNC);
+            t.Equals(card.write(dirty, "unpublished"), 11, "prepare dirty file for format");
+            t.Equals(card.call(ps2_stubs::sceMcFormat, {0, 0}), 0, "format discards open stages under a sibling lock");
+            t.IsTrue(fs::is_empty(other), "format leaves an empty card");
+            const fs::directory_iterator formatted(disabledDir);
+            t.IsTrue(formatted != fs::directory_iterator{}, "format created a pre-wipe snapshot");
+            if (formatted != fs::directory_iterator{})
+                t.Equals(mcContents(formatted->path() / "save"), std::string("new"), "format snapshots committed bytes");
+            card.save(t, "/save", "later");
+            dirty = card.open("/save", PS2_FIO_WRITE_CREATE_TRUNC);
+            t.Equals(card.call(ps2_stubs::sceMcUnformat, {0, 0}), 0, "unformat discards open stages");
+            t.IsTrue(fs::is_empty(other), "unformat clears the card");
+            t.Equals(card.close(dirty), -4, "unformat invalidates old descriptor");
+
+            const auto fresh = card.paths.base / "fresh";
+            card.bind(fresh);
+            interval.set("0");
+            auto freshDir = fresh;
+            freshDir += ".backups";
+            card.save(t, "/a", "source");
+            t.IsFalse(fs::exists(freshDir), "first create on an empty card ignores its own stage");
+            std::ofstream(fresh / "b") << "destination";
+            writeGuestString(card.rdram.data(), card.pathAddr, "/a");
+            writeGuestString(card.rdram.data(), card.pathAddr + 64, "/b");
+            t.Equals(card.call(ps2_stubs::sceMcRename, {0, 0, card.pathAddr, card.pathAddr + 64}), 0, "replace existing save by rename");
+            t.Equals(mcContents(fresh / "b"), std::string("source"), "renamed file bytes");
+            t.Equals(card.call(ps2_stubs::sceMcDelete, {0, 0, card.pathAddr + 64}), 0, "delete the renamed save");
+            bool sawRename = false, sawDelete = false;
+            for (const auto &snapshot : fs::directory_iterator(freshDir))
+            {
+                const auto a = snapshot.path() / "a", b = snapshot.path() / "b";
+                if (fs::exists(a))
+                    sawRename |= mcContents(a) == "source" && mcContents(b) == "destination";
+                else
+                    sawDelete |= mcContents(b) == "source";
+            }
+            t.IsTrue(sawRename && sawDelete, "rename and delete each preserve the complete pre-mutation tree");
+        });
+
+        tc.Run("sceMc held external lock blocks writes without altering existing saves", [](TestCase &t)
+        {
+            McTest card;
+            const auto root = card.paths.mcRoot;
+            const auto save = root / "save";
+            std::ofstream(save, std::ios::binary) << "original";
+            auto lockPath = root;
+            lockPath += ".lock";
+            ps2host::FileLock external;
+            bool busy = false;
+            std::string why;
+            t.IsTrue(external.take(lockPath, busy, why), "external writer holds sibling lock");
+            t.Equals(card.open("/save", PS2_FIO_O_CREAT | PS2_FIO_O_WRONLY), -5, "deny writable open");
+            t.Equals(card.open("/save", PS2_FIO_O_TRUNC | PS2_FIO_O_RDONLY), -5, "deny truncate flag");
+            const int reader = card.open("/save", PS2_FIO_O_RDONLY);
+            t.IsTrue(reader >= 0, "allow existing saves to be read");
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {reader}), 0, "flushing a read-only handle succeeds");
+            t.Equals(card.close(reader), 0, "close reader");
+            writeGuestString(card.rdram.data(), card.pathAddr + 64, "/renamed");
+            t.Equals(card.call(ps2_stubs::sceMcRename, {0, 0, card.pathAddr, card.pathAddr + 64}), -5, "deny rename");
+            t.Equals(card.call(ps2_stubs::sceMcDelete, {0, 0, card.pathAddr}), -5, "deny delete");
+            t.Equals(card.call(ps2_stubs::sceMcMkdir, {0, 0, card.pathAddr + 64}), -5, "deny mkdir");
+            t.Equals(card.call(ps2_stubs::sceMcFormat, {0, 0}), -5, "deny format");
+            t.Equals(card.call(ps2_stubs::sceMcUnformat, {0, 0}), -5, "deny unformat");
+            t.Equals(mcContents(save), std::string("original"), "locked mutations leave bytes untouched");
+            t.IsFalse(fs::exists(root / "renamed"), "locked operations create no entries");
+
+            card.locking.set("0");
+            const int dirty = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_TRUNC);
+            t.Equals(card.write(dirty, "allowed"), 7, "explicit lock opt-out");
+            card.locking.set("1");
+            t.Equals(card.write(dirty, "!"), -5, "re-enabled lock blocks already open writer");
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {dirty}), -5, "locked stage cannot flush");
+            t.Equals(card.close(dirty), -5, "locked stage cannot commit on close");
+            t.Equals(mcContents(save), std::string("original"), "old save survives denied staged close");
+
+            external.release();
+            card.save(t, "/save", "unlocked");
+            t.Equals(mcContents(save), std::string("unlocked"), "retry succeeds after external release");
+            const int pending = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_APPEND);
+            t.Equals(card.write(pending, "!"), 1, "stage append before root change");
+            auto io = PS2Runtime::getIoPaths();
+            io.mcRoot = card.paths.base / "next";
+            PS2Runtime::setIoPaths(io);
+            t.Equals(mcContents(save), std::string("unlocked!"), "root change commits old file while owning its lock");
+            t.IsTrue(external.take(lockPath, busy, why), "old root is available immediately after rebind");
         });
 
         tc.Run("sceMcGetDir includes dot entries and file metadata", [](TestCase &t)

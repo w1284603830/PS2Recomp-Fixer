@@ -212,3 +212,21 @@ IOP 推進、chain 緩衝池、getenv 快取（77）；計時器（118）；GS �
 四個 EXE 的 FMA 命中皆為零。
 
 隨附原始碼的變更收錄於 [PS2Recomp_phase0_isa_ioptest_20261207.diff](patches/PS2Recomp_phase0_isa_ioptest_20261207.diff)。
+
+## 二十一、Phase 1A 記憶卡存檔耐久性（2026-12-07）
+
+libmc HLE 沿用 `mc0/`、`mc1/` 目錄。可寫的檔案描述符會先修改同目錄的暫存檔。
+`sceMcFlush` 將完整內容寫入磁碟並原子替換存檔，保留描述符的讀寫位置。
+關閉仍有修改的檔案時會同步並重新命名暫存檔。在替換前中斷程序，仍可讀取原存檔。
+主機路徑支援 Unicode，遊戲列舉目錄時看不到暫存檔。
+
+每個連接埠會在首次修改時取得卡片目錄旁的作業系統鎖。其他程序可以讀取卡片，寫入則收到
+`sceMcResDeniedPermit`，直到持有者釋放鎖。更換卡片根目錄或結束 libmc 時會提交待寫資料並釋放舊鎖。
+`PS2_MC_LOCK=0` 可停用寫入互斥。
+
+修改既有資料前，非空的卡片會備份到 `mc0.backups/mc_YYYY-MM-DD_HH-MM-SS/`，第二埠採用相同配置。
+執行階段會比對相對路徑與檔案內容，略過與最新快照相同的狀態，保留最近十份備份。預設間隔為 900 秒。
+`PS2_MC_BACKUP_INTERVAL_SEC=0` 會在每次修改時檢查，`PS2_MC_BACKUP=0` 可停用備份。
+主機端 CTest 涵蓋 Unicode 路徑、替換受阻、子程序在重新命名前中斷及跨程序鎖。執行階段測試涵蓋 libmc 呼叫流程。
+
+原始碼變更收錄於 [PS2Recomp_phase1a_mc_durability_20261207.diff](patches/PS2Recomp_phase1a_mc_durability_20261207.diff)。

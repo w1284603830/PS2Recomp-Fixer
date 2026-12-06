@@ -1,7 +1,8 @@
-// [Fixer] Host OS scheduling and crash reporting (ps2_host_os.h). Windows only; other hosts get no-ops.
+// [Fixer] Host file services, scheduling and crash reporting.
 #include "ps2_host_os.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <io.h>
 #include <dbghelp.h>
 #include <dxgi1_6.h>
 #include <d3d12.h>
@@ -24,6 +26,10 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 #if defined(_WIN32)
@@ -53,6 +59,27 @@ namespace
     }
 
 #if defined(_WIN32)
+    std::string windowsErrorText(DWORD code)
+    {
+        wchar_t *buffer = nullptr;
+        const DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                            FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0,
+                                            reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+        std::string message = "Windows error " + std::to_string(code);
+        if (length)
+        {
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, buffer, length, nullptr, 0, nullptr, nullptr);
+            if (bytes > 0)
+            {
+                message.resize(bytes);
+                WideCharToMultiByte(CP_UTF8, 0, buffer, length, message.data(), bytes, nullptr, nullptr);
+                message.erase(message.find_last_not_of("\r\n") + 1);
+            }
+        }
+        LocalFree(buffer);
+        return message;
+    }
+
     // Win32 output without the CRT stream locks (a crash may happen while one is held).
     void writeStderr(const char *text)
     {
@@ -175,6 +202,149 @@ namespace
 
 namespace ps2host
 {
+    std::FILE *openFile(const std::filesystem::path &path, const char *mode)
+    {
+#ifdef _WIN32
+        const std::wstring wideMode(mode, mode + std::strlen(mode));
+        return _wfopen(path.c_str(), wideMode.c_str());
+#else
+        return std::fopen(path.c_str(), mode);
+#endif
+    }
+
+    bool flushFileToDisk(std::FILE *file)
+    {
+        if (!file || std::fflush(file) != 0)
+            return false;
+#ifdef _WIN32
+        return _commit(_fileno(file)) == 0;
+#else
+        return ::fsync(fileno(file)) == 0;
+#endif
+    }
+
+    bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
+    {
+#ifdef _WIN32
+        for (int attempt = 1; ; ++attempt)
+        {
+            if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                return true;
+            const DWORD code = GetLastError();
+            if (attempt == 20 || (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED))
+            {
+                if (why)
+                    *why = windowsErrorText(code);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+#else
+        std::error_code error;
+        std::filesystem::rename(from, to, error);
+        if (error)
+        {
+            if (why)
+                *why = error.message();
+            return false;
+        }
+        // [Fixer] The rename has committed. A later directory-sync error cannot roll it back.
+        const auto parent = to.parent_path();
+        const int dirfd = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_CLOEXEC);
+        if (dirfd >= 0)
+        {
+            while (::fsync(dirfd) < 0 && errno == EINTR) {}
+            ::close(dirfd);
+        }
+        return true;
+#endif
+    }
+
+    bool commitStagedFile(const std::filesystem::path &stagedPath, const std::filesystem::path &targetPath, std::string *why)
+    {
+        const char *cut = std::getenv("PS2_TEST_CUT_BEFORE_RENAME");
+        if (cut && cut[0] == '1' && cut[1] == '\0')
+            std::_Exit(3);
+        return moveFileReplacing(stagedPath, targetPath, why);
+    }
+
+    bool replaceFileAtomic(const std::filesystem::path &target, const void *data, std::size_t size, std::string *why)
+    {
+        std::filesystem::path temp = target;
+        temp += ".tmp";
+        std::FILE *file = openFile(temp, "wb");
+        if (!file)
+        {
+            if (why)
+                *why = std::generic_category().message(errno);
+            return false;
+        }
+        bool ok = size == 0 || (data && std::fwrite(data, 1, size, file) == size);
+        ok = flushFileToDisk(file) && ok;
+        ok = std::fclose(file) == 0 && ok;
+        if (ok && commitStagedFile(temp, target, why))
+            return true;
+        if (!ok && why)
+            *why = "Could not write, flush or close the temporary file";
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        return false;
+    }
+
+    bool FileLock::take(const std::filesystem::path &file, bool &busy, std::string &why)
+    {
+        release();
+        busy = false;
+        why.clear();
+#ifdef _WIN32
+        const HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            const DWORD code = GetLastError();
+            busy = code == ERROR_SHARING_VIOLATION;
+            why = windowsErrorText(code);
+            return false;
+        }
+        m_handle = reinterpret_cast<std::intptr_t>(handle);
+#else
+        const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0)
+        {
+            why = std::generic_category().message(errno);
+            return false;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) < 0)
+        {
+            const int error = errno;
+            busy = error == EWOULDBLOCK;
+            why = std::generic_category().message(error);
+            ::close(fd);
+            return false;
+        }
+        m_handle = fd;
+        const std::string pid = std::to_string(::getpid()) + "\n";
+        if (::ftruncate(fd, 0) == 0)
+        {
+            const auto written = ::write(fd, pid.data(), pid.size());
+            (void)written; // [Fixer] The PID is diagnostic. The kernel owns the lock.
+        }
+#endif
+        return true;
+    }
+
+    void FileLock::release()
+    {
+        if (!held())
+            return;
+#ifdef _WIN32
+        CloseHandle(reinterpret_cast<HANDLE>(m_handle));
+#else
+        ::close(static_cast<int>(m_handle));
+#endif
+        m_handle = -1;
+    }
+
     void configureHostProcess()
     {
 #if defined(_WIN32)

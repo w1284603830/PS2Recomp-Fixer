@@ -20,6 +20,7 @@
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/IPU.h"
 #include "Kernel/Stubs/MPEG.h"
+#include "Kernel/Stubs/MemoryCard.h"
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -1305,6 +1306,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
         normalized.mcRoot = normalized.elfDirectory / "mc0";
     }
 
+    ps2_stubs::setMemoryCardRootPath(normalized.mcRoot);
     runtimeIoPaths() = normalized;
 }
 
