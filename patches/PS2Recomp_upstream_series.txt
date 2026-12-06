@@ -12,3 +12,4 @@ PS2Recomp_vu_window_vcallmsr_20261127.diff
 PS2Recomp_iop_arena_waiteventflag_20261127.diff
 PS2Recomp_vif_hostsvc_20261127.diff
 PS2Recomp_iop_lead_vif_memo_20261127.diff
+PS2Recomp_phase0_isa_ioptest_20261207.diff

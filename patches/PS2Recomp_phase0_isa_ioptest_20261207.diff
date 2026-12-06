@@ -1,0 +1,76 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index c10981e..88be059 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -76,0 +77,4 @@ if(PS2X_IOP_BUILD_TESTS)
++    add_executable(ps2_iop_sif_dma_intr_tests tests/iop_sif_dma_intr_tests.cpp)
++    target_link_libraries(ps2_iop_sif_dma_intr_tests PRIVATE ps2_iop)
++    target_include_directories(ps2_iop_sif_dma_intr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
++    add_test(NAME ps2_iop_sif_dma_intr_tests COMMAND ps2_iop_sif_dma_intr_tests)
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index d53a6be..2ef5d09 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -565,0 +566,3 @@ option(PS2X_RUNTIME_LTCG "Link-time code generation for ps2_runtime (MSVC Releas
++if(PS2X_RUNTIME_LTCG AND (MSVC OR (IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")))
++    set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
++endif()
+@@ -568 +570,0 @@ if(MSVC)
+-        set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+@@ -662,3 +664,2 @@ endif()
+-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+-    EnableFastReleaseMode(ps2_runtime)
+-    EnableFastReleaseMode(ps2EntryRunner)
++EnableFastReleaseMode(ps2_runtime NO_IPO)
++EnableFastReleaseMode(ps2EntryRunner NO_IPO)
+@@ -665,0 +667 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
++if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+diff --git a/ps2xRuntime/cmake/ReleaseMode.cmake b/ps2xRuntime/cmake/ReleaseMode.cmake
+index 92ef0d5..23c1c8b 100644
+--- a/ps2xRuntime/cmake/ReleaseMode.cmake
++++ b/ps2xRuntime/cmake/ReleaseMode.cmake
+@@ -0,0 +1,2 @@
++option(PS2X_ENABLE_AVX2 "Allow static /arch:AVX2 codegen in ReleaseMode (breaks pre-AVX2 CPUs)" OFF)
++
+@@ -5,0 +8,9 @@ function(EnableFastReleaseMode TargetName)
++    # [Fixer] Default builds must run on SSE4.1 Xeons. Static AVX2 requires an explicit opt-in.
++    if(MSVC AND PS2X_ENABLE_AVX2)
++        target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/arch:AVX2>)
++    endif()
++
++    # Preserve the existing single-config fast-math and inlining policy.
++    if(CMAKE_CONFIGURATION_TYPES OR NOT CMAKE_BUILD_TYPE STREQUAL "Release")
++        return()
++    endif()
+@@ -10,2 +20,0 @@ function(EnableFastReleaseMode TargetName)
+-                /O2 # speed
+-                /Ob2 # inline aggressively
+@@ -13 +21,0 @@ function(EnableFastReleaseMode TargetName)
+-                /GL # whole program opt
+@@ -19,2 +26,0 @@ function(EnableFastReleaseMode TargetName)
+-                /DNDEBUG
+-                /arch:AVX2 # Advanced Vector Extensions 2
+@@ -26,9 +32,6 @@ function(EnableFastReleaseMode TargetName)
+-        if(TARGET ${TargetName})
+-            target_link_options(${TargetName} PRIVATE
+-                $<$<CONFIG:Release>:
+-                    /LTCG # link-time code generation
+-                    /OPT:REF # remove unreferenced
+-                    /OPT:ICF # fold identical COMDATs
+-                >
+-            )
+-        endif()
++        target_link_options(${TargetName} PRIVATE
++            $<$<CONFIG:Release>:
++                /OPT:REF # remove unreferenced
++                /OPT:ICF # fold identical COMDATs
++            >
++        )
+@@ -36,0 +40,4 @@ function(EnableFastReleaseMode TargetName)
++    # The runtime project owns IPO for its library and the runner's link-only /LTCG.
++    if(ARGV1 STREQUAL "NO_IPO")
++        return()
++    endif()
+@@ -40 +47 @@ function(EnableFastReleaseMode TargetName)
+-        message(WARNING "Interprocedural optimization not supported: ${ipo_error}")
++        message(WARNING "Interprocedural optimization not supported: ${IPO_ERROR}")

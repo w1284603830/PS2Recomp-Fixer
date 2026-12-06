@@ -69,3 +69,31 @@ ahead-of-time VU microprograms with the kzvu JIT as fallback; an opt-in recompil
 semantics validated against the interpreter; multi-game automated regression; a Vulkan GS backend for Linux.
 Decompilation/rewrite projects (rac1-native, OpenGOAL, GT3-revisited, ProjectCane, rac-rs, recvx, kh1, mh1j,
 Tenkaichi3Decomp) share no code with this base; their symbols and function boundaries can feed a port's function map.
+
+## 2026-12-07 Addendum — exoteric33/ps2-native-recomp
+
+The November tables describe `0cc2658` (2026-11-11, 232 tracked files). At the December 6 HEAD, `f6d3068`,
+the tree contains 351 files. The survey's code and script extensions plus the root `CMakeLists.txt` account for
+332 files and 106,783 nonblank lines (about 107k). [Compare the two revisions](https://github.com/exoteric33/ps2-native-recomp/compare/0cc2658...f6d3068).
+
+- **Disc tools.** A new self-contained, multithreaded C++ CHD v5 unpacker lives in `recomp/chdunpack/`.
+  `tools/ps2_disc_toolkit/` reads ISO, BIN+CUE, CSO and CHD. Its single-file bundler supports the stored
+  `PS2PACK1` layout and block-compressed `PS2PACK2`. [Unpacker](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/recomp/chdunpack/chdunpack.cpp) · [Disc toolkit](https://github.com/exoteric33/ps2-native-recomp/tree/f6d3068/tools/ps2_disc_toolkit)
+- **EE and VU.** The new R5900 EE interpreter in `runtime/src/interp.cpp` handles untranslated code.
+  `PS2_INTERP_RANGE` narrows the interpreted address range for bisection. The kernel now chains guest programs
+  through `LoadExecPS2` and `ExecPS2`. Live EE/VU compilation already existed in November. The EE compiler now
+  reuses previously translated images. [Dispatcher](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/dispatch.cpp) · [Kernel](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/kernel.cpp) · [Live EE compiler](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/ee_live.cpp)
+- **Memory cards.** Both revisions emulate SIO2 device `0x81` with raw 8 MiB `.ps2` cards, per-page ECC
+  verification, atomic replacement with a disk flush (`fsync` on POSIX), rotating backups and file locking.
+  December adds a read-only FAT and directory reader for loading programs and IOP images from a card.
+  [SIO2](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/iop/sio2.cpp) · [Card filesystem](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/iop/mcfs.cpp)
+- **Patches, audio and host controls.** `scripts/pnach.py` and `host/stretch.cpp` already existed in November
+  (byte-identical at `f6d3068`): `scripts/pnach.py` fetches PCSX2 `.pnach` files and patches an ELF on disk,
+  growing BSS-backed segments or adding code caves, while `host/stretch.cpp` implements dependency-free WSOLA audio
+  time stretching. New headers handle picture pacing (`pace.hpp`), analog stick mapping (`stick_map.hpp`) and
+  home-directory redaction in logs (`hide_home.hpp`).
+  [Patcher](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/scripts/pnach.py) · [Audio](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/host/stretch.cpp) · [Revision diff](https://github.com/exoteric33/ps2-native-recomp/compare/0cc2658...f6d3068)
+- **Graphics and compatibility.** The experimental GPU path in `hwdraw.cpp` was extended. Upstream reports that
+  it can exhaust memory in some scenes and that PCSX2 ran faster in every scene the author compared. The author
+  reports 62 games running to the points tested, 35 out of the box, and 54/55 `ps2autotests` matching console
+  output. This survey inspected source only. [GPU implementation](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/gs/gpu/hwdraw.cpp) · [Author's results](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/README.md)

@@ -262,3 +262,20 @@ The two items of section 18's "not taken" list that were taken afterwards. Patch
 |---|---|---|
 | `ps2xRuntime` `ps2_iop_lead.h`, `ps2_runtime.cpp` (EE stall watchdog) | `DOD_EE_STALL_WATCHDOG=capped`: while the EE thread is blocked, the IOP may run at most one NTSC field (4,920,115 EE cycles) ahead of the EE instead of following the real-time line without limit. **Off by default**; `0` still disables the watchdog and the default is unchanged | By default a blocked EE (a disc read, shader compilation) does not starve the sound queue, but the IOP then runs far ahead of the EE for the length of the stall, and a game that ties speech or music to what the EE shows can drift (one port saw speech run ahead of the event animation after a long load). Capping trades that drift for a possible audio gap on stalls longer than the sound queue. Which trade-off is right is a per-game finding, so it is a switch. `host_timing_tests` case `iop-lead` covers the bound, the no-wrap arithmetic near `UINT64_MAX` and a custom bound |
 | `ps2xRuntime` `ps2_memory.cpp`, `ps2_vif1_interpreter.cpp` | `dodVif1Ensure` returns the chain offset of the first segment not yet copied (or `UINT32_MAX`); `processVIF1Data` remembers it and does not ask again for bytes below it | The interpreter asked for every command; the port measured 1,200,719 queries fall to 164,538 in a gameplay capture. A segment is still copied only when its data is first needed, so the invariant that a GS interrupt between tags is seen is unchanged. New test `VIF1 chain data is read when its tag is reached, not when the chain starts` (a callback rewrites the second DIRECT payload's source RAM after the first packet): it passes before and after this change and fails with `DOD_NOLAZY=1`, so it does guard the lazy copy. The count of queries was not re-measured here |
+
+## 20. Phase 0 build defaults and IOP test coverage (2026-12-07)
+
+- MSVC Release builds of the runtime and runner use the SSE4.1 baseline. `ReleaseMode.cmake` enables static
+  `/arch:AVX2` only with `-DPS2X_ENABLE_AVX2=ON` (default OFF). The standalone boundary tests in
+  `tests/CMakeLists.txt` also use the baseline.
+- `PS2X_RUNTIME_LTCG` controls Release IPO on `ps2_runtime` and the runner's link-only `/LTCG`. On both Ninja and
+  Visual Studio, the runner's generated translation units compile without `/GL`.
+- `ps2xIOP/CMakeLists.txt` registers `ps2_iop_sif_dma_intr_tests` with CTest and the existing `build_all.ps1`
+  discovery. Its ten cases cover DMA results, callback ordering and caller state, and rejection of invalid transfers.
+
+With MSVC 19.44 and Windows SDK 10.0.26100.0, the raw AVX/AVX2 counts were 18/14 in `vfs_boundary`, 7/6 in
+`overlay_registry`, 48/41 in `ps2_iop_sif_dma_intr_tests` and 154/117 in `ps2EntryRunner`. All 405 sites were
+guarded in the linked code. They include STL algorithms, the SDK's wide-memory functions, and compiler-generated
+AVX2 branches in IOP CDVD and raylib's Vorbis decoder. None of the four images contained an FMA hit.
+
+The vendored changes are in [PS2Recomp_phase0_isa_ioptest_20261207.diff](patches/PS2Recomp_phase0_isa_ioptest_20261207.diff).

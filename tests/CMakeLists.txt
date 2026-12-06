@@ -26,7 +26,8 @@ foreach(target vfs_boundary memory_boundary vag_boundary vfs_encoding overlay_re
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE "${RT}/include" "${IOP}/include" "${GENERATED}" "${CMAKE_CURRENT_SOURCE_DIR}/stubs/audio")
     if(MSVC)
-        target_compile_options(${target} PRIVATE /UNDEBUG /utf-8 /arch:AVX2)
+        # Boundary tests use the SSE4.1 baseline, including on pre-AVX2 hosts.
+        target_compile_options(${target} PRIVATE /UNDEBUG /utf-8)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     else()
         target_compile_options(${target} PRIVATE -UNDEBUG)

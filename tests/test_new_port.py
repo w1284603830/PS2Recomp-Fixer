@@ -1,14 +1,14 @@
 """tools/new_port.py on synthetic disc images (no game data): python -m unittest discover -s tests -v."""
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-TOOL = ROOT / "tools/new_port.py"
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
 SECTOR = 2048
 
 
@@ -61,9 +61,16 @@ class NewPortTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.dir = Path(self.temp.name)
+        # Keep the checkout under test and the synthetic port output in separate directories,
+        # including when TMPDIR is inside the developer's working tree.
+        self.repo = self.dir / "checkout"
+        tools = self.repo / "tools"
+        tools.mkdir(parents=True)
+        for script in ("new_port.py", "iso_extract.py"):
+            shutil.copyfile(TOOLS / script, tools / script)
 
     def run_tool(self, *args):
-        return subprocess.run([sys.executable, "-I", str(TOOL), "--no-analyzer", *args], capture_output=True,
+        return subprocess.run([sys.executable, "-I", str(self.repo / "tools/new_port.py"), "--no-analyzer", *args], capture_output=True,
                               text=True, timeout=60)
 
     def write_iso(self, files, **kwargs):
@@ -125,10 +132,11 @@ class NewPortTests(unittest.TestCase):
     def test_output_inside_repository_or_non_empty_is_refused(self):
         source = self.dir / "SLUS_123.45"
         source.write_bytes(mips_elf())
-        result = self.run_tool("--elf", str(source), "--out", str(ROOT / "build" / "new-port-test"))
+        inside_repo = self.repo / "build/new-port-test"
+        result = self.run_tool("--elf", str(source), "--out", str(inside_repo))
         self.assertEqual(result.returncode, 3)
         self.assertIn("inside this repository", result.stderr)
-        self.assertFalse((ROOT / "build" / "new-port-test").exists())
+        self.assertFalse(inside_repo.exists())
         out = self.dir / "used"
         out.mkdir()
         (out / "keep.txt").write_text("user file", encoding="utf-8")

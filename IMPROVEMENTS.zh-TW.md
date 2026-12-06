@@ -196,3 +196,19 @@ IOP 推進、chain 緩衝池、getenv 快取（77）；計時器（118）；GS �
 |---|---|---|
 | `ps2xRuntime` `ps2_iop_lead.h`、`ps2_runtime.cpp`（EE 停滯監看） | `DOD_EE_STALL_WATCHDOG=capped`：EE 執行緒被卡住時，IOP 最多只能比 EE 領先一個 NTSC 場（4,920,115 個 EE 週期），不再無上限跟著真實時間線跑。**預設關閉**；`0` 仍是停用監看，預設行為不變 | 預設情況下被卡住的 EE（讀碟、編譯著色器）不會讓聲音佇列斷糧，但停滯期間 IOP 會遠遠跑在 EE 前面，把語音或音樂綁在 EE 畫面上的遊戲可能漂移（有個移植看到長時間載入之後語音比事件動畫早）。上限是用「停滯超過聲音佇列時可能出現的聲音空檔」換掉這個漂移。哪種取捨正確是個別遊戲的發現，所以做成開關。`host_timing_tests` 的 `iop-lead` 案例涵蓋上限、接近 `UINT64_MAX` 時不繞回的運算，以及自訂上限 |
 | `ps2xRuntime` `ps2_memory.cpp`、`ps2_vif1_interpreter.cpp` | `dodVif1Ensure` 回傳尚未複製的第一個區段在鏈中的偏移（或 `UINT32_MAX`）；`processVIF1Data` 記住它，低於它的位元組不再重複詢問 | 直譯器每個指令都會詢問；那個移植在一段遊玩擷取中量到詢問次數從 1,200,719 降到 164,538。區段仍然只在第一次需要資料時才複製，所以「標籤之間的 GS 中斷看得到新資料」這個不變量不變。新測試 `VIF1 chain data is read when its tag is reached, not when the chain starts`（第一個封包之後由回呼改寫第二個 DIRECT 封包的來源 RAM）：這次改動前後都通過，用 `DOD_NOLAZY=1` 則失敗，所以確實守住延遲複製。詢問次數沒有在這裡重新量測 |
+
+## 二十、Phase 0 建置預設值與 IOP 測試（2026-12-07）
+
+- MSVC Release 的 runtime 與 runner 採用 SSE4.1 基線。`ReleaseMode.cmake` 只在明確指定
+  `-DPS2X_ENABLE_AVX2=ON` 時加入靜態 `/arch:AVX2`，預設為 OFF。`tests/CMakeLists.txt` 的獨立邊界測試也採用相同基線。
+- `PS2X_RUNTIME_LTCG` 控制 `ps2_runtime` 的 Release IPO 與 runner 連結時的 `/LTCG`。在 Ninja 和 Visual Studio 中，
+  runner 的產生碼編譯單元均不帶 `/GL`。
+- `ps2xIOP/CMakeLists.txt` 將 `ps2_iop_sif_dma_intr_tests` 納入 CTest，也讓既有的 `build_all.ps1` 自動執行它。
+  十個案例涵蓋 DMA 回傳值、回呼順序、呼叫端狀態保存及無效傳輸的拒絕行為。
+
+以 MSVC 19.44 和 Windows SDK 10.0.26100.0 建置，AVX／AVX2 原始命中數為 `vfs_boundary` 18／14、
+`overlay_registry` 7／6、`ps2_iop_sif_dma_intr_tests` 48／41、`ps2EntryRunner` 154／117。逐位址核對後，
+405 筆都有守衛，涵蓋 STL 演算法、SDK 的寬字元記憶體函式，以及編譯器在 IOP CDVD 和 raylib Vorbis 解碼器產生的 AVX2 分支。
+四個 EXE 的 FMA 命中皆為零。
+
+隨附原始碼的變更收錄於 [PS2Recomp_phase0_isa_ioptest_20261207.diff](patches/PS2Recomp_phase0_isa_ioptest_20261207.diff)。
