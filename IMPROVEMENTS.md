@@ -489,3 +489,19 @@ sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutr
   `[0x00080000, PS2_RAM_SIZE)`, loads segments and zeros `.bss`, resets the guest heap, marshals `argc`/`argv` into kernel
   space `0x00002000..0x00004000`, preserves registered `ps2_overlays` so recompiled secondary ELFs dispatch seamlessly, and
   transfers control to the new entry point. Both syscalls are wired in `Dispatcher.cpp` and `PS2_SYSCALL_LIST`.
+
+## 31. Phase 4C CI Wiring and Offline-First `ps2autotests` Harness (Y5, 2026-12-07)
+
+- **Offline-first `tools/run_ps2autotests.py` harness**: Added a stdlib-only, game-neutral test runner for the
+  `unknownbrackets/ps2autotests` suite (ISC, pinned commit `97469ffbed8631277b94e28d01dabd702aa97ef3`). Supports local
+  discovery (both upstream `tests/**/*.elf` and flat `<name>/TEST.ELF` layouts), explicit opt-in `--fetch` (zero
+  network activity unless requested), configurable `--runner` / `--runner-arg` / `--runner-cmd` templates, `-- TEST BEGIN`
+  to `-- TEST END` extraction that filters Fixer runtime diagnostic lines, unified diffs against `.expected`, `PASS` /
+  `DIFF` / `HANG` / `FAIL` classification, `--known-diff`, `--reclassify`, `--summary` (`summary.md` + per-test
+  `result.json` + `test.diff`), and `--no-fail`. Verified offline in `tests/test_ps2autotests.py`.
+- **CI expansion (`.github/workflows/neutral-base.yml`)**: Preserved `headless`, `windows-gs`, and `windows-boundaries`,
+  added Windows offline Python tooling & upstream patch parity verification (`test_upstream_patch`, `test_disc_tools`,
+  `test_pnach`, `test_explore_capture`, `test_ps2autotests`, `test_build_test_gate`, `test_new_port`) inside
+  `windows-boundaries`, and added a dedicated `windows-iop` job that configures, builds, and runs all 9 standalone
+  `ps2xIOP` CTest suites without external downloads. Added `PUBLIC /utf-8` on MSVC in `ps2xIOP/CMakeLists.txt` (patch #23)
+  so standalone IOP builds handle Unicode filename fixtures identically across all Windows locales.

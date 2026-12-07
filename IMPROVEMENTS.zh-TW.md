@@ -392,3 +392,17 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
   完整驗證 ELF32 MIPS 標頭與所有 `PT_LOAD` 邊界、拒絕 `rom0:` 且驗證失敗時不覆寫既有 EE RAM；驗證通過後清除使用者 RAM
   `[0x00080000, PS2_RAM_SIZE)`、載入區段與歸零 `.bss`、重設客端堆積、將 `argc`/`argv` 封送至核心保留區 `0x00002000..0x00004000`，
   並保留已註冊的 `ps2_overlays` 讓重編譯後的次要 ELF 無縫分派。兩個系統呼叫均已接入 `Dispatcher.cpp` 與 `PS2_SYSCALL_LIST`。
+
+## 31. Phase 4C CI 強化與離線優先 `ps2autotests` 測試框架（Y5，2026-12-07）
+
+- **離線優先 `tools/run_ps2autotests.py` 測試框架**：新增純標準庫、完全遊戲中立的 `unknownbrackets/ps2autotests`
+  測試驅動器（ISC，鎖定版本 `97469ffbed8631277b94e28d01dabd702aa97ef3`）。支援本地探索（相容上游 `tests/**/*.elf`
+  與扁平 `<name>/TEST.ELF` 目錄結構）、顯式 `--fetch` 下載選項（預設零網路連線）、彈性 `--runner`／`--runner-arg`／
+  `--runner-cmd` 執行樣板、擷取 `-- TEST BEGIN` 至 `-- TEST END` 並過濾執行期診斷訊息、對照 `.expected` 產生
+  unified diff 與 `PASS`／`DIFF`／`HANG`／`FAIL` 分類，以及 `--known-diff`、`--reclassify`、`--summary`（輸出
+  `summary.md`、`result.json`、`test.diff`）與 `--no-fail`，並由 `tests/test_ps2autotests.py` 離線驗證。
+- **CI 工作流程擴充（`.github/workflows/neutral-base.yml`）**：保留既有 `headless`、`windows-gs`、`windows-boundaries`，
+  在 `windows-boundaries` 補上 Windows 離線 Python 工具與上游補丁一致性驗證（`test_upstream_patch`、`test_disc_tools`、
+  `test_pnach`、`test_explore_capture`、`test_ps2autotests`、`test_build_test_gate`、`test_new_port`），並新增
+  獨立 `windows-iop` 工作建置與執行全部 9 套獨立 `ps2xIOP` CTest（零外部下載）。同時於 `ps2xIOP/CMakeLists.txt`
+  （補丁 #23）為 MSVC 加上 `PUBLIC /utf-8`，確保獨立 IOP 建置在各種 Windows 字碼頁皆能正確通過 Unicode 檔名測試。

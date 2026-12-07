@@ -44,6 +44,7 @@ others); the source comments name the project and patch where code or a techniqu
 | `third_party/src/nlohmann_json` | v3.11.3 | [nlohmann/json](https://github.com/nlohmann/json) | MIT |
 | `third_party/_downloads/pcsx2_646df006a4` | commit `646df006a4688063e56c0826e7ea4b8bb0c112c4` | [PCSX2/pcsx2](https://github.com/PCSX2/pcsx2) (kzvu compiles its VU code from it) | GPL-3.0-or-later |
 | FFmpeg (downloaded by CMake) | n7.1-241205 LGPL shared | [System233/ffmpeg-msvc-prebuilt](https://github.com/System233/ffmpeg-msvc-prebuilt) | LGPL-2.1-or-later |
+| `ps2autotests` corpus (optional, downloaded only via `tools/run_ps2autotests.py --fetch`) | commit `97469ffbed8631277b94e28d01dabd702aa97ef3` | [unknownbrackets/ps2autotests](https://github.com/unknownbrackets/ps2autotests/tree/97469ffbed8631277b94e28d01dabd702aa97ef3) | [ISC](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/LICENSE.md) |
 
 Pinned SHA256 values are in `fetch_deps.ps1` and `third_party/sources.lock.json`.
 

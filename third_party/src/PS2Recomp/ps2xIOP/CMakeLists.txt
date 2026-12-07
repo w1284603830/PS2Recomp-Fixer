@@ -56,6 +56,10 @@ if(NOT WIN32)
     target_compile_definitions(ps2_iop PRIVATE _FILE_OFFSET_BITS=64)
 endif()
 
+if(MSVC)
+    target_compile_options(ps2_iop PUBLIC /utf-8)
+endif()
+
 add_library(ps2x::iop ALIAS ps2_iop)
 
 if(PS2X_IOP_BUILD_TESTS)

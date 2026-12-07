@@ -34,3 +34,29 @@ jobs:
         run: cmake --build build/boundaries --config Release --parallel 2
       - name: Run synthetic storage, encoding and memory regressions
         run: ctest --test-dir build/boundaries -C Release --output-on-failure
+      - name: Run offline Python tooling and upstream patch parity suites
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        run: >-
+          python -m unittest
+          tests.test_upstream_patch
+          tests.test_disc_tools
+          tests.test_pnach
+          tests.test_explore_capture
+          tests.test_ps2autotests
+          tests.test_build_test_gate
+          tests.test_new_port
+          -v
+
+  windows-iop:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure standalone ps2xIOP and all 9 IOP test suites
+        run: cmake -S third_party/src/PS2Recomp/ps2xIOP -B build/iop -G "Visual Studio 17 2022" -A x64 -DPS2X_IOP_BUILD_TESTS=ON
+      - name: Build standalone ps2xIOP and test suites
+        run: cmake --build build/iop --config Release --parallel 2
+      - name: Run all 9 IOP emulator, SIO2, CDVD, SIF and ROMDIR test suites
+        run: ctest --test-dir build/iop -C Release --output-on-failure
