@@ -42,6 +42,7 @@ add_library(ps2_test_lib STATIC
 )
 
 target_include_directories(ps2_test_lib PRIVATE
+    "${DOD_KZVU_DIR}/include"
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/ps2xRecomp/include
     ${CMAKE_SOURCE_DIR}/ps2xAnalyzer/include

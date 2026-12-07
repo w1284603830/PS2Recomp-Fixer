@@ -521,6 +521,7 @@ namespace
 EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime)
 {
+    configurePicturePace(ps2pace::readSettingFromEnv());
 }
 
 EeScheduler::~EeScheduler()
@@ -577,6 +578,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eventSequence = 0;
     m_invocationSequence = 0;
     m_vsyncTick = 0;
+    configurePicturePace(ps2pace::readSettingFromEnv());
     m_vsyncFlagAddress = 0;
     m_vsyncTickAddress = 0;
     m_gsVSyncCallback = 0;
@@ -602,6 +604,111 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
                   std::chrono::steady_clock::now() + dodVBlankHostPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
+}
+
+void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
+{
+    const bool fromGuest = m_guestExecuting.load(std::memory_order_acquire);
+    const uint64_t savedCycle = m_eeCycle;
+    const uint64_t savedVsync = m_vsyncTick;
+    ++m_execGeneration;
+    reset(rdram, nextContext);
+    m_eeCycle = savedCycle;
+    m_vsyncTick = savedVsync;
+    m_runtime.memory().gs().vsyncTick.store(savedVsync, std::memory_order_release);
+    m_sliceEndCycle = savedCycle + kDefaultTimeSliceCycles;
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_deadlines.clear();
+        updateNextDeadline();
+    }
+    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
+                  std::chrono::steady_clock::now() + dodVBlankHostPeriod(),
+                  EeEvent{EeEventType::VBlankStart, 0, 0});
+    publishSnapshot();
+    if (fromGuest)
+    {
+        m_guestExecuting.store(false, std::memory_order_release);
+        g_ps2GuestUnwinding = true;
+        throw EeDispatcherTransfer{};
+    }
+}
+
+void EeScheduler::configurePicturePace(ps2pace::Setting setting)
+{
+    // A port may reconfigure a stopped session between ELFs.
+    for (auto &[id, item] : m_threads)
+        if (item.wait.reason == EeWaitReason::Pace)
+            makeReady(item, 0, false);
+    m_paceSetting = setting;
+    m_paceHold = {};
+    m_paceHold.every = setting.every;
+    m_paceFlipCount = {};
+    m_paceCopyCount = {};
+    m_paceHoldCount = 0;
+    m_pendingPaceUntil = 0;
+    m_pendingPaceThreadId = -1;
+    m_ipuWorkThisRefresh = false;
+
+    std::function<void()> picture, decoder;
+    const bool copy = setting.every > 1 && setting.sign == ps2pace::Sign::Copy;
+    if (setting.every > 1)
+    {
+        if (copy) picture = [this] { notePictureCopyIntoShown(); };
+        else picture = [this] { notePictureDispfbChange(); };
+        decoder = [this] { noteIpuDecoderWork(); };
+    }
+    m_runtime.memory().setPicturePaceCallbacks(std::move(picture), copy, std::move(decoder));
+}
+
+void EeScheduler::notePictureDispfbChange()
+{
+    if (m_paceSetting.every <= 1 || m_paceSetting.sign != ps2pace::Sign::Flip) return;
+    m_paceFlipCount.picture(m_vsyncTick);
+    latchPicturePace(m_paceHold.picture(m_vsyncTick));
+}
+
+void EeScheduler::notePictureCopyIntoShown()
+{
+    if (m_paceSetting.every <= 1 || m_paceSetting.sign != ps2pace::Sign::Copy) return;
+    m_paceCopyCount.picture(m_vsyncTick);
+    latchPicturePace(m_paceHold.copied(m_vsyncTick));
+}
+
+void EeScheduler::latchPicturePace(uint64_t until)
+{
+    if (until <= m_vsyncTick) return;
+    const GuestThread *owner = currentThread();
+    m_pendingPaceThreadId = owner && owner->id > 0 && owner->invocations.empty() &&
+                            !m_insideInterrupt && !m_syncInterruptDepth ? owner->id : -1;
+    m_pendingPaceUntil = until;
+    // Let generated code unwind at its next normal checkpoint; never throw from a device write.
+    m_checkpointPending.store(true, std::memory_order_release);
+}
+
+void EeScheduler::applyPicturePace(GuestThread &running)
+{
+    if (m_pendingPaceUntil <= m_vsyncTick)
+    {
+        m_pendingPaceUntil = 0;
+        return;
+    }
+    if (!running.invocations.empty() || running.id <= 0 ||
+        (m_pendingPaceThreadId != -1 && m_pendingPaceThreadId != running.id))
+        return;
+    const uint64_t until = m_pendingPaceUntil;
+    m_pendingPaceUntil = 0;
+    ++m_paceHoldCount;
+    // EeVSyncWait.afterTick is exclusive. Resume on the target VBlank.
+    blockCurrent(EeWaitState{EeWaitReason::Pace, EeVSyncWait{until - 1}});
+}
+
+ps2pace::Count EeScheduler::picturePaceCounters() const
+{
+    auto result = m_paceSetting.sign == ps2pace::Sign::Copy ? m_paceCopyCount : m_paceFlipCount;
+    result.refreshes = m_vsyncTick;
+    result.holds = m_paceHoldCount;
+    return result;
 }
 
 void EeScheduler::run()
@@ -784,6 +891,8 @@ void EeScheduler::run()
             ++g_dodDispatch.runPc[context.pc];
         }
 
+        const int runningId = running->id;
+        const uint64_t startExecGeneration = m_execGeneration;
         try
         {
             if (auto *perf = dodWaitPerf(this)) perf->resume(*running);
@@ -791,6 +900,8 @@ void EeScheduler::run()
             m_guestExecuting.store(true, std::memory_order_release);
             g_ps2GuestUnwinding = false;
             dodVu0Load(context);
+            if (m_pendingPaceUntil)
+                applyPicturePace(*running);
             g_dodCurrentThreadId = running->invocations.empty() ? running->id : 1000 + running->id;
             function(m_rdram, &context, &m_runtime);
             if (dodDispatchStatsOn())
@@ -834,7 +945,13 @@ void EeScheduler::run()
         }
         catch (const EeDispatcherTransfer &)
         {
-            dodVu0Save(context);
+            if (m_execGeneration == startExecGeneration)
+            {
+                if (GuestThread *stillAlive = thread(runningId))
+                {
+                    dodVu0Save(stillAlive->activeContext());
+                }
+            }
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -1407,7 +1524,8 @@ int EeScheduler::releaseWait(int id, bool interruptSafe)
     {
         return KE_UNKNOWN_THID;
     }
-    if (target->status != EeThreadStatus::Waiting && target->status != EeThreadStatus::WaitingSuspended)
+    if (target->wait.reason == EeWaitReason::Pace ||
+        (target->status != EeThreadStatus::Waiting && target->status != EeThreadStatus::WaitingSuspended))
     {
         return KE_NOT_WAIT;
     }
@@ -2137,7 +2255,7 @@ void EeScheduler::completeVSync(uint64_t tick)
     for (const auto &[id, candidate] : m_threads)
     {
         if ((candidate.status == EeThreadStatus::Waiting || candidate.status == EeThreadStatus::WaitingSuspended) &&
-            candidate.wait.reason == EeWaitReason::VSync &&
+            (candidate.wait.reason == EeWaitReason::VSync || candidate.wait.reason == EeWaitReason::Pace) &&
             std::get<EeVSyncWait>(candidate.wait.payload).afterTick < tick)
         {
             completed.push_back(id);
@@ -2445,6 +2563,8 @@ void EeScheduler::makeRunning(GuestThread &item)
 
 void EeScheduler::makeDormant(GuestThread &item)
 {
+    if (m_pendingPaceThreadId == item.id)
+        m_pendingPaceUntil = 0;
     if (auto *perf = dodWaitPerf(this)) perf->abandon(item.id);
     removeReady(item);
     removeFromWaitObject(item);
@@ -2502,8 +2622,10 @@ void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)
 {
     if (auto *perf = dodWaitPerf(this)) perf->release(item.id, result);
     auto completion = std::move(item.wait.completion);
+    // Pace stops guest execution between instructions, with no syscall result to deliver.
+    if (item.wait.reason != EeWaitReason::Pace)
+        setReturnS32(&item.activeContext(), result);
     item.wait = {};
-    setReturnS32(&item.activeContext(), result);
     item.resumeCompletion = std::move(completion);
     if (item.suspendCount != 0)
     {
@@ -2754,6 +2876,12 @@ void EeScheduler::processEvent(const EeEvent &event)
     case EeEventType::VBlankStart:
         if (auto *perf = dodWaitPerf(this)) perf->report();
         ++m_vsyncTick;
+        m_runtime.tickMemoryCardFlush();
+        if (m_ipuWorkThisRefresh)
+        {
+            m_paceHold.decoder(m_vsyncTick);
+            m_ipuWorkThisRefresh = false;
+        }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {

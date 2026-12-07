@@ -1,0 +1,3820 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index 88be059..82ab990 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -7,0 +8,6 @@ add_library(ps2_iop STATIC
++    src/disc/ps2_disc_image.cpp
++    src/disc/chd_reader.cpp
++    src/disc/chd_inflate.cpp
++    src/disc/chd_codecs.cpp
++    src/disc/chd_flac.cpp
++    src/disc/chd_zstd.cpp
+@@ -44,0 +51,4 @@ target_include_directories(ps2_iop
++if(NOT WIN32)
++    target_compile_definitions(ps2_iop PRIVATE _FILE_OFFSET_BITS=64)
++endif()
++
+diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+index 523611c..d72d449 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h
+@@ -7,0 +8 @@
++#include <memory>
+@@ -55,0 +57,2 @@ namespace ps2x::iop
++    class Ps2DiscImage;
++
+@@ -104,0 +108 @@ namespace ps2x::iop
++        virtual std::shared_ptr<Ps2DiscImage> sharedDiscImage() const { return nullptr; }
+diff --git a/ps2xIOP/include/ps2x/iop/ps2_disc_image.h b/ps2xIOP/include/ps2x/iop/ps2_disc_image.h
+new file mode 100644
+index 0000000..83a4eef
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/iop/ps2_disc_image.h
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++
++namespace ps2x::iop
++{
++    enum class DiscMediaType : uint32_t { Unknown = 0, Ps2Cd = 0x12u, Ps2Dvd = 0x14u };
++    enum class DiscContainerFormat : uint32_t { None = 0, Iso2048, Bin2352, CueBin, Cso, Chd };
++
++    struct DiscFileEntry
++    {
++        uint32_t lbn = 0;
++        uint32_t size = 0;
++        bool isDirectory = false;
++    };
++
++    struct DiscCacheStats
++    {
++        uint64_t hits = 0;
++        uint64_t misses = 0;
++        uint64_t evictions = 0;
++        size_t cachedBytes = 0;
++        size_t cachedEntries = 0;
++    };
++
++    class Ps2DiscImage
++    {
++    public:
++        static constexpr uint32_t kSectorSize = 2048u;
++        static constexpr size_t kDefaultCacheBudgetBytes = 8u * 1024u * 1024u;
++
++        Ps2DiscImage();
++        ~Ps2DiscImage();
++        Ps2DiscImage(const Ps2DiscImage &) = delete;
++        Ps2DiscImage &operator=(const Ps2DiscImage &) = delete;
++
++        bool open(const std::filesystem::path &path, size_t cacheBudgetBytes = kDefaultCacheBudgetBytes,
++                  std::string *errorOut = nullptr);
++        void close();
++        bool isOpen() const;
++        // The reference is valid until the next open/close. Synchronize its use across media changes.
++        const std::filesystem::path &path() const;
++        DiscContainerFormat format() const;
++        DiscMediaType mediaType() const;
++        uint64_t sectorCount() const;
++        uint32_t layer1Start() const;
++        size_t fileCount() const;
++        DiscCacheStats cacheStats() const;
++        bool readSectors(uint32_t lbn, uint32_t count, uint8_t *dst) const;
++        bool findFile(std::string_view guestPath, DiscFileEntry &out, int layer = 0) const;
++
++    private:
++        struct Impl;
++        mutable std::mutex mutex_;
++        std::unique_ptr<Impl> image_;
++    };
++}
+diff --git a/ps2xIOP/src/disc/chd_codecs.cpp b/ps2xIOP/src/disc/chd_codecs.cpp
+new file mode 100644
+index 0000000..aed3cd7
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_codecs.cpp
+@@ -0,0 +1,451 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT). See THIRD_PARTY.md.
++// Deflate, LZMA, CHD's Huffman code and SHA-1 for chdunpack. Written for this project from the public descriptions:
++//   deflate: RFC 1951 (runtime/src/inflate.cpp); LZMA: Igor Pavlov's lzma-specification (public domain); SHA-1: FIPS 180-4;
++//   the CHD Huffman code: the CHD v5 format as MAME's chd.h and codecs describe it (libchdr, BSD-3-Clause, was read to learn
++//   it; nothing is copied). The same rules as scripts/chd.py, which is the reference.
++#include "chd_codecs.h"
++
++#include "chd_inflate.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace ps2x::iop::chd_detail {
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Deflate: the shared decoder (runtime/src/inflate.cpp, which the runner uses for packed games too), its errors as ChdError.
++// ---------------------------------------------------------------------------------------------------------------------
++size_t inflate_raw(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
++    size_t got = 0;
++    const char *why = nullptr;
++    if (!inflate_raw(in, n, out, cap, &got, &why)) {
++        if (std::strcmp(why, "deflate data is longer than its block") == 0) throw ChdError("a hunk came out with the wrong size");
++        throw ChdError(why);
++    }
++    return got;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// LZMA (raw stream, lc=3 lp=0 pb=2). The dictionary is the output itself: a hunk is decoded in one piece.
++// ---------------------------------------------------------------------------------------------------------------------
++namespace {
++
++struct LzmaLen {
++    uint16_t choice, choice2, low[16][8], mid[16][8], high[256];
++};
++
++struct LzmaProbs {
++    uint16_t is_match[12 << 4], is_rep[12], is_rep_g0[12], is_rep_g1[12], is_rep_g2[12], is_rep0_long[12 << 4];
++    uint16_t pos_slot[4][64], pos_special[115], align[16];
++    LzmaLen len, rep_len;
++    uint16_t lit[0x300 << 3];
++};
++
++struct Rc {
++    const uint8_t *p, *end;
++    uint32_t range = 0xFFFFFFFFu, code = 0;
++    size_t over = 0;  // bytes asked for beyond the end
++    inline uint8_t next() {
++        if (p < end) return *p++;
++        ++over;
++        return 0;
++    }
++    inline void norm() {
++        if (range < (1u << 24)) {
++            range <<= 8;
++            code = (code << 8) | next();
++        }
++    }
++    inline uint32_t bit(uint16_t &prob) {
++        norm();
++        const uint32_t bound = (range >> 11) * prob;
++        if (code < bound) {
++            range = bound;
++            prob = (uint16_t)(prob + ((2048 - prob) >> 5));
++            return 0;
++        }
++        range -= bound;
++        code -= bound;
++        prob = (uint16_t)(prob - (prob >> 5));
++        return 1;
++    }
++    uint32_t direct(int n) {
++        uint32_t res = 0;
++        while (n--) {
++            norm();
++            range >>= 1;
++            code -= range;
++            const uint32_t t = 0u - (code >> 31);
++            code += range & t;
++            res = (res << 1) + (t + 1);
++        }
++        return res;
++    }
++    uint32_t tree(uint16_t *probs, int nbits) {
++        uint32_t m = 1;
++        for (int i = 0; i < nbits; ++i) m = (m << 1) + bit(probs[m]);
++        return m - (1u << nbits);
++    }
++    uint32_t tree_rev(uint16_t *probs, int nbits) {
++        uint32_t m = 1, sym = 0;
++        for (int i = 0; i < nbits; ++i) {
++            const uint32_t b = bit(probs[m]);
++            m = (m << 1) + b;
++            sym |= b << i;
++        }
++        return sym;
++    }
++    uint32_t length(LzmaLen &l, uint32_t pos_state) {
++        if (!bit(l.choice)) return tree(l.low[pos_state], 3);
++        if (!bit(l.choice2)) return 8 + tree(l.mid[pos_state], 3);
++        return 16 + tree(l.high, 8);
++    }
++};
++
++}  // namespace
++
++size_t lzma_raw(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
++    constexpr int lc = 3, lp = 0, pb = 2;
++    if (n < 5 || in[0] != 0) throw ChdError("bad LZMA data");
++    thread_local LzmaProbs P;
++    {
++        uint16_t *q = reinterpret_cast<uint16_t *>(&P);
++        for (size_t i = 0; i < sizeof(P) / sizeof(uint16_t); ++i) q[i] = 1024;
++    }
++    Rc rc{in + 5, in + n};
++    rc.code = ((uint32_t)in[1] << 24) | ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 8) | in[4];
++    uint32_t state = 0, rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
++    size_t pos = 0;
++    while (pos < cap) {
++        const uint32_t pos_state = (uint32_t)pos & ((1u << pb) - 1);
++        if (!rc.bit(P.is_match[(state << 4) | pos_state])) {
++            const uint32_t prev = pos ? out[pos - 1] : 0;
++            uint16_t *probs = P.lit + 0x300 * ((((uint32_t)pos & ((1u << lp) - 1)) << lc) + (prev >> (8 - lc)));
++            uint32_t symbol = 1;
++            if (state >= 7) {
++                if (rep0 >= pos) throw ChdError("bad LZMA data");
++                uint32_t match_byte = out[pos - rep0 - 1];
++                do {
++                    const uint32_t match_bit = (match_byte >> 7) & 1;
++                    match_byte <<= 1;
++                    const uint32_t b = rc.bit(probs[((1 + match_bit) << 8) + symbol]);
++                    symbol = (symbol << 1) | b;
++                    if (match_bit != b) break;
++                } while (symbol < 0x100);
++            }
++            while (symbol < 0x100) symbol = (symbol << 1) | rc.bit(probs[symbol]);
++            out[pos++] = (uint8_t)symbol;
++            state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
++            continue;
++        }
++        uint32_t len;
++        if (rc.bit(P.is_rep[state])) {
++            if (pos == 0) throw ChdError("bad LZMA data");
++            if (!rc.bit(P.is_rep_g0[state])) {
++                if (!rc.bit(P.is_rep0_long[(state << 4) | pos_state])) {
++                    if (rep0 >= pos) throw ChdError("bad LZMA data");
++                    state = state < 7 ? 9 : 11;
++                    out[pos] = out[pos - rep0 - 1];
++                    ++pos;
++                    continue;
++                }
++            } else {
++                uint32_t dist;
++                if (!rc.bit(P.is_rep_g1[state])) {
++                    dist = rep1;
++                } else {
++                    if (!rc.bit(P.is_rep_g2[state])) {
++                        dist = rep2;
++                    } else {
++                        dist = rep3;
++                        rep3 = rep2;
++                    }
++                    rep2 = rep1;
++                }
++                rep1 = rep0;
++                rep0 = dist;
++            }
++            len = rc.length(P.rep_len, pos_state);
++            state = state < 7 ? 8 : 11;
++        } else {
++            rep3 = rep2;
++            rep2 = rep1;
++            rep1 = rep0;
++            len = rc.length(P.len, pos_state);
++            state = state < 7 ? 7 : 10;
++            const uint32_t len_state = len < 4 ? len : 3;
++            const uint32_t slot = rc.tree(P.pos_slot[len_state], 6);
++            if (slot < 4) {
++                rep0 = slot;
++            } else {
++                const int num_direct = (int)(slot >> 1) - 1;
++                uint32_t dist = (2 | (slot & 1)) << num_direct;
++                if (slot < 14) {
++                    dist += rc.tree_rev(P.pos_special + dist - slot, num_direct);
++                } else {
++                    dist += rc.direct(num_direct - 4) << 4;
++                    dist += rc.tree_rev(P.align, 4);
++                }
++                rep0 = dist;
++            }
++            if (rep0 == 0xFFFFFFFFu) break;  // end marker
++        }
++        len += 2;
++        if (rep0 >= pos) throw ChdError("bad LZMA data");
++        if (len > cap - pos) throw ChdError("a hunk came out with the wrong size");
++        const size_t d = (size_t)rep0 + 1;
++        if (d >= len) {
++            std::memcpy(out + pos, out + pos - d, len);
++            pos += len;
++        } else {
++            for (uint32_t i = 0; i < len; ++i, ++pos) out[pos] = out[pos - d];
++        }
++    }
++    if (rc.over) throw ChdError("LZMA data ends too early");
++    return pos;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// CHD Huffman
++// ---------------------------------------------------------------------------------------------------------------------
++uint32_t BitsMsb::peek(int bits) const {
++    const size_t byte = pos >> 3;
++    const int off = (int)(pos & 7);
++    uint64_t v = 0;
++    for (size_t i = 0; i < 5; ++i) v = (v << 8) | (byte + i < n_ ? p_[byte + i] : 0);
++    return (uint32_t)((v >> (40 - off - bits)) & ((1ull << bits) - 1));
++}
++
++HuffTree::HuffTree(int numcodes, int maxbits) : lengths((size_t)numcodes, 0), numcodes_(numcodes), maxbits_(maxbits) {}
++
++void HuffTree::assign() {
++    uint64_t hist[33] = {};
++    for (uint8_t l : lengths) {
++        if (l > maxbits_) throw ChdError("Huffman code too long");
++        ++hist[l];
++    }
++    uint64_t start = 0;
++    for (int l = 32; l >= 1; --l) {
++        const uint64_t nxt = (start + hist[l]) >> 1;
++        hist[l] = start;
++        start = nxt;
++    }
++    uint64_t first[33];
++    std::memcpy(first, hist, sizeof first);
++    look_ = std::min(maxbits_, 10);
++    table_.assign((size_t)1 << look_, 0);
++    std::vector<uint32_t> per_len_count(33, 0);
++    for (size_t sym = 0; sym < lengths.size(); ++sym) {
++        const int l = lengths[sym];
++        if (!l) continue;
++        const uint64_t code = hist[l]++;
++        if (code >= (uint64_t{1} << l)) throw ChdError("invalid CHD Huffman tree");
++        if (l <= look_) {
++            const int shift = look_ - l;
++            const uint64_t lo = code << shift;
++            const uint64_t hi = std::min<uint64_t>(lo + ((uint64_t)1 << shift), table_.size());
++            for (uint64_t j = lo; j < hi; ++j) table_[j] = (uint16_t)((sym << 5) | (size_t)l);
++        } else {
++            ++per_len_count[l];
++        }
++    }
++    slow_syms_.clear();
++    for (int l = look_ + 1; l <= maxbits_; ++l) {
++        slow_first_[l] = (uint32_t)first[l];
++        slow_count_[l] = per_len_count[l];
++        slow_off_[l] = (uint32_t)slow_syms_.size();
++        for (size_t sym = 0; sym < lengths.size(); ++sym)
++            if (lengths[sym] == l) slow_syms_.push_back((uint16_t)sym);
++    }
++}
++
++void HuffTree::import_rle(BitsMsb &bits) {
++    const int numbits = maxbits_ >= 16 ? 5 : maxbits_ >= 8 ? 4 : 3;
++    int cur = 0;
++    while (cur < numcodes_) {
++        int nb = (int)bits.read(numbits);
++        if (nb != 1) {
++            lengths[(size_t)cur++] = (uint8_t)nb;
++        } else {
++            nb = (int)bits.read(numbits);
++            if (nb == 1) {
++                lengths[(size_t)cur++] = 1;
++            } else {
++                const int rep = (int)bits.read(numbits) + 3;
++                if (cur + rep > numcodes_) throw ChdError("bad Huffman run in the hunk map");
++                for (int i = 0; i < rep; ++i) lengths[(size_t)cur++] = (uint8_t)nb;
++            }
++        }
++    }
++    assign();
++}
++
++void HuffTree::import_huffman(BitsMsb &bits) {
++    HuffTree small(24, 6);
++    small.lengths[0] = (uint8_t)bits.read(3);
++    const int start = (int)bits.read(3) + 1;
++    int count = 0;
++    for (int i = 1; i < 24; ++i) {
++        if (i < start || count == 7) {
++            small.lengths[(size_t)i] = 0;
++        } else {
++            count = (int)bits.read(3);
++            small.lengths[(size_t)i] = count == 7 ? 0 : (uint8_t)count;
++        }
++    }
++    small.assign();
++    int rlefull = 0;
++    for (int t = numcodes_ - 9; t; t >>= 1) ++rlefull;
++    int cur = 0, last = 0;
++    while (cur < numcodes_) {
++        const int value = small.decode(bits);
++        if (value) {
++            last = value - 1;
++            lengths[(size_t)cur++] = (uint8_t)last;
++        } else {
++            int c = (int)bits.read(3) + 2;
++            if (c == 9) c += (int)bits.read(rlefull);
++            while (c && cur < numcodes_) {
++                lengths[(size_t)cur++] = (uint8_t)last;
++                --c;
++            }
++        }
++    }
++    assign();
++}
++
++int HuffTree::decode(BitsMsb &bits) const {
++    const uint16_t e = table_[bits.peek(look_)];
++    if (e) {
++        bits.pos += e & 31;
++        return e >> 5;
++    }
++    const uint32_t w = bits.peek(maxbits_);
++    for (int l = look_ + 1; l <= maxbits_; ++l) {
++        const uint32_t c = w >> (maxbits_ - l);
++        if (slow_count_[l] && c >= slow_first_[l] && c < slow_first_[l] + slow_count_[l]) {
++            bits.pos += (size_t)l;
++            return slow_syms_[slow_off_[l] + (c - slow_first_[l])];
++        }
++    }
++    throw ChdError("bad Huffman code");
++}
++
++void HuffTree::decode_bytes(const uint8_t *in, size_t n, size_t bitpos, uint8_t *out, size_t size) const {
++    size_t bi = bitpos >> 3;
++    const int off = (int)(bitpos & 7);
++    auto byte = [&](size_t i) -> uint64_t { return i < n ? in[i] : 0; };
++    int cnt = 8 - off;
++    uint64_t acc = (byte(bi) & (0xFFu >> off)) << (64 - cnt);
++    ++bi;
++    for (size_t i = 0; i < size; ++i) {
++        while (cnt <= 56) {
++            acc |= byte(bi++) << (56 - cnt);
++            cnt += 8;
++        }
++        const uint16_t e = table_[acc >> (64 - look_)];
++        int len, sym;
++        if (e) {
++            len = e & 31;
++            sym = e >> 5;
++        } else {
++            const uint32_t w = (uint32_t)(acc >> (64 - maxbits_));
++            len = 0;
++            sym = 0;
++            for (int l = look_ + 1; l <= maxbits_; ++l) {
++                const uint32_t c = w >> (maxbits_ - l);
++                if (slow_count_[l] && c >= slow_first_[l] && c < slow_first_[l] + slow_count_[l]) {
++                    len = l;
++                    sym = slow_syms_[slow_off_[l] + (c - slow_first_[l])];
++                    break;
++                }
++            }
++            if (!len) throw ChdError("bad Huffman code");
++        }
++        acc <<= len;
++        cnt -= len;
++        out[i] = (uint8_t)sym;
++    }
++    if (bi * 8 - (size_t)cnt > n * 8) throw ChdError("Huffman data ends too early");
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// SHA-1
++// ---------------------------------------------------------------------------------------------------------------------
++Sha1::Sha1() : h_{0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u} {}
++
++static inline uint32_t rol(uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
++
++void Sha1::block(const uint8_t *p) {
++    uint32_t w[80];
++    for (int i = 0; i < 16; ++i) w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) | ((uint32_t)p[4 * i + 2] << 8) | p[4 * i + 3];
++    for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
++    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4];
++    for (int i = 0; i < 80; ++i) {
++        uint32_t f, k;
++        if (i < 20) {
++            f = (b & c) | (~b & d);
++            k = 0x5A827999u;
++        } else if (i < 40) {
++            f = b ^ c ^ d;
++            k = 0x6ED9EBA1u;
++        } else if (i < 60) {
++            f = (b & c) | (b & d) | (c & d);
++            k = 0x8F1BBCDCu;
++        } else {
++            f = b ^ c ^ d;
++            k = 0xCA62C1D6u;
++        }
++        const uint32_t t = rol(a, 5) + f + e + k + w[i];
++        e = d;
++        d = c;
++        c = rol(b, 30);
++        b = a;
++        a = t;
++    }
++    h_[0] += a;
++    h_[1] += b;
++    h_[2] += c;
++    h_[3] += d;
++    h_[4] += e;
++}
++
++void Sha1::update(const uint8_t *data, size_t n) {
++    total_ += n;
++    if (fill_) {
++        const size_t take = std::min(n, 64 - fill_);
++        std::memcpy(buf_ + fill_, data, take);
++        fill_ += take;
++        data += take;
++        n -= take;
++        if (fill_ == 64) {
++            block(buf_);
++            fill_ = 0;
++        }
++    }
++    while (n >= 64) {
++        block(data);
++        data += 64;
++        n -= 64;
++    }
++    if (n) {
++        std::memcpy(buf_, data, n);
++        fill_ = n;
++    }
++}
++
++void Sha1::finish(uint8_t digest[20]) {
++    const uint64_t bits = total_ * 8;
++    uint8_t pad[72] = {0x80};
++    const size_t padlen = (fill_ < 56 ? 56 : 120) - fill_;
++    for (int i = 0; i < 8; ++i) pad[padlen + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
++    update(pad, padlen + 8);
++    for (int i = 0; i < 5; ++i) {
++        digest[4 * i] = (uint8_t)(h_[i] >> 24);
++        digest[4 * i + 1] = (uint8_t)(h_[i] >> 16);
++        digest[4 * i + 2] = (uint8_t)(h_[i] >> 8);
++        digest[4 * i + 3] = (uint8_t)h_[i];
++    }
++}
++
++} // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/chd_codecs.h b/ps2xIOP/src/disc/chd_codecs.h
+new file mode 100644
+index 0000000..9ba5abb
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_codecs.h
+@@ -0,0 +1,84 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT). See THIRD_PARTY.md.
++// The decoders of chdunpack: every compression `chdman` writes for a disc, written for this project (nothing is copied).
++// Each decoder gets the compressed bytes (in, n) and writes into out (capacity cap); it returns how many bytes it produced and throws
++// ChdError for data that is damaged. None of them reads outside (in, n): a read past the end gives zero bits and is reported as an error.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace ps2x::iop::chd_detail {
++
++struct ChdError : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++
++// Raw deflate (RFC 1951), the "zlib" codec. Follows the same layout as Mark Adler's public description in RFC 1951; own code.
++size_t inflate_raw(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
++
++// LZMA without a header (the "lzma" codec): lc=3, lp=0, pb=2 as chdman writes it; decodes until `cap` bytes are out.
++// Follows Igor Pavlov's public LZMA specification (lzma-specification.txt, public domain); own code.
++size_t lzma_raw(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
++
++// Zstandard (RFC 8878), one or more frames, the "zstd" codec.
++size_t zstd_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
++
++// FLAC frames (RFC 9639) without the file header: 16-bit stereo; writes `samples` samples per channel as interleaved 16-bit values
++// in the byte order asked for. Returns the bytes written (samples * 4).
++size_t flac_decode(const uint8_t *in, size_t n, size_t samples, bool big_endian, uint8_t *out, size_t cap, size_t *consumed = nullptr);
++
++// CHD's own Huffman code (map and the "huff" codec): canonical codes, most significant bit first.
++class BitsMsb {
++public:
++    BitsMsb(const uint8_t *p, size_t n) : p_(p), n_(n) {}
++    uint32_t peek(int bits) const;  // up to 32 bits; zeros past the end
++    uint32_t read(int bits) {
++        const uint32_t v = peek(bits);
++        pos += (size_t)bits;
++        return v;
++    }
++    bool overflow() const { return pos > n_ * 8; }
++    size_t pos = 0;  // bit position
++
++private:
++    const uint8_t *p_;
++    size_t n_;
++};
++
++class HuffTree {
++public:
++    HuffTree(int numcodes, int maxbits);
++    void import_rle(BitsMsb &bits);      // the hunk map's tree
++    void import_huffman(BitsMsb &bits);  // the "huff" codec's tree
++    int decode(BitsMsb &bits) const;
++    // The "huff" codec: size symbols starting at bit position bitpos of (in, n).
++    void decode_bytes(const uint8_t *in, size_t n, size_t bitpos, uint8_t *out, size_t size) const;
++    std::vector<uint8_t> lengths;
++
++private:
++    void assign();
++    int numcodes_, maxbits_, look_ = 0;
++    std::vector<uint16_t> table_;      // (symbol << 5) | length for codes of at most look_ bits, 0 for the rest
++    std::vector<uint16_t> slow_syms_;  // symbols of the longer codes ordered by (length, symbol)
++    uint32_t slow_first_[33] = {}, slow_count_[33] = {}, slow_off_[33] = {};
++};
++
++// SHA-1, to check the data against the checksum the CHD file carries.
++class Sha1 {
++public:
++    Sha1();
++    void update(const uint8_t *data, size_t n);
++    void finish(uint8_t digest[20]);
++
++private:
++    void block(const uint8_t *p);
++    uint32_t h_[5];
++    uint8_t buf_[64];
++    size_t fill_ = 0;
++    uint64_t total_ = 0;
++};
++
++} // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/chd_flac.cpp b/ps2xIOP/src/disc/chd_flac.cpp
+new file mode 100644
+index 0000000..f1877aa
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_flac.cpp
+@@ -0,0 +1,227 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT). See THIRD_PARTY.md.
++// FLAC frames (RFC 9639) without the file header, as the "flac" and "cdfl" codecs of CHD store them. A port of flac_decode()
++// of scripts/chd.py; 16-bit stereo, which is what chdman always writes. CRCs are not checked (the CHD carries its own checksum).
++#include <algorithm>
++#include <bit>
++#include <cstring>
++
++#include "chd_codecs.h"
++
++namespace ps2x::iop::chd_detail {
++
++namespace {
++
++struct Rd {
++    const uint8_t *p;
++    size_t total;  // bits
++    size_t pos = 0;
++    Rd(const uint8_t *p_, size_t n) : p(p_), total(n * 8) {}
++    [[noreturn]] static void fail() { throw ChdError("FLAC data ends too early"); }
++    uint32_t read(int n) {  // n <= 32
++        if (n == 0) return 0;
++        if (pos + (size_t)n > total) fail();
++        const size_t byte = pos >> 3;
++        const int off = (int)(pos & 7);
++        const int need = (off + n + 7) >> 3;
++        uint64_t v = 0;
++        for (int i = 0; i < need; ++i) v = (v << 8) | p[byte + (size_t)i];
++        v >>= (need * 8 - off - n);
++        pos += (size_t)n;
++        return (uint32_t)(v & ((1ull << n) - 1));
++    }
++    int32_t read_signed(int n) {
++        const uint32_t v = read(n);
++        return (v >> (n - 1)) ? (int32_t)((int64_t)v - ((int64_t)1 << n)) : (int32_t)v;
++    }
++    uint32_t unary() {
++        uint32_t q = 0;
++        for (;;) {
++            if (pos >= total) fail();
++            const int off = (int)(pos & 7);
++            const uint32_t b = p[pos >> 3] & (0xFFu >> off);
++            if (b) {
++                const int lz = std::countl_zero(b) - 24;
++                q += (uint32_t)(lz - off);
++                pos += (size_t)(lz - off) + 1;
++                return q;
++            }
++            q += (uint32_t)(8 - off);
++            pos += (size_t)(8 - off);
++        }
++    }
++};
++
++const int kBlock[16] = {0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
++
++void residual(Rd &r, int *out, int blocksize, int order) {
++    const int method = (int)r.read(2);
++    if (method > 1) throw ChdError("bad FLAC residual coding");
++    const int pbits = method == 0 ? 4 : 5;
++    const uint32_t esc = (1u << pbits) - 1;
++    const int porder = (int)r.read(4);
++    const int parts = 1 << porder;
++    int at = 0;
++    for (int p = 0; p < parts; ++p) {
++        const int n = (blocksize >> porder) - (p == 0 ? order : 0);
++        if (n < 0) throw ChdError("bad FLAC residual coding");
++        const uint32_t k = r.read(pbits);
++        if (k == esc) {
++            const int raw = (int)r.read(5);
++            for (int i = 0; i < n; ++i) out[at++] = raw ? r.read_signed(raw) : 0;
++        } else {
++            for (int i = 0; i < n; ++i) {
++                const uint32_t q = r.unary();
++                const uint32_t v = (q << k) | (k ? r.read((int)k) : 0);
++                out[at++] = (int32_t)(v >> 1) ^ -(int32_t)(v & 1);
++            }
++        }
++    }
++}
++
++void subframe(Rd &r, int32_t *s, int blocksize, int bps, std::vector<int> &res) {
++    if (r.read(1)) throw ChdError("bad FLAC subframe");
++    const int kind = (int)r.read(6);
++    int wasted = 0;
++    if (r.read(1)) {
++        wasted = 1;
++        while (!r.read(1)) ++wasted;
++    }
++    const int b = bps - wasted;
++    if (b < 1 || b > 32) throw ChdError("bad FLAC subframe");
++    if (kind == 0) {
++        const int32_t v = r.read_signed(b);
++        for (int i = 0; i < blocksize; ++i) s[i] = v;
++    } else if (kind == 1) {
++        for (int i = 0; i < blocksize; ++i) s[i] = r.read_signed(b);
++    } else if (kind >= 8 && kind <= 12) {
++        const int order = kind - 8;
++        if (order > blocksize) throw ChdError("bad FLAC subframe");
++        for (int i = 0; i < order; ++i) s[i] = r.read_signed(b);
++        res.resize((size_t)blocksize);
++        residual(r, res.data(), blocksize, order);
++        for (int i = order; i < blocksize; ++i) {
++            const int64_t x = res[(size_t)(i - order)];
++            int64_t pred = 0;
++            if (order == 1) pred = s[i - 1];
++            else if (order == 2) pred = 2 * (int64_t)s[i - 1] - s[i - 2];
++            else if (order == 3) pred = 3 * (int64_t)s[i - 1] - 3 * (int64_t)s[i - 2] + s[i - 3];
++            else if (order == 4) pred = 4 * (int64_t)s[i - 1] - 6 * (int64_t)s[i - 2] + 4 * (int64_t)s[i - 3] - s[i - 4];
++            s[i] = (int32_t)(pred + x);
++        }
++    } else if (kind >= 32) {
++        const int order = kind - 31;
++        if (order > blocksize) throw ChdError("bad FLAC subframe");
++        for (int i = 0; i < order; ++i) s[i] = r.read_signed(b);
++        const int prec = (int)r.read(4) + 1;
++        if (prec == 16) throw ChdError("bad FLAC predictor precision");
++        const int shift = r.read_signed(5);
++        int32_t coefs[32];
++        for (int i = 0; i < order; ++i) coefs[i] = r.read_signed(prec);
++        res.resize((size_t)blocksize);
++        residual(r, res.data(), blocksize, order);
++        for (int i = order; i < blocksize; ++i) {
++            int64_t acc = 0;
++            for (int j = 0; j < order; ++j) acc += (int64_t)coefs[j] * s[i - 1 - j];
++            const int64_t v = shift >= 0 ? (acc >> shift) : (int64_t)((uint64_t)acc << -shift);
++            s[i] = (int32_t)(v + res[(size_t)(i - order)]);
++        }
++    } else {
++        throw ChdError("bad FLAC subframe type");
++    }
++    if (wasted)
++        for (int i = 0; i < blocksize; ++i) s[i] = (int32_t)((uint32_t)s[i] << wasted);
++}
++
++}  // namespace
++
++size_t flac_decode(const uint8_t *in, size_t n, size_t samples, bool big_endian, uint8_t *out, size_t cap, size_t *consumed) {
++    if (samples > cap / 4) throw ChdError("a hunk came out with the wrong size");
++    Rd r(in, n);
++    thread_local std::vector<int32_t> ch[2];
++    thread_local std::vector<int> res;
++    size_t done = 0;
++    while (done < samples) {
++        r.pos = (r.pos + 7) & ~(size_t)7;
++        if (r.read(14) != 0x3FFE) throw ChdError("FLAC frame sync not found");
++        r.read(1);
++        r.read(1);
++        const int bs_code = (int)r.read(4);
++        const int sr_code = (int)r.read(4);
++        const int ch_code = (int)r.read(4);
++        const int ss_code = (int)r.read(3);
++        r.read(1);
++        const uint32_t first = r.read(8);
++        const int extra = first < 0x80 ? 0 : first < 0xE0 ? 1 : first < 0xF0 ? 2 : first < 0xF8 ? 3 : first < 0xFC ? 4 : first < 0xFE ? 5 : 6;
++        for (int i = 0; i < extra; ++i) r.read(8);
++        int blocksize;
++        if (bs_code == 6) blocksize = (int)r.read(8) + 1;
++        else if (bs_code == 7) blocksize = (int)r.read(16) + 1;
++        else if (kBlock[bs_code]) blocksize = kBlock[bs_code];
++        else throw ChdError("FLAC block size code not supported");
++        if (sr_code == 12) r.read(8);
++        else if (sr_code == 13 || sr_code == 14) r.read(16);
++        r.read(8);  // CRC-8 of the header
++        int bps;
++        switch (ss_code) {
++            case 0: case 4: bps = 16; break;
++            case 1: bps = 8; break;
++            case 2: bps = 12; break;
++            case 5: bps = 20; break;
++            case 6: bps = 24; break;
++            default: throw ChdError("FLAC sample size not supported");
++        }
++        int nch, mode;
++        if (ch_code < 8) {
++            nch = ch_code + 1;
++            mode = 0;
++        } else if (ch_code <= 10) {
++            nch = 2;
++            mode = ch_code - 7;  // 1 left/side, 2 right/side, 3 mid/side
++        } else {
++            throw ChdError("FLAC channel layout not supported");
++        }
++        if (nch != 2) throw ChdError("FLAC stream has the wrong number of channels");
++        for (int c = 0; c < 2; ++c) {
++            int b = bps;
++            if ((mode == 1 && c == 1) || (mode == 2 && c == 0) || (mode == 3 && c == 1)) ++b;
++            ch[c].resize((size_t)blocksize);
++            subframe(r, ch[c].data(), blocksize, b, res);
++        }
++        int32_t *a = ch[0].data(), *bch = ch[1].data();
++        if (mode == 1) {
++            for (int i = 0; i < blocksize; ++i) bch[i] = a[i] - bch[i];
++        } else if (mode == 2) {
++            for (int i = 0; i < blocksize; ++i) a[i] = a[i] + bch[i];
++        } else if (mode == 3) {
++            for (int i = 0; i < blocksize; ++i) {
++                const int32_t mm = (int32_t)(((uint32_t)a[i] << 1) | ((uint32_t)bch[i] & 1u));
++                const int32_t ss = bch[i];
++                a[i] = (mm + ss) >> 1;
++                bch[i] = (mm - ss) >> 1;
++            }
++        }
++        r.pos = (r.pos + 7) & ~(size_t)7;
++        r.read(16);  // CRC-16
++        const size_t take = std::min<size_t>((size_t)blocksize, samples - done);
++        for (size_t i = 0; i < take; ++i) {
++            for (int c = 0; c < 2; ++c) {
++                const int32_t v = ch[c][i];
++                if (v < -32768 || v > 32767) throw ChdError("FLAC sample out of range");
++                const uint16_t u = (uint16_t)v;
++                uint8_t *o = out + (done + i) * 4 + (size_t)c * 2;
++                if (big_endian) {
++                    o[0] = (uint8_t)(u >> 8);
++                    o[1] = (uint8_t)u;
++                } else {
++                    o[0] = (uint8_t)u;
++                    o[1] = (uint8_t)(u >> 8);
++                }
++            }
++        }
++        done += take;
++    }
++    if (consumed) *consumed = r.pos / 8;
++    return samples * 4;
++}
++
++} // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/chd_inflate.cpp b/ps2xIOP/src/disc/chd_inflate.cpp
+new file mode 100644
+index 0000000..7f44b0d
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_inflate.cpp
+@@ -0,0 +1,248 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT). See THIRD_PARTY.md.
++// Standalone raw deflate decoder (RFC 1951).
++#include "chd_inflate.h"
++#include "disc_file.h"
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++
++namespace ps2x::iop::chd_detail {
++
++namespace {
++
++template<class Source>
++struct InBits {
++    Source source;
++    std::uint64_t n, pos = 0;  // pos counts bytes taken into acc (also zero bytes past the end)
++    std::uint64_t acc = 0;
++    int cnt = 0;
++    // False once the stream has been read well past its end (it is cut short).
++    bool refill() {
++        while (cnt <= 56) {
++            const std::uint64_t b = pos < n ? source(pos) : 0;
++            ++pos;
++            acc |= b << cnt;
++            cnt += 8;
++        }
++        return pos <= n + 16;
++    }
++    std::uint32_t bits(int k) {  // k <= 16 and refill() was called not long ago
++        const std::uint32_t v = static_cast<std::uint32_t>(acc & ((1u << k) - 1));
++        acc >>= k;
++        cnt -= k;
++        return v;
++    }
++    bool pastEnd() const { return pos - static_cast<unsigned>(cnt / 8) > n; }
++};
++
++constexpr int kFast = 10;
++
++struct Inf {
++    std::uint16_t count[16];
++    std::uint16_t symbol[288];
++    std::uint16_t fast[1 << kFast];  // (length << 9) | symbol, 0 when the code is longer than kFast
++};
++
++// False for lengths that describe more codes than there is room for (an incomplete code is allowed, as RFC 1951 needs it for
++// a distance code with one symbol; a bit pattern that matches no code is caught by decode_sym).
++bool build(Inf &h, const std::uint8_t *len, int n) {
++    std::memset(&h, 0, sizeof h);
++    for (int i = 0; i < n; ++i) ++h.count[len[i]];
++    h.count[0] = 0;
++    int left = 1;
++    for (int l = 1; l <= 15; ++l) {
++        left <<= 1;
++        left -= h.count[l];
++        if (left < 0) return false;
++    }
++    std::uint16_t offs[17] = {};
++    for (int l = 1; l <= 15; ++l) offs[l + 1] = static_cast<std::uint16_t>(offs[l] + h.count[l]);
++    for (int i = 0; i < n; ++i)
++        if (len[i]) h.symbol[offs[len[i]]++] = static_cast<std::uint16_t>(i);
++    int idx = 0;
++    std::uint32_t code = 0;
++    for (int l = 1; l <= 15; ++l) {
++        for (int k = 0; k < h.count[l]; ++k, ++code) {
++            const int sym = h.symbol[idx++];
++            if (l <= kFast) {
++                std::uint32_t rev = 0;
++                for (int b = 0; b < l; ++b) rev |= ((code >> b) & 1u) << (l - 1 - b);
++                for (std::uint32_t j = rev; j < (1u << kFast); j += 1u << l) h.fast[j] = static_cast<std::uint16_t>((l << 9) | sym);
++            }
++        }
++        code <<= 1;
++    }
++    return true;
++}
++
++// The next symbol, or -1 for a bit pattern that is no code.
++int decode_sym(auto &in, const Inf &h) {
++    const std::uint16_t e = h.fast[in.acc & ((1u << kFast) - 1)];
++    if (e) {
++        const int l = e >> 9;
++        in.acc >>= l;
++        in.cnt -= l;
++        return e & 511;
++    }
++    int code = 0, first = 0, index = 0;
++    for (int l = 1; l <= 15; ++l) {
++        code |= static_cast<int>((in.acc >> (l - 1)) & 1);
++        const int count = h.count[l];
++        if (code - count < first) {
++            in.acc >>= l;
++            in.cnt -= l;
++            return h.symbol[index + (code - first)];
++        }
++        index += count;
++        first += count;
++        first <<= 1;
++        code <<= 1;
++    }
++    return -1;
++}
++
++const std::uint16_t kLBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
++const std::uint8_t kLExt[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
++const std::uint16_t kDBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
++const std::uint8_t kDExt[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
++
++struct Fixed {
++    Inf lit, dist;
++    Fixed() {
++        std::uint8_t l[288], d[30];
++        for (int i = 0; i < 288; ++i) l[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
++        for (int i = 0; i < 30; ++i) d[i] = 5;
++        build(lit, l, 288);
++        build(dist, d, 30);
++    }
++};
++
++bool inflate_impl(auto &in, std::uint8_t *out, std::size_t cap, std::size_t *produced, const char **error) {
++    std::size_t o = 0;
++    const auto fail = [&](const char *why) {
++        if (error) *error = why;
++        if (produced) *produced = o;
++        return false;
++    };
++    constexpr const char *kShort = "deflate data ends too early";
++    constexpr const char *kFull = "deflate data is longer than its block";
++    thread_local Inf lit, dist;
++    static const Fixed fixed;
++    for (;;) {
++        if (!in.refill()) return fail(kShort);
++        const std::uint32_t last = in.bits(1);
++        const std::uint32_t type = in.bits(2);
++        if (type == 0) {
++            in.bits(in.cnt & 7);
++            if (!in.refill()) return fail(kShort);
++            const std::uint32_t len = in.bits(16), nlen = in.bits(16);
++            if (len != (~nlen & 0xFFFFu)) return fail("bad deflate stored block");
++            for (std::uint32_t i = 0; i < len; ++i) {
++                if (in.cnt < 8 && !in.refill()) return fail(kShort);
++                if (o >= cap) return fail(kFull);
++                out[o++] = static_cast<std::uint8_t>(in.bits(8));
++            }
++        } else if (type == 1 || type == 2) {
++            const Inf *lc = &fixed.lit, *dc = &fixed.dist;
++            if (type == 2) {
++                const int nlen = static_cast<int>(in.bits(5)) + 257, ndist = static_cast<int>(in.bits(5)) + 1, ncode = static_cast<int>(in.bits(4)) + 4;
++                if (nlen > 286 || ndist > 30) return fail("bad deflate block header");
++                static const std::uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
++                std::uint8_t lengths[320] = {};
++                for (int i = 0; i < ncode; ++i) {
++                    if (!in.refill()) return fail(kShort);
++                    lengths[order[i]] = static_cast<std::uint8_t>(in.bits(3));
++                }
++                Inf cl;
++                if (!build(cl, lengths, 19)) return fail("bad deflate code lengths");
++                std::uint8_t ll[320] = {};
++                int idx = 0;
++                while (idx < nlen + ndist) {
++                    if (!in.refill()) return fail(kShort);
++                    const int sym = decode_sym(in, cl);
++                    if (sym < 0) return fail("bad deflate code");
++                    if (sym < 16) {
++                        ll[idx++] = static_cast<std::uint8_t>(sym);
++                    } else {
++                        int rep, val = 0;
++                        if (sym == 16) {
++                            if (idx == 0) return fail("bad deflate lengths");
++                            val = ll[idx - 1];
++                            rep = 3 + static_cast<int>(in.bits(2));
++                        } else if (sym == 17) {
++                            rep = 3 + static_cast<int>(in.bits(3));
++                        } else {
++                            rep = 11 + static_cast<int>(in.bits(7));
++                        }
++                        if (idx + rep > nlen + ndist) return fail("bad deflate lengths");
++                        while (rep--) ll[idx++] = static_cast<std::uint8_t>(val);
++                    }
++                }
++                if (ll[256] == 0) return fail("bad deflate lengths");
++                if (!build(lit, ll, nlen) || !build(dist, ll + nlen, ndist)) return fail("bad deflate code lengths");
++                lc = &lit;
++                dc = &dist;
++            }
++            for (;;) {
++                if (!in.refill()) return fail(kShort);
++                int sym = decode_sym(in, *lc);
++                if (sym < 0) return fail("bad deflate code");
++                if (sym < 256) {
++                    if (o >= cap) return fail(kFull);
++                    out[o++] = static_cast<std::uint8_t>(sym);
++                } else if (sym == 256) {
++                    break;
++                } else {
++                    sym -= 257;
++                    if (sym >= 29) return fail("bad deflate length");
++                    const std::size_t len = kLBase[sym] + in.bits(kLExt[sym]);
++                    const int ds = decode_sym(in, *dc);
++                    if (ds < 0 || ds >= 30) return fail("bad deflate distance");
++                    const std::size_t d = kDBase[ds] + in.bits(kDExt[ds]);
++                    if (d > o) return fail("bad deflate distance");
++                    if (o + len > cap) return fail(kFull);
++                    for (std::size_t i = 0; i < len; ++i, ++o) out[o] = out[o - d];
++                }
++            }
++        } else {
++            return fail("bad deflate block");
++        }
++        if (in.pastEnd()) return fail(kShort);
++        if (last) break;
++    }
++    if (produced) *produced = o;
++    return true;
++}
++
++}  // namespace
++
++bool inflate_raw(const std::uint8_t *input, std::size_t n, std::uint8_t *out, std::size_t cap,
++                 std::size_t *produced, const char **error) {
++    InBits in{[input](std::uint64_t i) { return input[static_cast<std::size_t>(i)]; }, n};
++    return inflate_impl(in, out, cap, produced, error);
++}
++
++std::size_t inflate_file(disc_detail::DiscFile &file, std::uint64_t offset, std::uint64_t length,
++                         std::uint8_t *out, std::size_t capacity) {
++    // Index entries may span substantial alignment padding. Only fetch bytes requested by the decoder.
++    std::array<std::uint8_t, 16 * 1024> buffer;
++    std::uint64_t begin = 0, end = 0;
++    auto next = [&](std::uint64_t i) {
++        if (i == end) {
++            begin = i;
++            const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), length - i));
++            file.read(offset + i, buffer.data(), bytes);
++            end += bytes;
++        }
++        return buffer[static_cast<std::size_t>(i - begin)];
++    };
++    InBits in{next, length};
++    std::size_t produced = 0;
++    const char *error = nullptr;
++    if (!inflate_impl(in, out, capacity, &produced, &error))
++        throw std::runtime_error(error);
++    return produced;
++}
++
++}  // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/chd_inflate.h b/ps2xIOP/src/disc/chd_inflate.h
+new file mode 100644
+index 0000000..44e9913
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_inflate.h
+@@ -0,0 +1,20 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT). See THIRD_PARTY.md.
++#pragma once
++// Standalone raw deflate decoder (RFC 1951).
++#include <cstddef>
++#include <cstdint>
++
++namespace ps2x::iop::disc_detail { class DiscFile; }
++
++namespace ps2x::iop::chd_detail {
++
++// Decodes the deflate stream (in, n) into out (capacity cap). Returns true and the number of bytes written in *produced when the
++// stream ends properly; returns false with a plain reason in *error for damaged data or output that would not fit in cap. Never
++// reads outside (in, n) or writes outside (out, cap), and never throws.
++bool inflate_raw(const std::uint8_t *in, std::size_t n, std::uint8_t *out, std::size_t cap, std::size_t *produced, const char **error);
++
++// Stream a CISO block from a bounded file range. Stops at the end of the deflate stream.
++std::size_t inflate_file(disc_detail::DiscFile &file, std::uint64_t offset, std::uint64_t length,
++                         std::uint8_t *out, std::size_t capacity);
++
++}  // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/chd_reader.cpp b/ps2xIOP/src/disc/chd_reader.cpp
+new file mode 100644
+index 0000000..80fdc19
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_reader.cpp
+@@ -0,0 +1,456 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT).
++// CHD v5 layout follows MAME/libchdr (BSD-3-Clause).
++// MIT License
++//
++// Copyright (c) 2026 Samir Nuri
++// Copyright (c) 2026 exoteric33
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++// BSD 3-Clause License
++//
++// Copyright (c) Aaron Giles, MAMEdev, and contributors. All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// * Redistributions of source code must retain the above copyright notices,
++//   this list of conditions and the following disclaimer.
++//
++// * Redistributions in binary form must reproduce the above copyright
++//   notices, this list of conditions and the following disclaimer in the
++//   documentation and/or other materials provided with the distribution.
++//
++// * Neither the name of the copyright holder nor the names of any
++//   contributors may be used to endorse or promote products derived from this
++//   software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
++// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++// POSSIBILITY OF SUCH DAMAGE.
++#include "chd_reader.h"
++#include "chd_codecs.h"
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cctype>
++#include <cstring>
++#include <map>
++#include <set>
++
++namespace ps2x::iop::chd_detail {
++using disc_detail::DiscFile;
++namespace {
++constexpr size_t SECTOR = 2048, CD_RAW = 2352, CD_SUBCODE = 96, CD_FRAME = CD_RAW + CD_SUBCODE, CD_PAD = 4;
++enum : uint8_t { T_NONE = 4, T_SELF = 5, T_PARENT = 6 };
++
++struct Track {
++    uint64_t number, frames, pregap, start;
++    std::string kind, pgtype;
++    bool is_data() const { return kind != "AUDIO"; }
++};
++
++uint64_t be(const uint8_t *p, int n) {
++    uint64_t v = 0;
++    for (int i = 0; i < n; ++i) v = (v << 8) | p[i];
++    return v;
++}
++
++bool all_zero(const uint8_t *p, size_t n) {
++    for (size_t i = 0; i < n; ++i)
++        if (p[i]) return false;
++    return true;
++}
++
++// CHD uses CRC-16/CCITT (initial value 0xffff) for its expanded map and compressed hunks.
++uint16_t crc16(const uint8_t *data, size_t len, uint16_t crc = 0xffff) {
++    static constexpr auto table = [] {
++        std::array<uint16_t, 256> values{};
++        for (unsigned i = 0; i < values.size(); ++i) {
++            unsigned v = i << 8;
++            for (int bit = 0; bit < 8; ++bit) v = (v << 1) ^ ((v & 0x8000) ? 0x1021u : 0u);
++            values[i] = static_cast<uint16_t>(v);
++        }
++        return values;
++    }();
++    for (size_t i = 0; i < len; ++i)
++        crc = static_cast<uint16_t>((crc << 8) ^ table[(crc >> 8) ^ data[i]]);
++    return crc;
++}
++
++// Recreate the Yellow Book P and Q parity omitted by the CD codecs before checking the hunk CRC.
++void restore_cd_ecc(uint8_t *sector) {
++    static constexpr auto gf = [] {
++        std::array<std::array<uint8_t, 256>, 2> tables{};
++        for (unsigned i = 0; i < 256; ++i) {
++            const auto doubled = static_cast<uint8_t>((i << 1) ^ ((i & 0x80) ? 0x11d : 0));
++            tables[0][i] = doubled;
++            tables[1][i ^ doubled] = static_cast<uint8_t>(i);
++        }
++        return tables;
++    }();
++    auto parity = [&](int offset, int rows, int cols, int stride, int step) {
++        for (int row = 0; row < rows; ++row) {
++            int index = (row / 2) * stride + (row % 2);
++            uint8_t a = 0, b = 0;
++            for (int col = 0; col < cols; ++col) {
++                const uint8_t v = (sector[15] == 2 && index < 4) ? 0 : sector[12 + index];
++                a = gf[0][a ^ v];
++                b ^= v;
++                index += step;
++                if (index >= rows * cols) index -= rows * cols;
++            }
++            a = gf[1][gf[0][a] ^ b];
++            sector[offset + row] = a;
++            sector[offset + rows + row] = a ^ b;
++        }
++    };
++    parity(2076, 86, 24, 2, 86);
++    parity(2248, 52, 43, 86, 88);
++}
++
++bool known_codec(const uint8_t *c) {
++    static constexpr const char *names[] = {"zlib", "lzma", "huff", "flac", "zstd", "cdzl", "cdlz", "cdfl", "cdzs"};
++    for (const char *n : names)
++        if (std::memcmp(c, n, 4) == 0) return true;
++    return false;
++}
++size_t codec_decode(const uint8_t *tag, const uint8_t *in, size_t n, uint8_t *out, size_t size) {
++    if (!std::memcmp(tag, "zlib", 4)) return inflate_raw(in, n, out, size);
++    if (!std::memcmp(tag, "lzma", 4)) return lzma_raw(in, n, out, size);
++    if (!std::memcmp(tag, "zstd", 4)) return zstd_decode(in, n, out, size);
++    if (!std::memcmp(tag, "huff", 4)) {
++        BitsMsb bits(in, n);
++        HuffTree hf(256, 16);
++        hf.import_huffman(bits);
++        hf.decode_bytes(in, n, bits.pos, out, size);
++        return size;
++    }
++    if (!std::memcmp(tag, "flac", 4)) {
++        if (n == 0 || (in[0] != 'L' && in[0] != 'B')) throw ChdError("bad FLAC hunk");
++        return flac_decode(in + 1, n - 1, size / 4, in[0] == 'B', out, size);
++    }
++    throw ChdError("codec not supported");
++}
++} // namespace
++
++ChdReader::ChdReader(DiscFile &file) : file_(file) {
++    file_bytes = file.size();
++    uint8_t head[124];
++    const size_t got = file.read_at(0, head, 124);
++    if (got < 16 || std::memcmp(head, "MComprHD", 8) != 0) throw ChdError("this is not a CHD file");
++    const uint64_t length = be(head + 8, 4), version = be(head + 12, 4);
++    if (version != 5)
++        throw ChdError("this CHD file is version " + std::to_string(version) + "; only version 5 is supported (convert it with chdman, or use an .iso)");
++    if (length != 124 || got < 124) throw ChdError("the CHD header is damaged");
++    for (int i = 0; i < 4; ++i) std::memcpy(codecs[i], head + 16 + 4 * i, 4);
++    logical = be(head + 32, 8);
++    map_offset = be(head + 40, 8);
++    meta_offset = be(head + 48, 8);
++    hunk_bytes = (uint32_t)be(head + 56, 4);
++    unit_bytes = (uint32_t)be(head + 60, 4);
++    std::memcpy(raw_sha1, head + 64, 20);
++    if (!all_zero(head + 104, 20)) throw ChdError("this CHD file needs a parent CHD file (not supported)");
++    if (!logical || !hunk_bytes || hunk_bytes > (128u << 20) || !unit_bytes || hunk_bytes % unit_bytes) throw ChdError("the CHD header is damaged");
++    hunks = 1 + (logical - 1) / hunk_bytes;
++    if (hunks > (16u << 20) || map_offset < 124 || map_offset > file_bytes) throw ChdError("the CHD hunk map is damaged");
++    compressed = !all_zero(codecs[0], 4);
++    for (int i = 0; i < 4; ++i) {
++        if (!all_zero(codecs[i], 4) && !known_codec(codecs[i])) {
++            std::string name(reinterpret_cast<const char *>(codecs[i]), 4);
++            for (char &ch : name)
++                if (ch < 32 || ch > 126) ch = '?';
++            throw ChdError("this CHD file uses the codec \"" + name + "\", which is not supported");
++        }
++    }
++    read_tracks(file);
++
++    if (cd) {
++        if (unit_bytes != CD_FRAME) throw ChdError("the CD layout of this CHD file is not supported");
++        frames_per_hunk = hunk_bytes / CD_FRAME;
++        if (!sectors_) throw ChdError("the CHD contains no data track");
++    } else {
++        if (logical % SECTOR) throw ChdError("invalid CHD DVD sector geometry");
++        sectors_ = logical / SECTOR;
++    }
++    read_map(file);
++}
++
++void ChdReader::read_tracks(DiscFile &file) {
++    uint64_t off = meta_offset, start = 0;
++    std::set<uint64_t> visited;
++    while (off) {
++        if (!visited.insert(off).second) throw ChdError("the CHD metadata contains a cycle");
++        uint8_t h[16];
++        if (file.read_at(off, h, 16) < 16) throw ChdError("the CHD metadata is cut off");
++        const uint64_t len = be(h + 5, 3), nxt = be(h + 8, 8);
++        if (len > file_bytes - off - sizeof h) throw ChdError("the CHD metadata is cut off");
++        if (std::memcmp(h, "CHT2", 4) == 0 || std::memcmp(h, "CHTR", 4) == 0) {
++            std::string text(static_cast<size_t>(len), '\0');
++            file.read(off + sizeof h, text.data(), text.size());
++            while (!text.empty() && (text.back() == '\0' || text.back() == '.' || text.back() == ' ' || text.back() == '\n')) text.pop_back();
++            std::map<std::string, std::string> fields;
++            size_t i = 0;
++            while (i < text.size()) {
++                while (i < text.size() && std::isspace((unsigned char)text[i])) ++i;
++                size_t j = i;
++                while (j < text.size() && !std::isspace((unsigned char)text[j])) ++j;
++                const std::string word = text.substr(i, j - i);
++                const size_t colon = word.find(':');
++                if (colon != std::string::npos) fields[word.substr(0, colon)] = word.substr(colon + 1);
++                i = j;
++            }
++            auto num = [&](const char *key, bool optional) -> uint64_t {
++                auto it = fields.find(key);
++                if (it == fields.end() || it->second.empty()) {
++                    if (optional) return 0;
++                    throw ChdError("the track list of this CHD file is damaged");
++                }
++                uint64_t v = 0;
++                const auto &value = it->second;
++                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), v);
++                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) throw ChdError("the track list of this CHD file is damaged");
++                return v;
++            };
++            Track t;
++            t.frames = num("FRAMES", false);
++            t.number = num("TRACK", false);
++            if (!fields.count("TYPE")) throw ChdError("the track list of this CHD file is damaged");
++            t.kind = fields["TYPE"];
++            t.pregap = num("PREGAP", true);
++            t.pgtype = fields.count("PGTYPE") ? fields["PGTYPE"] : "";
++            t.start = start;
++            if (!t.frames || start > logical / CD_FRAME || t.frames > logical / CD_FRAME - start)
++                throw ChdError("the track list of this CHD file is damaged");
++            cd = true;
++            if (!sectors_ && t.is_data()) {
++                const uint64_t skip = t.pgtype.starts_with("V") ? t.pregap : 0;
++                if (skip >= t.frames) throw ChdError("invalid CHD data track pregap");
++                firstFrame_ = t.start + skip;
++                sectors_ = t.frames - skip;
++                trackType_ = t.kind;
++            }
++            start += (t.frames + CD_PAD - 1) / CD_PAD * CD_PAD;
++        } else if (std::memcmp(h, "CHCD", 4) == 0 || std::memcmp(h, "CHGT", 4) == 0 || std::memcmp(h, "CHGD", 4) == 0) {
++            throw ChdError("this CHD file has a track list of an old or GD-ROM kind that is not supported");
++        }
++        off = nxt;
++    }
++}
++
++void ChdReader::read_map(DiscFile &file) {
++    const size_t n = (size_t)hunks;
++    uint8_t mh[16]{};
++    if (compressed) {
++        if (file.read_at(map_offset, mh, sizeof mh) != sizeof mh) throw ChdError("the hunk map is cut off");
++        const uint64_t bytes = be(mh, 4);
++        // Each run-length code describes at most 274 hunks; even a one-bit code consumes map space.
++        if (!bytes || bytes > file_bytes - map_offset - sizeof mh || hunks > bytes * 8 * 274 ||
++            mh[12] > 24 || mh[13] > 32 || mh[14] > 48) throw ChdError("the CHD hunk map is damaged");
++    } else if (hunks > (file_bytes - map_offset) / 4) {
++        throw ChdError("the hunk map is cut off");
++    }
++    types.resize(n);
++    lengths.resize(n);
++    offsets.resize(n);
++    if (!compressed) {
++        std::vector<uint8_t> raw(4 * n);
++        if (n && file.read_at(map_offset, raw.data(), raw.size()) < raw.size()) throw ChdError("the hunk map is cut off");
++        for (size_t i = 0; i < n; ++i) {
++            types[i] = T_NONE;
++            lengths[i] = hunk_bytes;
++            offsets[i] = be(raw.data() + 4 * i, 4) * hunk_bytes;
++            if (offsets[i] && (offsets[i] > file_bytes || hunk_bytes > file_bytes - offsets[i]))
++                throw ChdError("an uncompressed CHD hunk is cut off");
++        }
++        return;
++    }
++    const uint64_t mapbytes = be(mh, 4), first = be(mh + 4, 6);
++    const int length_bits = mh[12], self_bits = mh[13];
++    std::vector<uint8_t> blob(mapbytes);
++    if (mapbytes && file.read_at(map_offset + 16, blob.data(), mapbytes) < mapbytes) throw ChdError("the hunk map is cut off");
++    BitsMsb bits(blob.data(), blob.size());
++    HuffTree tree(16, 8);
++    tree.import_rle(bits);
++    uint8_t lastcomp = 0;
++    size_t rep = 0;
++    for (size_t h = 0; h < n; ++h) {
++        if (rep) {
++            types[h] = lastcomp;
++            --rep;
++            continue;
++        }
++        const int v = tree.decode(bits);
++        if (v == 7) {
++            types[h] = lastcomp;
++            rep = 2 + (size_t)tree.decode(bits);
++        } else if (v == 8) {
++            types[h] = lastcomp;
++            rep = 2 + 16 + ((size_t)tree.decode(bits) << 4);
++            rep += (size_t)tree.decode(bits);
++        } else {
++            types[h] = lastcomp = (uint8_t)v;
++        }
++    }
++    uint64_t cur = first, last_self = 0;
++    checksums.resize(n);
++    uint16_t map_crc = 0xffff;
++    for (size_t h = 0; h < n; ++h) {
++        const uint8_t t = types[h];
++        if (t <= 3) {
++            const uint32_t ln = bits.read(length_bits);
++            lengths[h] = ln;
++            offsets[h] = cur;
++            cur += ln;
++            checksums[h] = static_cast<uint16_t>(bits.read(16));
++        } else if (t == T_NONE) {
++            lengths[h] = hunk_bytes;
++            offsets[h] = cur;
++            cur += hunk_bytes;
++            checksums[h] = static_cast<uint16_t>(bits.read(16));
++        } else if (t == T_SELF) {
++            last_self = bits.read(self_bits);
++            offsets[h] = last_self;
++        } else if (t == T_PARENT) {
++            throw ChdError("this CHD file needs a parent CHD file (not supported)");
++        } else if (t == 9 || t == 10) {
++            if (t == 10) ++last_self;
++            types[h] = T_SELF;
++            offsets[h] = last_self;
++        } else {
++            throw ChdError("this CHD file needs a parent CHD file (not supported)");
++        }
++        uint8_t entry[12]{types[h]};
++        for (int i = 0; i < 3; ++i) entry[3 - i] = static_cast<uint8_t>(lengths[h] >> (8 * i));
++        for (int i = 0; i < 6; ++i) entry[9 - i] = static_cast<uint8_t>(offsets[h] >> (8 * i));
++        entry[10] = static_cast<uint8_t>(checksums[h] >> 8);
++        entry[11] = static_cast<uint8_t>(checksums[h]);
++        map_crc = crc16(entry, sizeof entry, map_crc);
++    }
++    const auto expected_crc = static_cast<uint16_t>(be(mh + 10, 2));
++    if (bits.overflow() || rep || cur > file_bytes) throw ChdError("the hunk map is damaged");
++    if (map_crc != expected_crc) {
++        // chdman can zero the final partial byte of a one-hunk DVD map. Only
++        // recover missing low checksum bits. The complete map CRC selects them,
++        // and decoding independently verifies the hunk CRC and the DVD SHA-1.
++        const unsigned tail_bits = static_cast<unsigned>(bits.pos % 8);
++        if (n == 1 && !cd && types[0] <= T_NONE && !all_zero(raw_sha1, 20) && tail_bits &&
++            blob.size() == (bits.pos + 7) / 8 && blob.back() == 0) {
++            // Changing the last map byte by XOR with x changes its CRC by CRC(x, initial=0).
++            for (unsigned tail = 1; tail < (1u << tail_bits); ++tail) {
++                const auto delta = static_cast<uint8_t>(tail);
++                if ((map_crc ^ crc16(&delta, 1, 0)) == expected_crc) {
++                    checksums[0] ^= delta;
++                    return;
++                }
++            }
++        }
++        throw ChdError("the hunk map is damaged");
++    }
++}
++
++void ChdReader::cd_decode(const uint8_t *tag, const uint8_t *raw, size_t n, uint8_t *out) const {
++    const size_t frames = frames_per_hunk, size = frames * CD_RAW;
++    std::vector<uint8_t> scratch(hunk_bytes);
++    const bool flac = std::memcmp(tag, "cdfl", 4) == 0;
++    const bool zstd = std::memcmp(tag, "cdzs", 4) == 0;
++    size_t subcode_start = 0;
++    if (flac) {
++        flac_decode(raw, n, size / 4, true, scratch.data(), size, &subcode_start);
++    } else {
++        const size_t flags = (frames + 7) / 8, len_bytes = hunk_bytes < 65536 ? 2 : 3;
++        if (n < flags + len_bytes) throw ChdError("a CD hunk is cut off");
++        const size_t base_len = static_cast<size_t>(be(raw + flags, static_cast<int>(len_bytes)));
++        if (base_len > n - flags - len_bytes) throw ChdError("a CD hunk is cut off");
++        const char *name = zstd ? "zstd" : std::memcmp(tag, "cdlz", 4) == 0 ? "lzma" : "zlib";
++        const uint8_t *base = raw + flags + len_bytes;
++        if (codec_decode(reinterpret_cast<const uint8_t *>(name), base, base_len, scratch.data(), size) != size)
++            throw ChdError("a CD hunk came out with the wrong size");
++        subcode_start = flags + len_bytes + base_len;
++    }
++    const auto *sub_tag = reinterpret_cast<const uint8_t *>(zstd ? "zstd" : "zlib");
++    if (codec_decode(sub_tag, raw + subcode_start, n - subcode_start, scratch.data() + size, frames * CD_SUBCODE)
++        != frames * CD_SUBCODE) throw ChdError("invalid CD subchannel size");
++    static constexpr uint8_t sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
++    for (size_t f = 0; f < frames; ++f) {
++        uint8_t *sector = out + f * CD_FRAME;
++        std::memcpy(sector, scratch.data() + f * CD_RAW, CD_RAW);
++        std::memcpy(sector + CD_RAW, scratch.data() + size + f * CD_SUBCODE, CD_SUBCODE);
++        if (!flac && (raw[f / 8] & (1u << (f % 8)))) {
++            std::memcpy(sector, sync, sizeof sync);
++            restore_cd_ecc(sector);
++        }
++    }
++}
++
++uint32_t ChdReader::resolveHunk(uint32_t hunk) const {
++    // Iteration bounds both reference cycles and stack usage.
++    for (unsigned hops = 0; hops <= 64; ++hops) {
++        if (hunk >= hunks) throw ChdError("invalid shared hunk reference");
++        if (types[hunk] != T_SELF) return hunk;
++        if (offsets[hunk] >= hunks) throw ChdError("invalid shared hunk reference");
++        hunk = static_cast<uint32_t>(offsets[hunk]);
++    }
++    throw ChdError("cyclic or excessive shared hunk references");
++}
++
++void ChdReader::decodeHunk(uint32_t hunk, uint8_t *out) const {
++    const uint8_t type = types[hunk];
++    if (type == T_NONE) {
++        if (!compressed && offsets[hunk] == 0)
++            std::memset(out, 0, hunk_bytes);
++        else
++            file_.read(offsets[hunk], out, hunk_bytes);
++    } else {
++        if (type >= 4) throw ChdError("invalid CHD compression type");
++        const uint8_t *tag = codecs[type];
++        std::vector<uint8_t> input(lengths[hunk]);
++        file_.read(offsets[hunk], input.data(), input.size());
++        if (!std::memcmp(tag, "cd", 2)) {
++            if (!cd) throw ChdError("CD codec used for a DVD");
++            cd_decode(tag, input.data(), input.size(), out);
++        } else if (codec_decode(tag, input.data(), input.size(), out, hunk_bytes) != hunk_bytes) {
++            throw ChdError("a hunk came out with the wrong size");
++        }
++    }
++    if (compressed && crc16(out, hunk_bytes) != checksums[hunk]) throw ChdError("hunk checksum mismatch");
++    // A single hunk contains the whole DVD. This also independently validates the map-tail repair.
++    if (hunks == 1 && !cd && !all_zero(raw_sha1, sizeof raw_sha1)) {
++        Sha1 sha;
++        uint8_t digest[20];
++        sha.update(out, static_cast<size_t>(logical));
++        sha.finish(digest);
++        if (std::memcmp(digest, raw_sha1, sizeof digest)) throw ChdError("DVD SHA-1 mismatch");
++    }
++}
++
++const uint8_t *ChdReader::userData(const uint8_t *frame) const {
++    if (trackType_ == "MODE1" || trackType_ == "MODE2_FORM1") return frame;
++    if (trackType_ == "MODE2" || trackType_ == "MODE2_FORM_MIX") return frame + 8;
++    return frame + (frame[15] == 1 ? 16 : 24);
++}
++} // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/chd_reader.h b/ps2xIOP/src/disc/chd_reader.h
+new file mode 100644
+index 0000000..a81ec04
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_reader.h
+@@ -0,0 +1,46 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT).
++// CHD v5 layout follows MAME/libchdr (BSD-3-Clause).
++#pragma once
++
++#include "disc_file.h"
++
++#include <string>
++#include <vector>
++
++namespace ps2x::iop::chd_detail
++{
++    // All offsets refer to the same open file. A self reference shares its target's cache key.
++    class ChdReader
++    {
++    public:
++        explicit ChdReader(disc_detail::DiscFile &file);
++        uint32_t resolveHunk(uint32_t hunk) const;
++        void decodeHunk(uint32_t resolvedHunk, uint8_t *out) const;
++
++        uint32_t hunkBytes() const { return hunk_bytes; }
++        uint64_t sectorCount() const { return sectors_; }
++        bool isCd() const { return cd; }
++        uint64_t firstFrame() const { return firstFrame_; }
++        const uint8_t *userData(const uint8_t *frame) const;
++
++    private:
++        disc_detail::DiscFile &file_;
++        uint8_t codecs[4][4]{};
++        uint64_t logical, map_offset, meta_offset, hunks, file_bytes;
++        uint32_t hunk_bytes, unit_bytes;
++        uint8_t raw_sha1[20]{};
++        bool compressed;
++        bool cd = false;
++        size_t frames_per_hunk = 0;
++        uint64_t sectors_ = 0, firstFrame_ = 0;
++        std::string trackType_;
++        std::vector<uint8_t> types;
++        std::vector<uint32_t> lengths;
++        std::vector<uint16_t> checksums;
++        std::vector<uint64_t> offsets;
++
++        void read_tracks(disc_detail::DiscFile &file);
++        void read_map(disc_detail::DiscFile &file);
++        void cd_decode(const uint8_t *tag, const uint8_t *raw, size_t n, uint8_t *out) const;
++    };
++}
+diff --git a/ps2xIOP/src/disc/chd_zstd.cpp b/ps2xIOP/src/disc/chd_zstd.cpp
+new file mode 100644
+index 0000000..9ac672d
+--- /dev/null
++++ b/ps2xIOP/src/disc/chd_zstd.cpp
+@@ -0,0 +1,552 @@
++// Adapted from exoteric33/ps2-native-recomp f6d3068 (MIT). See THIRD_PARTY.md.
++// Zstandard (RFC 8878) for chdunpack: a port of _zstd_pure() and its helpers in scripts/chd.py (the reference). One CHD hunk is one
++// frame, but several frames in a row are decoded too. Checksums are not checked (the CHD carries its own).
++#include <algorithm>
++#include <bit>
++#include <cstring>
++#include <memory>
++
++#include "chd_codecs.h"
++
++namespace ps2x::iop::chd_detail {
++
++namespace {
++
++const uint32_t kLlBase[36] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536};
++const uint8_t kLlBits[36] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
++const uint32_t kMlBase[53] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
++                              35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539};
++const uint8_t kMlBits[53] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++                             1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
++const int16_t kLlDefault[36] = {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1};
++const int16_t kMlDefault[53] = {1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++                               1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1};
++const int16_t kOfDefault[29] = {1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1};
++
++[[noreturn]] void bad(const char *what) { throw ChdError(std::string("Zstandard: ") + what); }
++
++inline int bit_length(uint32_t v) { return static_cast<int>(std::bit_width(v)); }
++
++// A bitstream read backwards: the last byte holds a 1 bit that marks the end; bits come out most significant first.
++struct Back {
++    const uint8_t *data;
++    ptrdiff_t lo, idx;
++    int cnt;
++    uint64_t acc;
++    uint64_t deficit = 0;  // bits asked for beyond the start (they read as zero)
++    Back(const uint8_t *d, ptrdiff_t lo_, ptrdiff_t hi) : data(d), lo(lo_) {
++        if (hi <= lo || d[hi - 1] == 0) bad("bad bitstream");
++        const uint32_t last = d[hi - 1];
++        idx = hi - 2;
++        cnt = bit_length(last) - 1;
++        acc = last & ((1u << cnt) - 1);
++    }
++    uint64_t read(int n) {
++        if (n == 0) return 0;
++        if (cnt < n) {
++            while (cnt < 56 && idx >= lo) {
++                acc = (acc << 8) | data[idx--];
++                cnt += 8;
++            }
++            if (cnt < n) {
++                const int miss = n - cnt;
++                deficit += (uint64_t)miss;
++                const uint64_t v = (acc << miss) & ((1ull << n) - 1);
++                acc = 0;
++                cnt = 0;
++                return v;
++            }
++        }
++        cnt -= n;
++        const uint64_t v = acc >> cnt;
++        acc &= (1ull << cnt) - 1;
++        return v;
++    }
++    int64_t bits_left() const { return cnt + 8 * (idx - lo + 1); }
++};
++
++struct Fse {
++    int al = 0;
++    std::vector<uint8_t> sym, nbits;
++    std::vector<uint32_t> base;
++};
++using FsePtr = std::shared_ptr<const Fse>;
++
++FsePtr fse_table(int al, const int16_t *probs, size_t np) {
++    auto t = std::make_shared<Fse>();
++    const size_t size = (size_t)1 << al;
++    size_t sum = 0;
++    for (size_t i = 0; i < np; ++i) {
++        if (probs[i] < -1) bad("bad FSE probability");
++        sum += static_cast<size_t>(probs[i] == -1 ? 1 : probs[i]);
++    }
++    if (sum != size) bad("bad FSE probability sum");
++    t->al = al;
++    t->sym.assign(size, 0);
++    t->nbits.assign(size, 0);
++    t->base.assign(size, 0);
++    std::vector<uint32_t> nxt(np);
++    size_t high = size - 1;
++    for (size_t s = 0; s < np; ++s) {
++        if (probs[s] == -1) {
++            t->sym[high--] = (uint8_t)s;
++            nxt[s] = 1;
++        } else {
++            nxt[s] = (uint32_t)probs[s];
++        }
++    }
++    const size_t step = (size >> 1) + (size >> 3) + 3, mask = size - 1;
++    size_t pos = 0;
++    for (size_t s = 0; s < np; ++s) {
++        for (int k = 0; k < (probs[s] > 0 ? probs[s] : 0); ++k) {
++            t->sym[pos] = (uint8_t)s;
++            pos = (pos + step) & mask;
++            while (pos > high) pos = (pos + step) & mask;
++        }
++    }
++    if (pos != 0) bad("bad FSE table");
++    for (size_t i = 0; i < size; ++i) {
++        const uint32_t n = nxt[t->sym[i]]++;
++        const int nb = al - (bit_length(n) - 1);
++        t->nbits[i] = (uint8_t)nb;
++        t->base[i] = (n << nb) - (uint32_t)size;
++    }
++    return t;
++}
++
++// Reads an FSE table description (forward, least significant bit first). Returns the next byte position.
++// Probabilities are int16_t: at accuracy log 9 one symbol may have up to 512 (RFC 8878 4.1.1); a signed byte refused about a third of
++// libzstd 1.6's frames. The description is read up to the end of the data, not a fixed 64 bytes: 53 match-length codes at up to
++// 10 bits each, plus the 2-bit zero-repeat flags, can take more than 64 bytes.
++size_t fse_counts(const uint8_t *data, size_t dlen, size_t pos, int max_symbol, int max_al, int &al_out, std::vector<int16_t> &probs) {
++    const size_t window = dlen - std::min(pos, dlen);
++    auto bits_at = [&](size_t bp, int nb) -> uint32_t {  // up to 16 bits
++        uint32_t v = 0;
++        for (int i = 0; i < 4; ++i) {
++            const size_t b = bp / 8 + (size_t)i;
++            v |= (uint32_t)(b < window ? data[pos + b] : 0) << (8 * i);
++        }
++        return (v >> (bp & 7)) & ((1u << nb) - 1);
++    };
++    const int al = (int)bits_at(0, 4) + 5;
++    if (al > max_al) bad("FSE accuracy too large");
++    size_t bp = 4;
++    int remaining = (1 << al) + 1;
++    int threshold = 1 << al;
++    int nb = al + 1;
++    probs.clear();
++    bool prev0 = false;
++    while (remaining > 1 && (int)probs.size() <= max_symbol) {
++        if (prev0) {
++            for (;;) {
++                const int r = (int)bits_at(bp, 2);
++                bp += 2;
++                for (int i = 0; i < r; ++i) probs.push_back(0);
++                if (r != 3) break;
++            }
++            prev0 = false;
++            if ((int)probs.size() > max_symbol) break;
++        }
++        const int mx = (2 * threshold - 1) - remaining;
++        const int v = (int)bits_at(bp, nb);
++        int count;
++        if ((v & (threshold - 1)) < mx) {
++            count = v & (threshold - 1);
++            bp += (size_t)(nb - 1);
++        } else {
++            count = v;
++            if (count >= threshold) count -= mx;
++            bp += (size_t)nb;
++        }
++        count -= 1;
++        remaining -= count < 0 ? -count : count;
++        probs.push_back((int16_t)count);
++        prev0 = count == 0;
++        while (remaining < threshold) {
++            --nb;
++            threshold >>= 1;
++        }
++    }
++    if (remaining != 1 || bp > window * 8) bad("bad FSE table description");
++    al_out = al;
++    return pos + ((bp + 7) >> 3);
++}
++
++struct HufTable {
++    std::vector<uint16_t> table;  // (symbol << 4) | bits
++    int mb = 0;
++};
++
++// Reads a Huffman tree description at data[pos..]; returns the next byte position.
++size_t huffman_weights(const uint8_t *data, size_t dlen, size_t pos, HufTable &out) {
++    if (pos >= dlen) bad("data ends too early");
++    const int hb = data[pos++];
++    std::vector<uint8_t> weights;
++    if (hb >= 128) {
++        const int n = hb - 127;
++        if (pos + (size_t)((n + 1) >> 1) > dlen) bad("data ends too early");
++        for (int i = 0; i < n; ++i) {
++            const uint8_t b = data[pos + (size_t)(i >> 1)];
++            weights.push_back((i % 2 == 0) ? (uint8_t)(b >> 4) : (uint8_t)(b & 15));
++        }
++        pos += (size_t)((n + 1) >> 1);
++    } else {
++        const size_t stop = pos + (size_t)hb;
++        if (stop > dlen) bad("data ends too early");
++        int al;
++        std::vector<int16_t> probs;
++        const size_t bpos = fse_counts(data, stop, pos, 255, 6, al, probs);
++        FsePtr t = fse_table(al, probs.data(), probs.size());
++        Back back(data, (ptrdiff_t)bpos, (ptrdiff_t)stop);
++        uint32_t s1 = (uint32_t)back.read(al), s2 = (uint32_t)back.read(al);
++        for (;;) {
++            weights.push_back(t->sym[s1]);
++            s1 = t->base[s1] + (uint32_t)back.read(t->nbits[s1]);
++            if (s1 >= t->sym.size()) bad("bad Huffman weights");
++            if (back.deficit) {
++                weights.push_back(t->sym[s2]);
++                break;
++            }
++            weights.push_back(t->sym[s2]);
++            s2 = t->base[s2] + (uint32_t)back.read(t->nbits[s2]);
++            if (s2 >= t->sym.size()) bad("bad Huffman weights");
++            if (back.deficit) {
++                weights.push_back(t->sym[s1]);
++                break;
++            }
++            if (weights.size() > 255) bad("bad Huffman weights");
++        }
++        pos = stop;
++    }
++    uint32_t total = 0;
++    for (uint8_t w : weights) {
++        if (w > 12) bad("bad Huffman weights");
++        if (w) total += 1u << (w - 1);
++    }
++    if (total == 0) bad("bad Huffman weights");
++    const int mb = bit_length(total);
++    const uint32_t rest = (1u << mb) - total;
++    if (rest & (rest - 1)) bad("bad Huffman weights");
++    weights.push_back((uint8_t)bit_length(rest));
++    if (mb > 11 || weights.size() > 256) bad("bad Huffman tree");
++    out.mb = mb;
++    out.table.assign((size_t)1 << mb, 0);
++    size_t at = 0;
++    for (int w = 1; w <= mb; ++w) {
++        const size_t cnt = (size_t)1 << (w - 1);
++        const int e_nb = mb + 1 - w;
++        for (size_t s = 0; s < weights.size(); ++s) {
++            if (weights[s] == w) {
++                if (at + cnt > out.table.size()) bad("bad Huffman tree");
++                for (size_t k = 0; k < cnt; ++k) out.table[at + k] = (uint16_t)((s << 4) | (size_t)e_nb);
++                at += cnt;
++            }
++        }
++    }
++    return pos;
++}
++
++// Decodes n literals from one backward Huffman bitstream.
++void huff_stream(const uint8_t *data, ptrdiff_t lo, ptrdiff_t hi, const HufTable &h, uint8_t *out, size_t n) {
++    if (hi <= lo || data[hi - 1] == 0) bad("bad literals stream");
++    const uint32_t last = data[hi - 1];
++    int cnt = bit_length(last) - 1;
++    uint64_t acc = last & ((1u << cnt) - 1);
++    ptrdiff_t idx = hi - 2;
++    const int mb = h.mb;
++    const uint64_t mask = ((uint64_t)1 << mb) - 1;
++    int shortfall = 0;
++    for (size_t i = 0; i < n; ++i) {
++        if (cnt < mb) {
++            while (cnt < 56 && idx >= lo) {
++                acc = (acc << 8) | data[idx--];
++                cnt += 8;
++            }
++            if (cnt < mb) {
++                acc <<= mb - cnt;
++                shortfall += mb - cnt;
++                cnt = mb;
++            }
++        }
++        const uint16_t e = h.table[(acc >> (cnt - mb)) & mask];
++        cnt -= e & 15;
++        out[i] = (uint8_t)(e >> 4);
++    }
++    if (cnt != shortfall || idx >= lo) bad("literals stream is damaged");
++}
++
++struct State {
++    HufTable huff;
++    bool have_huff = false;
++    FsePtr ll, of, ml;
++    uint64_t rep[3] = {1, 4, 8};
++};
++
++struct Out {
++    uint8_t *p;
++    size_t n = 0, cap, frame_start = 0;
++    void append(const uint8_t *s, size_t len) {
++        if (len > cap - n) throw ChdError("a hunk came out with the wrong size");
++        std::memcpy(p + n, s, len);
++        n += len;
++    }
++};
++
++inline uint8_t at(const uint8_t *d, size_t dlen, size_t i) {
++    if (i >= dlen) bad("data ends too early");
++    return d[i];
++}
++
++void block(const uint8_t *d, size_t dlen, size_t pos, size_t end, Out &out, State &st) {
++    thread_local std::vector<uint8_t> lit_buf;
++    const uint8_t *lits;
++    size_t nlits;
++    const uint32_t b0 = at(d, dlen, pos);
++    const int ltype = (int)(b0 & 3), sf = (int)((b0 >> 2) & 3);
++    if (ltype < 2) {
++        size_t size;
++        if (sf == 0 || sf == 2) {
++            size = b0 >> 3;
++            pos += 1;
++        } else if (sf == 1) {
++            size = (b0 >> 4) | ((size_t)at(d, dlen, pos + 1) << 4);
++            pos += 2;
++        } else {
++            size = (b0 >> 4) | ((size_t)at(d, dlen, pos + 1) << 4) | ((size_t)at(d, dlen, pos + 2) << 12);
++            pos += 3;
++        }
++        if (ltype == 0) {
++            if (pos + size > dlen) bad("data ends too early");
++            lits = d + pos;
++            pos += size;
++        } else {
++            lit_buf.assign(size, at(d, dlen, pos));
++            lits = lit_buf.data();
++            pos += 1;
++        }
++        nlits = size;
++    } else {
++        size_t size, csize, pos0;
++        if (sf == 0 || sf == 1) {
++            const uint64_t v = b0 | ((uint64_t)at(d, dlen, pos + 1) << 8) | ((uint64_t)at(d, dlen, pos + 2) << 16);
++            size = (v >> 4) & 0x3FF;
++            csize = (v >> 14) & 0x3FF;
++            pos0 = pos + 3;
++        } else if (sf == 2) {
++            const uint64_t v = b0 | ((uint64_t)at(d, dlen, pos + 1) << 8) | ((uint64_t)at(d, dlen, pos + 2) << 16) | ((uint64_t)at(d, dlen, pos + 3) << 24);
++            size = (v >> 4) & 0x3FFF;
++            csize = (v >> 18) & 0x3FFF;
++            pos0 = pos + 4;
++        } else {
++            const uint64_t v = b0 | ((uint64_t)at(d, dlen, pos + 1) << 8) | ((uint64_t)at(d, dlen, pos + 2) << 16) | ((uint64_t)at(d, dlen, pos + 3) << 24) |
++                               ((uint64_t)at(d, dlen, pos + 4) << 32);
++            size = (v >> 4) & 0x3FFFF;
++            csize = (v >> 22) & 0x3FFFF;
++            pos0 = pos + 5;
++        }
++        const size_t lend = pos0 + csize;
++        if (lend > dlen) bad("data ends too early");
++        size_t p = pos0;
++        if (ltype == 2) {
++            p = huffman_weights(d, lend, p, st.huff);
++            st.have_huff = true;
++        } else if (!st.have_huff) {
++            bad("literals without a Huffman table");
++        }
++        lit_buf.resize(size);
++        if (sf == 0) {
++            huff_stream(d, (ptrdiff_t)p, (ptrdiff_t)lend, st.huff, lit_buf.data(), size);
++        } else {
++            if (p + 6 > lend) bad("data ends too early");
++            const size_t s1 = d[p] | ((size_t)d[p + 1] << 8), s2 = d[p + 2] | ((size_t)d[p + 3] << 8), s3 = d[p + 4] | ((size_t)d[p + 5] << 8);
++            p += 6;
++            const size_t seg = (size + 3) >> 2;
++            if (s1 + s2 + s3 > lend - p || size < 3 * seg) bad("bad literals streams");
++            const size_t sz[4] = {s1, s2, s3, lend - p - s1 - s2 - s3};
++            const size_t cnts[4] = {seg, seg, seg, size - 3 * seg};
++            size_t a = p, o = 0;
++            for (int i = 0; i < 4; ++i) {
++                huff_stream(d, (ptrdiff_t)a, (ptrdiff_t)(a + sz[i]), st.huff, lit_buf.data() + o, cnts[i]);
++                a += sz[i];
++                o += cnts[i];
++            }
++        }
++        lits = lit_buf.data();
++        nlits = size;
++        pos = lend;
++    }
++    if (pos >= end) {
++        out.append(lits, nlits);
++        return;
++    }
++    size_t nseq = at(d, dlen, pos++);
++    if (nseq == 0) {
++        out.append(lits, nlits);
++        return;
++    }
++    if (nseq >= 128) {
++        if (nseq == 255) {
++            nseq = (size_t)at(d, dlen, pos) + ((size_t)at(d, dlen, pos + 1) << 8) + 0x7F00;
++            pos += 2;
++        } else {
++            nseq = ((nseq - 128) << 8) + at(d, dlen, pos);
++            pos += 1;
++        }
++    }
++    const uint32_t modes = at(d, dlen, pos++);
++    static const FsePtr def_ll = fse_table(6, kLlDefault, 36), def_of = fse_table(5, kOfDefault, 29), def_ml = fse_table(6, kMlDefault, 53);
++    struct Spec {
++        FsePtr *slot;
++        uint32_t mode;
++        const FsePtr *def;
++        int maxsym, maxal;
++    } specs[3] = {{&st.ll, modes >> 6, &def_ll, 35, 9}, {&st.of, (modes >> 4) & 3, &def_of, 31, 8}, {&st.ml, (modes >> 2) & 3, &def_ml, 52, 9}};
++    for (Spec &s : specs) {
++        if (s.mode == 0) {
++            *s.slot = *s.def;
++        } else if (s.mode == 1) {
++            auto t = std::make_shared<Fse>();
++            t->al = 0;
++            const auto symbol = at(d, dlen, pos);
++            if (symbol > s.maxsym) bad("bad sequence symbol");
++            t->sym.assign(1, symbol);
++            t->nbits.assign(1, 0);
++            t->base.assign(1, 0);
++            *s.slot = t;
++            pos += 1;
++        } else if (s.mode == 2) {
++            int al;
++            std::vector<int16_t> probs;
++            pos = fse_counts(d, end, pos, s.maxsym, s.maxal, al, probs);
++            *s.slot = fse_table(al, probs.data(), probs.size());
++        } else if (!*s.slot) {
++            bad("repeat table without a table");
++        }
++    }
++    const Fse &ll = *st.ll, &of = *st.of, &ml = *st.ml;
++    if (pos > end) bad("data ends too early");
++    Back back(d, (ptrdiff_t)pos, (ptrdiff_t)end);
++    uint32_t lls = (uint32_t)back.read(ll.al), ofs = (uint32_t)back.read(of.al), mls = (uint32_t)back.read(ml.al);
++    uint64_t rep0 = st.rep[0], rep1 = st.rep[1], rep2 = st.rep[2];
++    size_t lp = 0;
++    for (size_t i = 0; i < nseq; ++i) {
++        const unsigned oc = of.sym[ofs], mc = ml.sym[mls], lc = ll.sym[lls];
++        if (mc >= 53 || lc >= 36 || oc >= 32) bad("bad sequence code");
++        const uint64_t ofv = ((uint64_t)1 << oc) + back.read((int)oc);
++        const size_t mlen = kMlBase[mc] + (size_t)back.read(kMlBits[mc]);
++        const size_t llen = kLlBase[lc] + (size_t)back.read(kLlBits[lc]);
++        uint64_t off;
++        if (ofv > 3) {
++            off = ofv - 3;
++            rep2 = rep1;
++            rep1 = rep0;
++            rep0 = off;
++        } else {
++            const int idx = (int)ofv - 1 + (llen == 0 ? 1 : 0);
++            if (idx == 0) {
++                off = rep0;
++            } else if (idx == 1) {
++                off = rep1;
++                rep1 = rep0;
++                rep0 = off;
++            } else if (idx == 2) {
++                off = rep2;
++                rep2 = rep1;
++                rep1 = rep0;
++                rep0 = off;
++            } else {
++                off = rep0 - 1;
++                rep2 = rep1;
++                rep1 = rep0;
++                rep0 = off;
++            }
++        }
++        if (llen) {
++            if (llen > nlits - lp) bad("literals run out");
++            out.append(lits + lp, llen);
++            lp += llen;
++        }
++        if (off == 0 || off > out.n - out.frame_start) bad("bad match offset");
++        if (mlen > out.cap - out.n) throw ChdError("a hunk came out with the wrong size");
++        const uint8_t *src = out.p + out.n - off;
++        uint8_t *dst = out.p + out.n;
++        if (off >= mlen) std::memcpy(dst, src, mlen);
++        else
++            for (size_t k = 0; k < mlen; ++k) dst[k] = src[k];
++        out.n += mlen;
++        if (i + 1 < nseq) {
++            lls = ll.base[lls] + (uint32_t)back.read(ll.nbits[lls]);
++            mls = ml.base[mls] + (uint32_t)back.read(ml.nbits[mls]);
++            ofs = of.base[ofs] + (uint32_t)back.read(of.nbits[ofs]);
++            if (lls >= ll.sym.size() || mls >= ml.sym.size() || ofs >= of.sym.size()) bad("bad state");
++        }
++    }
++    if (back.deficit || back.bits_left() != 0) bad("sequences are damaged");
++    out.append(lits + lp, nlits - lp);
++    st.rep[0] = rep0;
++    st.rep[1] = rep1;
++    st.rep[2] = rep2;
++}
++
++}  // namespace
++
++size_t zstd_decode(const uint8_t *d, size_t n, uint8_t *out_p, size_t cap) {
++    Out out{out_p, 0, cap, 0};
++    size_t pos = 0;
++    auto u32 = [&](size_t i) -> uint32_t { return (uint32_t)at(d, n, i) | ((uint32_t)at(d, n, i + 1) << 8) | ((uint32_t)at(d, n, i + 2) << 16) | ((uint32_t)at(d, n, i + 3) << 24); };
++    while (pos < n) {
++        const uint32_t magic = u32(pos);
++        if (magic >= 0x184D2A50u && magic <= 0x184D2A5Fu) {
++            const size_t length = u32(pos + 4);
++            pos += 8;
++            if (length > n - pos) bad("truncated skippable frame");
++            pos += length;
++            continue;
++        }
++        if (magic != 0xFD2FB528u) bad("frame expected");
++        pos += 4;
++        const uint32_t fhd = at(d, n, pos++);
++        const bool single = (fhd >> 5) & 1, checksum = (fhd >> 2) & 1;
++        const int did = (int)(fhd & 3), fcs = (int)(fhd >> 6);
++        if (!single) pos += 1;
++        static const int dsz[4] = {0, 1, 2, 4};
++        pos += (size_t)dsz[did];
++        static const int fsz[4] = {1, 2, 4, 8};
++        pos += (size_t)(fcs == 0 ? (single ? 1 : 0) : fsz[fcs]);
++        State st;
++        out.frame_start = out.n;
++        for (;;) {
++            const uint32_t h = at(d, n, pos) | ((uint32_t)at(d, n, pos + 1) << 8) | ((uint32_t)at(d, n, pos + 2) << 16);
++            pos += 3;
++            const bool last = h & 1;
++            const int btype = (int)((h >> 1) & 3);
++            const size_t bsize = h >> 3;
++            if (bsize > (128u << 10)) bad("bad block size");
++            if (btype == 0) {
++                if (pos + bsize > n) bad("data ends too early");
++                out.append(d + pos, bsize);
++                pos += bsize;
++            } else if (btype == 1) {
++                const uint8_t b = at(d, n, pos);
++                if (bsize > out.cap - out.n) throw ChdError("a hunk came out with the wrong size");
++                std::memset(out.p + out.n, b, bsize);
++                out.n += bsize;
++                pos += 1;
++            } else if (btype == 2) {
++                if (pos + bsize > n) bad("data ends too early");
++                block(d, n, pos, pos + bsize, out, st);
++                pos += bsize;
++            } else {
++                bad("bad block");
++            }
++            if (last) break;
++        }
++        if (checksum) {
++            if (n - pos < 4) bad("truncated frame checksum");
++            pos += 4;
++        }
++    }
++    return out.n;
++}
++
++} // namespace ps2x::iop::chd_detail
+diff --git a/ps2xIOP/src/disc/disc_file.h b/ps2xIOP/src/disc/disc_file.h
+new file mode 100644
+index 0000000..cf3a3a9
+--- /dev/null
++++ b/ps2xIOP/src/disc/disc_file.h
+@@ -0,0 +1,64 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <memory>
++#include <stdexcept>
++
++namespace ps2x::iop::disc_detail
++{
++    class DiscFile
++    {
++    public:
++        explicit DiscFile(const std::filesystem::path &path)
++#ifdef _WIN32
++            : file_(_wfopen(path.c_str(), L"rb"), std::fclose)
++#else
++            : file_(std::fopen(path.c_str(), "rb"), std::fclose)
++#endif
++        {
++            if (!file_)
++                throw std::runtime_error("could not open the disc file");
++            if (seek(0, SEEK_END) != 0)
++                throw std::runtime_error("could not seek to the end of the disc file");
++#ifdef _WIN32
++            const auto end = _ftelli64(file_.get());
++#else
++            static_assert(sizeof(off_t) >= 8, "disc images require 64-bit file offsets");
++            const auto end = ftello(file_.get());
++#endif
++            if (end < 0)
++                throw std::runtime_error("could not measure the disc file");
++            size_ = static_cast<uint64_t>(end);
++        }
++
++        uint64_t size() const { return size_; }
++
++        size_t read_at(uint64_t offset, void *dst, size_t bytes)
++        {
++            if (offset > size_ || seek(static_cast<int64_t>(offset), SEEK_SET) != 0)
++                return 0;
++            return std::fread(dst, 1, bytes, file_.get());
++        }
++
++        void read(uint64_t offset, void *dst, size_t bytes)
++        {
++            if (bytes && read_at(offset, dst, bytes) != bytes)
++                throw std::runtime_error("short read from the disc file");
++        }
++
++    private:
++        int seek(int64_t offset, int origin)
++        {
++#ifdef _WIN32
++            return _fseeki64(file_.get(), offset, origin);
++#else
++            return fseeko(file_.get(), static_cast<off_t>(offset), origin);
++#endif
++        }
++
++        std::unique_ptr<std::FILE, decltype(&std::fclose)> file_;
++        uint64_t size_ = 0;
++    };
++}
+diff --git a/ps2xIOP/src/disc/ps2_disc_image.cpp b/ps2xIOP/src/disc/ps2_disc_image.cpp
+new file mode 100644
+index 0000000..2e280bb
+--- /dev/null
++++ b/ps2xIOP/src/disc/ps2_disc_image.cpp
+@@ -0,0 +1,598 @@
++// ISO9660 directory and DVD9 layout adapted from exoteric33/ps2-native-recomp 02c8c22 (MIT).
++// Sector layouts follow ECMA-119, ECMA-130/CD-ROM XA and the CISO v1/v2 specification.
++#include "ps2x/iop/ps2_disc_image.h"
++#include "chd_reader.h"
++#include "chd_inflate.h"
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cstring>
++#include <iterator>
++#include <list>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++namespace ps2x::iop
++{
++namespace
++{
++    using disc_detail::DiscFile;
++    constexpr uint32_t kSector = Ps2DiscImage::kSectorSize;
++    constexpr uint32_t kRawSector = 2352;
++    constexpr uint32_t kChdFrame = 2448;
++    constexpr uint32_t kMaxDirectory = 16u << 20;
++    constexpr std::string_view kSpace = " \t\r\n\v\f";
++
++    uint32_t le32(const uint8_t *p)
++    {
++        return uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24);
++    }
++
++    std::string_view trimmed(std::string_view s)
++    {
++        const auto first = s.find_first_not_of(kSpace);
++        return first == s.npos ? std::string_view{} : s.substr(first, s.find_last_not_of(kSpace) - first + 1);
++    }
++
++    std::string upper(std::string_view s)
++    {
++        std::string result(s);
++        for (char &c : result)
++            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
++        return result;
++    }
++
++    std::string isoKey(std::string_view path)
++    {
++        std::string key = upper(trimmed(path));
++        std::replace(key.begin(), key.end(), '\\', '/');
++        std::string_view name(key);
++        if (name.starts_with("CDROM0:")) name.remove_prefix(7);
++        else if (name.starts_with("CDROM:")) name.remove_prefix(6);
++        name = trimmed(name);
++        while (name.starts_with('/')) name.remove_prefix(1);
++        const auto version = name.rfind(';');
++        if (version != name.npos && version + 1 < name.size() &&
++            name.find_first_not_of("0123456789", version + 1) == name.npos)
++            name = name.substr(0, version);
++        return std::string(name);
++    }
++
++    unsigned rawMode(const uint8_t *p)
++    {
++        static constexpr uint8_t sync[] = {0,255,255,255,255,255,255,255,255,255,255,0};
++        return std::memcmp(p, sync, sizeof sync) == 0 && (p[15] == 1 || p[15] == 2) ? p[15] : 0;
++    }
++
++    unsigned probeMode(DiscFile &file, uint64_t frame)
++    {
++        std::array<uint8_t, 16> header{};
++        return file.read_at(frame * kRawSector, header.data(), header.size()) == header.size() ? rawMode(header.data()) : 0;
++    }
++
++    uint32_t number(std::string_view s)
++    {
++        uint32_t result = 0;
++        auto parsed = std::from_chars(s.data(), s.data() + s.size(), result);
++        if (parsed.ec != std::errc{} || parsed.ptr != s.data() + s.size())
++            throw std::runtime_error("invalid CUE number");
++        return result;
++    }
++
++    uint64_t cueTime(std::string_view time)
++    {
++        const auto first = time.find(':'), last = time.rfind(':');
++        if (first == last) throw std::runtime_error("invalid CUE time");
++        const auto minutes = number(time.substr(0, first));
++        const auto seconds = number(time.substr(first + 1, last - first - 1));
++        const auto frames = number(time.substr(last + 1));
++        if (seconds >= 60 || frames >= 75) throw std::runtime_error("invalid CUE time");
++        return (uint64_t{minutes} * 60 + seconds) * 75 + frames;
++    }
++
++    struct CueTrack
++    {
++        size_t file;
++        std::string mode;
++        std::optional<uint64_t> index0, index1;
++
++        uint32_t stride() const
++        {
++            if (mode == "MODE1/2352" || mode == "MODE2/2352" || mode == "AUDIO") return kRawSector;
++            if (mode == "MODE1/2048" || mode == "MODE2/2048") return kSector;
++            throw std::runtime_error("unsupported CUE track mode");
++        }
++        uint64_t firstIndex() const
++        {
++            if (!index1 || (index0 && *index0 > *index1)) throw std::runtime_error("invalid CUE track indexes");
++            return index0.value_or(*index1);
++        }
++    };
++
++    struct TrackRange
++    {
++        uint64_t offset = 0, sectors = 0;
++        uint32_t stride = kSector, payload = 0;
++    };
++
++    TrackRange openCue(const std::filesystem::path &path, DiscFile &file)
++    {
++        if (file.size() > (4u << 20)) throw std::runtime_error("CUE sheet is too large");
++        std::string text(static_cast<size_t>(file.size()), '\0');
++        file.read(0, text.data(), text.size());
++        if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
++        std::istringstream lines(std::move(text));
++        struct CueFile { std::filesystem::path path; bool binary; };
++        std::vector<CueFile> files;
++        std::vector<CueTrack> tracks;
++        for (std::string line; std::getline(lines, line);)
++        {
++            std::istringstream fields(line);
++            std::string command, arg, value;
++            fields >> command;
++            command = upper(command);
++            if (command == "FILE")
++            {
++                std::getline(fields, arg);
++                const std::string_view rest = trimmed(arg);
++                const auto space = rest.find_last_of(kSpace);
++                if (space == rest.npos) throw std::runtime_error("invalid CUE FILE");
++                auto name = trimmed(rest.substr(0, space));
++                if (name.starts_with('"') && name.ends_with('"') && name.size() >= 2)
++                    name = name.substr(1, name.size() - 2);
++                if (name.empty() || name.find('"') != name.npos) throw std::runtime_error("invalid CUE filename");
++                files.push_back({path.parent_path() / std::u8string(name.begin(), name.end()),
++                                 upper(rest.substr(space + 1)) == "BINARY"});
++            }
++            else if (command == "TRACK")
++            {
++                if (files.empty() || !(fields >> arg >> value) || number(arg) == 0)
++                    throw std::runtime_error("invalid CUE TRACK");
++                tracks.push_back({files.size() - 1, upper(value), {}, {}});
++            }
++            else if (command == "INDEX")
++            {
++                if (tracks.empty() || tracks.back().file + 1 != files.size() || !(fields >> arg >> value))
++                    throw std::runtime_error("invalid CUE INDEX");
++                if (arg == "00") tracks.back().index0 = cueTime(value);
++                if (arg == "01") tracks.back().index1 = cueTime(value);
++            }
++        }
++
++        const auto data = std::find_if(tracks.begin(), tracks.end(), [](const CueTrack &t){ return t.mode != "AUDIO"; });
++        if (data == tracks.end() || !files[data->file].binary) throw std::runtime_error("no supported CUE data track");
++        file = DiscFile(files[data->file].path);
++
++        // INDEX times are per FILE. Accumulate bytes at each track's own stride, including stored pregaps.
++        uint64_t frame = 0, offset = 0;
++        TrackRange range;
++        for (auto it = tracks.begin(); it != tracks.end(); ++it)
++        {
++            if (it->file != data->file) continue;
++            const uint32_t stride = it->stride();
++            const uint64_t begin = it->firstIndex();
++            const auto next = std::next(it);
++            const bool last = next == tracks.end() || next->file != it->file;
++            const uint64_t available = file.size() - offset;
++            const uint64_t end = last ? frame + available / stride : next->firstIndex();
++            if (begin < frame || *it->index1 >= end || end - frame > available / stride ||
++                (last && available % stride != 0))
++                throw std::runtime_error("CUE track range is outside the BIN");
++            if (it == data)
++                range = {offset + (*it->index1 - frame) * stride, end - *it->index1, stride,
++                         stride == kSector ? 0u : (it->mode == "MODE1/2352" ? 16u : 24u)};
++            offset += (end - frame) * stride;
++            frame = end;
++        }
++        return range;
++    }
++
++    struct CsoIndex
++    {
++        uint32_t blockSize = 0;
++        uint64_t logical = 0;
++        uint8_t version = 0, shift = 0;
++        std::vector<uint32_t> entries;
++
++        uint64_t offset(size_t i) const { return uint64_t{entries[i] & 0x7fffffffu} << shift; }
++        bool stored(size_t i, uint64_t bytes) const
++        {
++            return version == 2 ? bytes >= blockSize : (entries[i] >> 31) != 0;
++        }
++
++        explicit CsoIndex(DiscFile &file)
++        {
++            uint8_t header[24];
++            file.read(0, header, sizeof header);
++            version = header[20];
++            shift = header[21];
++            const uint32_t headerSize = le32(header + 4);
++            if (std::memcmp(header, "CISO", 4) || (version != 1 && version != 2) ||
++                (headerSize != 24 && !(version == 1 && headerSize == 0)) ||
++                (version == 2 && (header[22] || header[23])))
++                throw std::runtime_error("unsupported CISO header");
++            blockSize = le32(header + 16);
++            logical = (uint64_t{le32(header + 12)} << 32) | le32(header + 8);
++            if (!logical || logical % kSector || blockSize < kSector || blockSize > (16u << 20) ||
++                (blockSize & (blockSize - 1)) || shift > 31)
++                throw std::runtime_error("invalid CISO geometry");
++            const uint64_t blocks = 1 + (logical - 1) / blockSize;
++            if (blocks + 1 > (file.size() - sizeof header) / 4 ||
++                blocks > (32u << 20))
++                throw std::runtime_error("invalid CISO index size");
++            entries.resize(static_cast<size_t>(blocks + 1));
++            file.read(sizeof header, entries.data(), entries.size() * 4);
++            for (auto &entry : entries)
++                entry = le32(reinterpret_cast<const uint8_t *>(&entry));
++            if (offset(0) < sizeof header + entries.size() * 4 || offset(entries.size() - 1) > file.size() ||
++                (version == 2 && entries.back() >> 31))
++                throw std::runtime_error("CISO index is outside the file");
++            for (size_t i = 0; i + 1 < entries.size(); ++i)
++            {
++                if (offset(i + 1) <= offset(i)) throw std::runtime_error("invalid CISO block offsets");
++                const uint64_t bytes = offset(i + 1) - offset(i);
++                const uint64_t wanted = std::min<uint64_t>(blockSize, logical - uint64_t{i} * blockSize);
++                if (stored(i, bytes) && bytes < wanted) throw std::runtime_error("truncated stored CISO block");
++                if (!stored(i, bytes) && version == 2 && entries[i] >> 31)
++                    throw std::runtime_error("CISO v2 LZ4 blocks are unsupported");
++            }
++        }
++
++        void decode(DiscFile &file, size_t i, uint8_t *out) const
++        {
++            const uint64_t start = offset(i), length = offset(i + 1) - start;
++            const size_t wanted = static_cast<size_t>(std::min<uint64_t>(blockSize, logical - uint64_t{i} * blockSize));
++            if (stored(i, length))
++            {
++                file.read(start, out, wanted);
++                return;
++            }
++            if (chd_detail::inflate_file(file, start, length, out, blockSize) < wanted)
++                throw std::runtime_error("truncated CISO deflate block");
++        }
++    };
++}
++
++struct Ps2DiscImage::Impl
++{
++    std::filesystem::path path;
++    DiscFile file;
++    DiscContainerFormat format = DiscContainerFormat::Iso2048;
++    DiscMediaType media = DiscMediaType::Ps2Dvd;
++    TrackRange track;
++    std::optional<chd_detail::ChdReader> chd;
++    std::optional<CsoIndex> cso;
++    uint32_t layer1Start = 0;
++    using Index = std::unordered_map<std::string, DiscFileEntry>;
++    Index layer0Files_, layer1Files_;
++
++    size_t budget;
++    DiscCacheStats stats;
++    struct CachedBlock { uint32_t id; std::vector<uint8_t> bytes; };
++    std::list<CachedBlock> lru;
++    std::unordered_map<uint32_t, decltype(lru)::iterator> byBlock;
++
++    Impl(const std::filesystem::path &source, size_t cacheBudget)
++        : path(source), file(path), budget(cacheBudget)
++    {
++        const auto ext = path.extension().u8string();
++        const std::string suffix = upper(std::string(ext.begin(), ext.end()));
++        std::array<uint8_t, 8> magic{};
++        file.read_at(0, magic.data(), magic.size());
++        if (suffix == ".CUE")
++        {
++            format = DiscContainerFormat::CueBin;
++            track = openCue(path, file);
++        }
++        else if (suffix == ".CHD" || !std::memcmp(magic.data(), "MComprHD", 8))
++        {
++            format = DiscContainerFormat::Chd;
++            chd.emplace(file);
++            track.sectors = chd->sectorCount();
++            if (chd->isCd()) media = DiscMediaType::Ps2Cd;
++        }
++        else if (suffix == ".CSO" || !std::memcmp(magic.data(), "CISO", 4))
++        {
++            format = DiscContainerFormat::Cso;
++            cso.emplace(file);
++            track.sectors = cso->logical / kSector;
++        }
++        else
++        {
++            const unsigned mode = suffix == ".BIN" ? probeMode(file, 16) : 0;
++            if (mode)
++            {
++                format = DiscContainerFormat::Bin2352;
++                track.stride = kRawSector;
++                track.payload = mode == 1 ? 16 : 24;
++            }
++            if (file.size() % track.stride) throw std::runtime_error("partial sector at the end of the disc");
++            track.sectors = file.size() / track.stride;
++            if (mode && !probeMode(file, track.sectors - 1))
++            {
++                // A bare BIN can end in audio. Locate the end of the first contiguous data track.
++                uint64_t lo = 17, hi = track.sectors;
++                while (lo < hi)
++                {
++                    const uint64_t mid = lo + (hi - lo) / 2;
++                    if (probeMode(file, mid)) lo = mid + 1;
++                    else hi = mid;
++                }
++                track.sectors = lo;
++            }
++        }
++        if (!track.sectors || track.sectors > uint64_t{UINT32_MAX} + 1)
++            throw std::runtime_error("invalid disc sector count");
++        if (track.stride == kRawSector) media = DiscMediaType::Ps2Cd;
++        indexDisc();
++    }
++
++    const std::vector<uint8_t> &block(uint32_t id)
++    {
++        if (chd) id = chd->resolveHunk(id);
++        auto it = byBlock.find(id);
++        if (it != byBlock.end())
++        {
++            ++stats.hits;
++            lru.splice(lru.begin(), lru, it->second);
++            return it->second->bytes;
++        }
++
++        ++stats.misses;
++        std::vector<uint8_t> bytes(chd ? chd->hunkBytes() : cso->blockSize);
++        if (chd) chd->decodeHunk(id, bytes.data());
++        else cso->decode(file, id, bytes.data());
++
++        lru.push_front({id, std::move(bytes)});
++        try { byBlock.emplace(id, lru.begin()); }
++        catch (...) { lru.pop_front(); throw; }
++        stats.cachedBytes += lru.front().bytes.size();
++        while (stats.cachedBytes > budget && lru.size() > 1)
++        {
++            const auto &old = lru.back();
++            stats.cachedBytes -= old.bytes.size();
++            byBlock.erase(old.id);
++            lru.pop_back();
++            ++stats.evictions;
++        }
++        stats.cachedEntries = lru.size();
++        return lru.front().bytes;
++    }
++
++    void read(uint32_t lbn, uint32_t count, uint8_t *dst)
++    {
++        if (uint64_t{lbn} + count > track.sectors || uint64_t{count} * kSector > SIZE_MAX || (count && !dst))
++            throw std::runtime_error("sector read outside the disc or destination");
++        if (!count) return;
++        if (!chd && !cso)
++        {
++            uint64_t offset = track.offset + uint64_t{lbn} * track.stride;
++            if (track.stride == kSector)
++            {
++                file.read(offset, dst, size_t{count} * kSector);
++                return;
++            }
++            if (count == 1)
++            {
++                file.read(offset + track.payload, dst, kSector);
++                return;
++            }
++            std::array<uint8_t, 16 * kRawSector> raw;
++            while (count)
++            {
++                const auto n = std::min(count, 16u);
++                file.read(offset, raw.data(), n * kRawSector);
++                for (uint32_t i = 0; i < n; ++i)
++                    std::memcpy(dst + i * kSector, raw.data() + i * kRawSector + track.payload, kSector);
++                dst += n * kSector;
++                offset += n * kRawSector;
++                count -= n;
++            }
++            return;
++        }
++
++        const uint32_t unit = chd ? chd->hunkBytes() : cso->blockSize;
++        if (chd && chd->isCd())
++        {
++            uint64_t frame = chd->firstFrame() + lbn;
++            const uint32_t framesPerHunk = unit / kChdFrame;
++            while (count)
++            {
++                const auto &hunk = block(static_cast<uint32_t>(frame / framesPerHunk));
++                const auto within = static_cast<uint32_t>(frame % framesPerHunk);
++                const auto n = std::min(count, framesPerHunk - within);
++                for (uint32_t i = 0; i < n; ++i)
++                    std::memcpy(dst + i * kSector, chd->userData(hunk.data() + (within + i) * kChdFrame), kSector);
++                dst += n * kSector;
++                frame += n;
++                count -= n;
++            }
++            return;
++        }
++
++        uint64_t pos = uint64_t{lbn} * kSector;
++        size_t left = size_t{count} * kSector;
++        while (left)
++        {
++            const auto &data = block(static_cast<uint32_t>(pos / unit));
++            const size_t within = static_cast<size_t>(pos % unit);
++            const size_t n = std::min(left, data.size() - within);
++            std::memcpy(dst, data.data() + within, n);
++            dst += n;
++            pos += n;
++            left -= n;
++        }
++    }
++
++    void walk(Index &files, std::unordered_set<uint64_t> &seen, uint32_t base, uint32_t dir,
++              uint32_t size, const std::string &prefix, unsigned depth)
++    {
++        if (depth > 16 || size < 34 || size > kMaxDirectory) return;
++        const uint64_t start = uint64_t{base} + dir;
++        const uint32_t sectors = (size + kSector - 1) / kSector;
++        if (start + sectors > track.sectors || !seen.insert(start).second) return;
++
++        // ECMA-119 records cannot straddle a logical sector. Damage in one sector does not hide later siblings.
++        std::array<uint8_t, kSector> data;
++        for (uint32_t s = 0; s < sectors; ++s)
++        {
++            read(static_cast<uint32_t>(start + s), 1, data.data());
++            const size_t end = std::min(kSector, size - s * kSector);
++            for (size_t off = 0; off < end;)
++            {
++                const auto *record = data.data() + off;
++                const uint8_t length = record[0];
++                if (!length || off + length > end) break;
++                off += length;
++                if (length < 34) continue;
++                const uint8_t nameLen = record[32];
++                if (!nameLen || 33u + nameLen > length || (nameLen == 1 && record[33] <= 1)) continue;
++                const std::string_view name(reinterpret_cast<const char *>(record + 33), nameLen);
++                if (name.find_first_of("/\\") != name.npos || name.find('\0') != name.npos) continue;
++                const std::string leaf = isoKey(name);
++                if (leaf.empty()) continue;
++                const std::string key = prefix.empty() ? leaf : prefix + '/' + leaf;
++                const uint32_t lba = le32(record + 2), bytes = le32(record + 10);
++                const uint64_t absolute = uint64_t{base} + lba;
++                if (absolute > UINT32_MAX) continue;
++                const bool dirFlag = (record[25] & 2) != 0;
++                files.try_emplace(key, DiscFileEntry{static_cast<uint32_t>(absolute), bytes, dirFlag});
++                if (dirFlag) walk(files, seen, base, lba, bytes, key, depth + 1);
++            }
++        }
++    }
++
++    void indexLayer(Index &files, const uint8_t *pvd, uint32_t base)
++    {
++        const uint32_t root = le32(pvd + 158);
++        uint32_t size = le32(pvd + 166);
++        if (size < 34 && uint64_t{base} + root < track.sectors)
++        {
++            std::array<uint8_t, kSector> self;
++            read(base + root, 1, self.data());
++            if (self[0] >= 34 && le32(self.data() + 2) == root && self[32] == 1 && self[33] == 0)
++                size = le32(self.data() + 10);
++        }
++        std::unordered_set<uint64_t> seen;
++        walk(files, seen, base, root, size, {}, 0);
++    }
++
++    void indexDisc()
++    {
++        if (track.sectors <= 16) return;
++        std::array<uint8_t, kSector> pvd;
++        read(16, 1, pvd.data());
++        auto valid = [&pvd] { return pvd[0] == 1 && !std::memcmp(pvd.data() + 1, "CD001", 5); };
++        if (!valid()) return;
++        if (!std::memcmp(pvd.data() + 1024, "CD-XA001", 8)) media = DiscMediaType::Ps2Cd;
++        const uint64_t volume = le32(pvd.data() + 80);
++        indexLayer(layer0Files_, pvd.data(), 0);
++        if (volume < 32) return;
++        const uint64_t end = std::min(volume + 64, track.sectors);
++        for (uint64_t s = volume; s < end; ++s)
++        {
++            read(static_cast<uint32_t>(s), 1, pvd.data());
++            if (valid())
++            {
++                layer1Start = static_cast<uint32_t>(s - 16);
++                indexLayer(layer1Files_, pvd.data(), layer1Start);
++                break;
++            }
++        }
++    }
++};
++
++Ps2DiscImage::Ps2DiscImage() = default;
++Ps2DiscImage::~Ps2DiscImage() = default;
++
++bool Ps2DiscImage::open(const std::filesystem::path &path, size_t budget, std::string *errorOut)
++{
++    try
++    {
++        std::lock_guard lock(mutex_);
++        auto previous = std::move(image_);
++        const auto source = path; // May be in the previous image.
++        previous.reset();
++        image_ = std::make_unique<Impl>(source, budget);
++        if (errorOut) errorOut->clear();
++        return true;
++    }
++    catch (const std::exception &e)
++    {
++        if (errorOut) { try { *errorOut = e.what(); } catch (...) { errorOut->clear(); } }
++    }
++    catch (...)
++    {
++        if (errorOut) { try { *errorOut = "disc open failed"; } catch (...) { errorOut->clear(); } }
++    }
++    return false;
++}
++
++void Ps2DiscImage::close() { std::lock_guard lock(mutex_); image_.reset(); }
++bool Ps2DiscImage::isOpen() const { std::lock_guard lock(mutex_); return image_ != nullptr; }
++const std::filesystem::path &Ps2DiscImage::path() const
++{
++    static const std::filesystem::path empty;
++    std::lock_guard lock(mutex_);
++    return image_ ? image_->path : empty;
++}
++DiscContainerFormat Ps2DiscImage::format() const
++{
++    std::lock_guard lock(mutex_);
++    return image_ ? image_->format : DiscContainerFormat::None;
++}
++DiscMediaType Ps2DiscImage::mediaType() const
++{
++    std::lock_guard lock(mutex_);
++    return image_ ? image_->media : DiscMediaType::Unknown;
++}
++uint64_t Ps2DiscImage::sectorCount() const { std::lock_guard lock(mutex_); return image_ ? image_->track.sectors : 0; }
++uint32_t Ps2DiscImage::layer1Start() const { std::lock_guard lock(mutex_); return image_ ? image_->layer1Start : 0; }
++size_t Ps2DiscImage::fileCount() const
++{
++    std::lock_guard lock(mutex_);
++    return image_ ? image_->layer0Files_.size() + image_->layer1Files_.size() : 0;
++}
++DiscCacheStats Ps2DiscImage::cacheStats() const
++{
++    std::lock_guard lock(mutex_);
++    return image_ ? image_->stats : DiscCacheStats{};
++}
++
++bool Ps2DiscImage::readSectors(uint32_t lbn, uint32_t count, uint8_t *dst) const
++{
++    try
++    {
++        std::lock_guard lock(mutex_);
++        if (!image_) return false;
++        image_->read(lbn, count, dst);
++        return true;
++    }
++    catch (...) { return false; }
++}
++
++bool Ps2DiscImage::findFile(std::string_view path, DiscFileEntry &out, int layer) const
++{
++    try
++    {
++        std::lock_guard lock(mutex_);
++        if (!image_) return false;
++        const std::string key = isoKey(path);
++        const auto *first = &image_->layer0Files_, *second = &image_->layer1Files_;
++        if (layer != 0) std::swap(first, second);
++        for (const auto *files : {first, second})
++        {
++            auto it = files->find(key);
++            if (it != files->end()) { out = it->second; return true; }
++        }
++    }
++    catch (...) {}
++    return false;
++}
++} // namespace ps2x::iop
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index 6f1d4e4..e28a07a 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -6,0 +7 @@
++#include "ps2x/iop/ps2_disc_image.h"
+@@ -280 +281 @@ namespace ps2x::iop::detail
+-                cpu.gpr[2] = searchFile(a0, a1) ? 1u : 0u;
++                cpu.gpr[2] = searchFile(a0, a1, 0) ? 1u : 0u;
+@@ -288 +289,3 @@ namespace ps2x::iop::detail
+-                cpu.gpr[2] = kCdvdTypePs2Dvd;
++            {
++                const auto disc = activeDisc();
++                cpu.gpr[2] = disc ? static_cast<uint32_t>(disc->mediaType()) : kCdvdTypePs2Dvd;
+@@ -289,0 +293 @@ namespace ps2x::iop::detail
++            }
+@@ -315,0 +320,3 @@ namespace ps2x::iop::detail
++                case -22: // Layer information is available.
++                    cpu.gpr[2] = 1u;
++                    return true;
+@@ -357,0 +365,13 @@ namespace ps2x::iop::detail
++            case 83: // sceCdReadDvdDualInfo
++            {
++                const auto disc = activeDisc();
++                const uint32_t start = disc ? disc->layer1Start() : 0u;
++                if (a0) memory.write32(a0, start != 0 ? 1u : 0u);
++                if (a1) memory.write32(a1, start);
++                cpu.gpr[2] = 1u;
++                return true;
++            }
++            case 84: // sceCdLayerSearchFile
++                cpu.gpr[2] = searchFile(a0, a1, static_cast<int>(a2)) ? 1u : 0u;
++                return true;
++
+@@ -387 +407 @@ namespace ps2x::iop::detail
+-        void closeFiles()
++        void closeLocalImage()
+@@ -388,0 +409,3 @@ namespace ps2x::iop::detail
++            localImage.reset();
++            localPath.clear();
++            allowHostImage = false;
+@@ -391,0 +415,34 @@ namespace ps2x::iop::detail
++        }
++
++        std::shared_ptr<Ps2DiscImage> activeDisc()
++        {
++            if (auto shared = host.sharedDiscImage(); shared && shared->isOpen())
++            {
++                if (!localPath.empty()) closeLocalImage();
++                return shared;
++            }
++            const auto path = host.hostPath(HostPathKind::CdImage);
++            if (path != localPath)
++            {
++                closeLocalImage();
++                localPath = path;
++                if (!path.empty())
++                {
++                    const std::filesystem::path file(std::u8string(path.begin(), path.end()));
++                    auto image = std::make_shared<Ps2DiscImage>();
++                    if (image->open(file))
++                        localImage = std::move(image);
++                    else
++                    {
++                        // A host may supply a synthetic byte stream with no filesystem path.
++                        std::error_code ec;
++                        allowHostImage = !std::filesystem::exists(file, ec) && !ec;
++                    }
++                }
++            }
++            return localImage;
++        }
++
++        void closeFiles()
++        {
++            closeLocalImage();
+@@ -609 +666 @@ namespace ps2x::iop::detail
+-        bool searchFile(uint32_t resultAddress, uint32_t nameAddress)
++        bool searchFile(uint32_t resultAddress, uint32_t nameAddress, int layer)
+@@ -615,3 +672,17 @@ namespace ps2x::iop::detail
+-            IsoNode *node = findVirtualIsoNode(guestPath);
+-            if (!node)
+-                return false;
++            DiscFileEntry entry;
++            std::string leaf;
++            if (const auto disc = activeDisc())
++            {
++                if (!disc->findFile(guestPath, entry, layer)) return false;
++                std::string_view name(guestPath);
++                name = name.substr(0, name.find_last_not_of(" \t\r\n") + 1);
++                name.remove_prefix(name.find_last_of("/\\:") + 1);
++                leaf = normalizedIsoComponent(name);
++            }
++            else
++            {
++                IsoNode *node = findVirtualIsoNode(guestPath);
++                if (!node) return false;
++                entry = {node->lsn, node->size, node->directory};
++                leaf = normalizedIsoComponent(node->identifier);
++            }
+@@ -621,3 +692,2 @@ namespace ps2x::iop::detail
+-            writeLe32(result.data(), node->lsn);
+-            writeLe32(result.data() + 4u, node->size);
+-            const std::string leaf = normalizedIsoComponent(node->identifier);
++            writeLe32(result.data(), entry.lbn);
++            writeLe32(result.data() + 4u, entry.size);
+@@ -625 +695 @@ namespace ps2x::iop::detail
+-            result[24u] = node->directory ? 2u : 0u;
++            result[24u] = entry.isDirectory ? 2u : 0u;
+@@ -690,2 +760,4 @@ namespace ps2x::iop::detail
+-            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
+-            if (!imagePath.empty())
++            const auto disc = activeDisc();
++            if (disc)
++                read = disc->readSectors(lsn, sectors, bytes.data());
++            else if (allowHostImage)
+@@ -694 +766 @@ namespace ps2x::iop::detail
+-                    imageHandle = host.openHostFile(imagePath);
++                    imageHandle = host.openHostFile(localPath);
+@@ -707 +779 @@ namespace ps2x::iop::detail
+-            if (!read && buildVirtualIso())
++            if (!disc && !imageHandle && !read && buildVirtualIso())
+@@ -740,0 +813,3 @@ namespace ps2x::iop::detail
++        std::shared_ptr<Ps2DiscImage> localImage;
++        std::string localPath;
++        bool allowHostImage = false;
+diff --git a/ps2xIOP/tests/disc_test_image.h b/ps2xIOP/tests/disc_test_image.h
+new file mode 100644
+index 0000000..025ac17
+--- /dev/null
++++ b/ps2xIOP/tests/disc_test_image.h
+@@ -0,0 +1,109 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace disc_test
++{
++    using Bytes = std::vector<uint8_t>;
++    constexpr uint32_t sector = 2048, volume = 48, root = 20, directory = 21, payload = 26;
++
++    inline void be32(uint8_t *p, uint32_t value)
++    {
++        for (unsigned i = 0; i < 4; ++i) p[3 - i] = static_cast<uint8_t>(value >> (i * 8));
++    }
++
++    inline void both32(uint8_t *p, uint32_t value)
++    {
++        be32(p + 4, value);
++        std::reverse_copy(p + 4, p + 8, p);
++    }
++
++    inline size_t record(Bytes &image, size_t pos, std::string_view name, uint32_t lbn, uint32_t size, bool dir)
++    {
++        const size_t length = (34 + name.size()) & ~size_t{1};
++        uint8_t *p = image.data() + pos;
++        std::fill_n(p, length, uint8_t{0});
++        p[0] = static_cast<uint8_t>(length);
++        both32(p + 2, lbn);
++        both32(p + 10, size);
++        p[25] = dir ? 2 : 0;
++        p[32] = static_cast<uint8_t>(name.size());
++        std::memcpy(p + 33, name.data(), name.size());
++        return pos + length;
++    }
++
++    inline void layer(Bytes &image, uint32_t base)
++    {
++        const size_t pvd = (base + 16) * sector;
++        std::memcpy(image.data() + pvd, "\1CD001\1", 7);
++        both32(image.data() + pvd + 80, volume);
++        record(image, pvd + 156, std::string_view("\0", 1), root, sector, true);
++        size_t pos = record(image, (base + root) * sector, std::string_view("\0", 1), root, sector, true);
++        pos = record(image, pos, "DIR", directory, sector, true);
++        record(image, pos, base ? "ONLY1;1" : "ONLY0;1", payload + 1, 1, false);
++        record(image, (base + directory) * sector, "SAME.BIN;1", payload, base ? 37 : 16, false);
++        std::fill_n(image.data() + (base + payload) * sector, sector, static_cast<uint8_t>(base ? 0xb2 : 0xa1));
++        image[(base + payload + 1) * sector] = base ? 1 : 0;
++    }
++
++    inline Bytes iso(uint32_t layer1 = 0)
++    {
++        Bytes image((layer1 + volume) * sector);
++        layer(image, 0);
++        if (layer1) layer(image, layer1);
++        return image;
++    }
++
++    inline Bytes bin(const Bytes &iso, unsigned mode)
++    {
++        Bytes raw(iso.size() / sector * 2352);
++        for (size_t i = 0; i < iso.size() / sector; ++i)
++        {
++            auto *frame = raw.data() + i * 2352;
++            std::fill_n(frame + 1, 10, uint8_t{0xff});
++            frame[15] = static_cast<uint8_t>(mode);
++            std::copy_n(iso.data() + i * sector, sector, frame + (mode == 1 ? 16 : 24));
++        }
++        return raw;
++    }
++
++    inline Bytes chd(const Bytes &iso)
++    {
++        // Uncompressed CHD v5, two DVD sectors per hunk. Block zero holds the header and map.
++        constexpr uint32_t hunk = 2 * sector;
++        const uint32_t count = static_cast<uint32_t>((iso.size() + hunk - 1) / hunk);
++        Bytes image((count + 1) * hunk);
++        std::memcpy(image.data(), "MComprHD", 8);
++        be32(image.data() + 8, 124);
++        be32(image.data() + 12, 5);
++        be32(image.data() + 36, static_cast<uint32_t>(iso.size()));
++        be32(image.data() + 44, 124);
++        be32(image.data() + 56, hunk);
++        be32(image.data() + 60, sector);
++        for (uint32_t i = 0; i < count; ++i) be32(image.data() + 124 + i * 4, i + 1);
++        std::copy(iso.begin(), iso.end(), image.begin() + hunk);
++        return image;
++    }
++
++    inline void write(const std::filesystem::path &path, const Bytes &bytes)
++    {
++        std::ofstream out(path, std::ios::binary);
++        out.exceptions(std::ios::failbit | std::ios::badbit);
++        out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
++        out.close();
++    }
++
++    inline void text(const std::filesystem::path &path, std::string_view value)
++    {
++        write(path, Bytes(value.begin(), value.end()));
++    }
++}
+diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+index ffaa487..6e28b1c 100644
+--- a/ps2xIOP/tests/iop_import_tests.cpp
++++ b/ps2xIOP/tests/iop_import_tests.cpp
+@@ -0,0 +1,2 @@
++#include "disc_test_image.h"
++#include "ps2x/iop/ps2_disc_image.h"
+@@ -62,0 +65 @@ namespace
++            if (kind == HostPathKind::CdImage) return image;
+@@ -65,0 +69,4 @@ namespace
++        std::shared_ptr<Ps2DiscImage> sharedDiscImage() const override { return shared; }
++        std::string image;
++        std::shared_ptr<Ps2DiscImage> shared;
++
+@@ -277,0 +285,70 @@ namespace
++    bool testCdvdDiscImages()
++    {
++        namespace fs = std::filesystem;
++        using namespace disc_test;
++        const auto folder = fs::temp_directory_path() / ("ps2-iop-disc-" + std::to_string(
++            std::chrono::steady_clock::now().time_since_epoch().count()));
++        fs::create_directory(folder);
++        struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{folder};
++        write(folder / "dual.iso", iso(volume));
++        write(folder / "data.bin", bin(iso(), 2));
++        text(folder / "disc.cue", "FILE data.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n");
++        text(folder / "loose.txt", "loose");
++
++        CdRootHost host(folder);
++        IopMemory memory;
++        IopKernel kernel(memory);
++        kernel.reset();
++        IopCdvd cdvd(host, memory, kernel);
++        const auto call = [&](uint16_t ordinal, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0)
++        {
++            IopCpuState cpu{};
++            cpu.gpr[4] = a0;
++            cpu.gpr[5] = a1;
++            cpu.gpr[6] = a2;
++            return cdvd.dispatchImport(ordinal, cpu) ? cpu.gpr[2] : UINT32_MAX;
++        };
++        constexpr uint32_t result = 0x2400, path = 0x2480;
++        const uint32_t buf = memory.allocate(sector);
++        if (!expect(buf != 0, "allocate IOP transfer buffer")) return false;
++        const auto search = [&](uint16_t ordinal, const char *name, unsigned layer = 0)
++        {
++            memory.writeRam(path, name, std::strlen(name) + 1);
++            return call(ordinal, result, path, layer);
++        };
++        const auto setImage = [&](const char *name)
++        {
++            const auto bytes = (folder / name).u8string();
++            host.image.assign(bytes.begin(), bytes.end());
++        };
++        setImage("dual.iso");
++        if (!expect(call(12) == 0x14 && call(50, static_cast<uint32_t>(-22)) == 1, "DVD media and layer control") ||
++            !expect(call(83, buf, buf + 4) == 1 && memory.read32(buf) == 1 && memory.read32(buf + 4) == volume, "DVD9 geometry") ||
++            !expect(search(10, "cdrom0:\\Dir\\Same.bin;1") == 1 && memory.read32(result) == payload &&
++                    memory.readString(result + 8, 16) == "SAME.BIN", "plain search selects layer zero") ||
++            !expect(search(84, "dir/same.bin", 1) == 1 && memory.read32(result) == volume + payload &&
++                    memory.read32(result + 4) == 37, "layer one duplicate") ||
++            !expect(search(84, "dir/same.bin", 0) == 1 && memory.read32(result) == payload, "layer zero duplicate") ||
++            !expect(search(84, "DIR", 1) == 1 && memory.read8(result + 24) == 2, "IOP directory flag") ||
++            !expect(search(10, "loose.txt") == 0, "mounted image hides the loose root"))
++            return false;
++
++        cdvd.changeMedia();
++        if (!expect(fs::remove(folder / "dual.iso"), "changeMedia releases the old image")) return false;
++        setImage("disc.cue");
++        if (!expect(call(12) == 0x12 && call(83, buf, buf + 4) == 1 &&
++                    memory.read32(buf) == 0 && memory.read32(buf + 4) == 0, "CD media and geometry") ||
++            !expect(call(6, payload, 1, buf) == 1 && memory.read8(buf) == 0xa1, "2352-byte BIN user data") ||
++            !expect(call(6, volume, 1, buf) == 0, "image read failures do not use the loose root"))
++            return false;
++        cdvd.reset();
++        if (!expect(fs::remove(folder / "data.bin"), "reset releases CUE backing file")) return false;
++        host.shared = std::make_shared<Ps2DiscImage>();
++        write(folder / "shared.chd", chd(iso()));
++        if (!expect(host.shared->open(folder / "shared.chd"), "shared CHD")) return false;
++        if (!expect(call(6, payload, 1, buf) == 1, "shared host image takes priority")) return false;
++        const auto hits = host.shared->cacheStats().hits;
++        return expect(call(6, payload, 1, buf) == 1 && host.shared->cacheStats().hits == hits + 1,
++                      "cdvdman uses the host's hunk cache");
++    }
++
+@@ -401 +478 @@ int main()
+-        !testTimrmanPeriodicCallback() || !testSysmemUnifiedPool())
++        !testCdvdDiscImages() || !testTimrmanPeriodicCallback() || !testSysmemUnifiedPool())
+diff --git a/ps2xRuntime/include/ps2_call_list.h b/ps2xRuntime/include/ps2_call_list.h
+index 94a6fa1..b8130de 100644
+--- a/ps2xRuntime/include/ps2_call_list.h
++++ b/ps2xRuntime/include/ps2_call_list.h
+@@ -309,0 +310,2 @@
++    X(sceCdLayerSearchFile)                   \
++    X(sceCdReadDvdDualInfo)                   \
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index 277c054..d95523c 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -200 +199,0 @@ namespace ps2_stubs
+-            g_cdStreamingLbn = lbn;
+@@ -201,0 +201 @@ namespace ps2_stubs
++            g_cdStreamingLbn = lbn;
+@@ -207,0 +208 @@ namespace ps2_stubs
++        const auto disc = currentCdImage();
+@@ -215,2 +216,2 @@ namespace ps2_stubs
+-        snapshot.imageSizeBytes = g_cdImageSizeBytes;
+-        snapshot.imageSizeValid = g_cdImageSizeValid;
++        snapshot.imageSizeBytes = disc ? disc->sectorCount() * kCdSectorSize : 0;
++        snapshot.imageSizeValid = disc != nullptr;
+@@ -219 +220 @@ namespace ps2_stubs
+-        snapshot.imageSizePath = g_cdImageSizePath;
++        snapshot.imageSizePath = snapshot.cdImage;
+@@ -418,2 +419,2 @@ namespace ps2_stubs
+-        // SCECdPS2DVD
+-        setReturnS32(ctx, 0x14);
++        const auto disc = currentCdImage();
++        setReturnS32(ctx, disc ? static_cast<int32_t>(disc->mediaType()) : 0x14);
+@@ -585 +586 @@ namespace ps2_stubs
+-    void sceCdSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    static void cdSearchFile(uint8_t *rdram, R5900Context *ctx, int layer)
+@@ -643,5 +644 @@ namespace ps2_stubs
+-        bool found = registerCdFile(path, entry);
+-        CdFileEntry resolvedEntry = entry;
+-        std::string resolvedPath;
+-
+-        if (!found)
++        if (!registerCdFile(path, entry, layer))
+@@ -671 +668 @@ namespace ps2_stubs
+-        if (!writeCdSearchResult(rdram, fileAddr, path, resolvedEntry))
++        if (!writeCdSearchResult(rdram, fileAddr, path, entry))
+@@ -678,2 +675,2 @@ namespace ps2_stubs
+-        g_cdStreamingLbn = resolvedEntry.baseLbn;
+-        g_cdStreamingEndLbn = resolvedEntry.baseLbn + resolvedEntry.sectors;
++        g_cdStreamingLbn = entry.baseLbn;
++        g_cdStreamingEndLbn = entry.baseLbn + entry.sectors;
+@@ -685,2 +682,2 @@ namespace ps2_stubs
+-                std::fprintf(stderr, "[cd-search] %s lsn %u size %u\n", sanitizeForLog(path).c_str(), resolvedEntry.baseLbn,
+-                             resolvedEntry.sizeBytes);
++                std::fprintf(stderr, "[cd-search] %s lsn %u size %u\n", sanitizeForLog(path).c_str(), entry.baseLbn,
++                             entry.sizeBytes);
+@@ -691,3 +688,3 @@ namespace ps2_stubs
+-                                                       << "\" lsn=0x" << std::hex << resolvedEntry.baseLbn
+-                                                       << " size=0x" << resolvedEntry.sizeBytes
+-                                                       << " sectors=0x" << resolvedEntry.sectors
++                                                       << "\" lsn=0x" << std::hex << entry.baseLbn
++                                                       << " size=0x" << entry.sizeBytes
++                                                       << " sectors=0x" << entry.sectors
+@@ -698,0 +696,25 @@ namespace ps2_stubs
++    void sceCdSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
++    {
++        cdSearchFile(rdram, ctx, 0);
++    }
++
++    void sceCdLayerSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
++    {
++        cdSearchFile(rdram, ctx, static_cast<int>(getRegU32(ctx, 6)));
++    }
++
++    void sceCdReadDvdDualInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
++    {
++        const auto disc = currentCdImage();
++        const uint32_t start = disc ? disc->layer1Start() : 0u;
++        const uint32_t dual = start != 0 ? 1u : 0u;
++        const auto store = [&](uint32_t address, uint32_t value)
++        {
++            if (address)
++                if (auto *dst = getMemPtr(rdram, address, sizeof(value))) std::memcpy(dst, &value, sizeof(value));
++        };
++        store(getRegU32(ctx, 4), dual);
++        store(getRegU32(ctx, 5), start);
++        setReturnS32(ctx, 1);
++    }
++
+@@ -1064,2 +1086,3 @@ namespace ps2_stubs
+-            IsoFileEntry entry;
+-            if (!findIsoFile(path, entry))
++            ps2x::iop::DiscFileEntry entry;
++            const auto disc = currentCdImage();
++            if (!disc || !disc->findFile(path, entry))
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+index dd5bae9..e4e1885 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+@@ -67,0 +68,2 @@ namespace ps2_stubs
++    void sceCdLayerSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void sceCdReadDvdDualInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+index c91e4d7..396bc7f 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+@@ -0,0 +1 @@
++#include "../../../ps2_disc.h"
+@@ -18,0 +20 @@ namespace
++        bool isDirectory = false;
+@@ -27,3 +29 @@ namespace
+-    std::filesystem::path g_cdImageSizePath;
+-    uint64_t g_cdImageSizeBytes = 0;
+-    bool g_cdImageSizeValid = false;
++    uint64_t g_cdMediaVersion = 0;
+@@ -84,0 +85 @@ namespace
++        path.erase(0, path.find_first_not_of(" \t\r\n"));
+@@ -188,4 +189 @@ namespace
+-    // [DoD] File table of the configured disc image (ISO9660), keyed by upper-case path without ";1".
+-    // With a disc image the game gets the files' real sector numbers, the same ones the IOP side (CRI ADX)
+-    // reads from the image, instead of pseudo LBNs (which start at 0x100000 and overlap real DVD sectors).
+-    struct IsoFileEntry
++    std::shared_ptr<ps2x::iop::Ps2DiscImage> currentCdImage()
+@@ -193,137 +191,15 @@ namespace
+-        uint32_t lbn = 0;
+-        uint32_t size = 0;
+-    };
+-    std::unordered_map<std::string, IsoFileEntry> g_isoFiles;
+-    std::filesystem::path g_isoFilesImage;
+-
+-    // lbnBase: first sector of the layer the directory belongs to (0, or a DVD9's layer 1 start, whose own file system
+-    // counts sectors from there); entries are stored with absolute sector numbers.
+-    void indexIsoDirectory(std::ifstream &image, uint32_t lbn, uint32_t size, const std::string &prefix, int depth,
+-                           uint32_t lbnBase = 0u)
+-    {
+-        if (depth > 8 || size == 0u || size > 0x100000u)
+-            return;
+-        std::vector<uint8_t> dir(size);
+-        image.seekg((static_cast<std::streamoff>(lbnBase) + lbn) * 2048, std::ios::beg);
+-        if (!image.read(reinterpret_cast<char *>(dir.data()), size))
+-            return;
+-        for (uint32_t pos = 0; pos < size;)
+-        {
+-            const uint8_t len = dir[pos];
+-            if (len == 0u)
+-            {
+-                pos = (pos / 2048u + 1u) * 2048u;
+-                continue;
+-            }
+-            if (pos + 33u > size || pos + len > size)
+-                break;
+-            uint32_t entryLbn = 0, entrySize = 0;
+-            std::memcpy(&entryLbn, &dir[pos + 2u], 4);
+-            std::memcpy(&entrySize, &dir[pos + 10u], 4);
+-            const bool isDir = (dir[pos + 25u] & 2u) != 0u;
+-            const uint8_t nameLen = dir[pos + 32u];
+-            std::string name(reinterpret_cast<const char *>(&dir[pos + 33u]), std::min<uint32_t>(nameLen, len - 33u));
+-            pos += len;
+-            if (nameLen == 1u && (name[0] == 0 || name[0] == 1))
+-                continue;
+-            name = stripIsoVersionSuffix(std::move(name));
+-            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+-            const std::string path = prefix.empty() ? name : prefix + "/" + name;
+-            if (isDir)
+-                indexIsoDirectory(image, entryLbn, entrySize, path, depth + 1, lbnBase);
+-            else
+-                g_isoFiles.try_emplace(path, IsoFileEntry{lbnBase + entryLbn, entrySize}); // layer 0 first
+-        }
+-    }
+-
+-    // [DoD] A PS2 DVD9 whose layer 1 has its own volume descriptors (Onimusha_JP_DVD9.iso, the merged release: disc 1's
+-    // files on layer 0, disc 2's own files on layer 1) answers sceCdLayerSearchFile(..., 1) with layer start + the
+-    // sector in that file system. Layer 0's volume size marks the end of the layer; its descriptors sit 16 sectors
+-    // past the layer start. Returns the start sector, or 0 when the image has no such second layer.
+-    uint32_t isoLayer1Start(std::ifstream &image, const std::array<uint8_t, 2048> &pvd0, uint64_t imageSectors)
+-    {
+-        uint32_t volume = 0;
+-        std::memcpy(&volume, &pvd0[80], 4);
+-        for (const uint32_t start : {volume - 16u, volume})
+-        {
+-            if (volume < 32u || static_cast<uint64_t>(start) + 17u > imageSectors)
+-                continue;
+-            std::array<uint8_t, 2048> pvd{};
+-            image.clear();
+-            image.seekg((static_cast<std::streamoff>(start) + 16) * 2048, std::ios::beg);
+-            if (image.read(reinterpret_cast<char *>(pvd.data()), pvd.size()) && pvd[0] == 1u &&
+-                std::memcmp(&pvd[1], "CD001", 5) == 0)
+-                return start;
+-        }
+-        return 0u;
+-    }
+-
+-    bool findIsoFile(const std::string &ps2Path, IsoFileEntry &out)
+-    {
+-        const std::filesystem::path image = getCdImagePath();
+-        if (image.empty())
+-            return false;
+-        if (g_isoFilesImage != image)
+-        {
+-            g_isoFiles.clear();
+-            g_isoFilesImage = image;
+-            std::ifstream in(image, std::ios::binary);
+-            std::array<uint8_t, 2048> pvd{};
+-            in.seekg(16 * 2048, std::ios::beg);
+-            if (in.read(reinterpret_cast<char *>(pvd.data()), pvd.size()) && std::memcmp(&pvd[1], "CD001", 5) == 0)
+-            {
+-                uint32_t rootLbn = 0, rootSize = 0;
+-                std::memcpy(&rootLbn, &pvd[156 + 2], 4);
+-                std::memcpy(&rootSize, &pvd[156 + 10], 4);
+-                indexIsoDirectory(in, rootLbn, rootSize, "", 0);
+-                std::error_code sizeError;
+-                const uint64_t imageSectors = std::filesystem::file_size(image, sizeError) / 2048u;
+-                if (const uint32_t layer1 = sizeError ? 0u : isoLayer1Start(in, pvd, imageSectors))
+-                {
+-                    std::array<uint8_t, 2048> pvd1{};
+-                    in.clear();
+-                    in.seekg((static_cast<std::streamoff>(layer1) + 16) * 2048, std::ios::beg);
+-                    if (in.read(reinterpret_cast<char *>(pvd1.data()), pvd1.size()))
+-                    {
+-                        const size_t before = g_isoFiles.size();
+-                        std::memcpy(&rootLbn, &pvd1[156 + 2], 4);
+-                        std::memcpy(&rootSize, &pvd1[156 + 10], 4);
+-                        indexIsoDirectory(in, rootLbn, rootSize, "", 0, layer1);
+-                        std::cerr << "[cd] DVD9 layer 1 at sector " << layer1 << ": " << (g_isoFiles.size() - before)
+-                                  << " more files" << std::endl;
+-                    }
+-                }
+-            }
+-            std::cerr << "[cd] indexed " << g_isoFiles.size() << " files of " << image.string() << std::endl;
+-        }
+-        std::string key = normalizeCdPathNoPrefix(ps2Path);
+-        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+-        auto it = g_isoFiles.find(key);
+-        if (it == g_isoFiles.end())
+-            return false;
+-        out = it->second;
+-        return true;
+-    }
+-
+-    bool tryGetCdImageTotalSectors(uint64_t &totalSectorsOut)
+-    {
+-        const std::filesystem::path imagePath = getCdImagePath();
+-        if (imagePath.empty())
+-        {
+-            return false;
+-        }
+-
+-        if (!g_cdImageSizeValid || g_cdImageSizePath != imagePath)
+-        {
+-            std::error_code ec;
+-            g_cdImageSizeBytes = static_cast<uint64_t>(std::filesystem::file_size(imagePath, ec));
+-            g_cdImageSizePath = imagePath;
+-            g_cdImageSizeValid = !ec;
+-        }
+-        if (!g_cdImageSizeValid)
+-        {
+-            return false;
+-        }
+-
+-        totalSectorsOut = g_cdImageSizeBytes / static_cast<uint64_t>(kCdSectorSize);
+-        return true;
++        uint64_t version;
++        auto disc = ps2GetSharedDiscImage(&version);
++        if (version != g_cdMediaVersion)
++        {
++            g_cdFilesByKey.clear();
++            g_cdLeafIndex.clear();
++            g_cdLoosePathIndex.clear();
++            g_cdLeafIndexRoot.clear();
++            g_cdLeafIndexBuilt = false;
++            g_nextPseudoLbn = kCdPseudoLbnStart;
++            g_cdStreamingLbn = 0;
++            g_cdStreamingEndLbn = UINT32_MAX;
++            g_cdMediaVersion = version;
++        }
++        return disc;
+@@ -449 +325 @@ namespace
+-    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
++    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut, int layer = 0)
+@@ -451 +327,2 @@ namespace
+-        const std::string key = cdPathKey(ps2Path);
++        const auto disc = currentCdImage();
++        std::string key = cdPathKey(ps2Path);
+@@ -457,0 +335 @@ namespace
++        if (disc) key.insert(0, layer == 0 ? "0:" : "1:");
+@@ -466,2 +344 @@ namespace
+-        IsoFileEntry isoFile;
+-        if (findIsoFile(ps2Path, isoFile))
++        if (disc)
+@@ -469,7 +346 @@ namespace
+-            // No host path: reads of these sectors go straight to the disc image.
+-            CdFileEntry entry;
+-            entry.sizeBytes = isoFile.size;
+-            entry.baseLbn = isoFile.lbn;
+-            entry.sectors = sectorsForBytes(isoFile.size);
+-            g_cdFilesByKey.emplace(key, entry);
+-            entryOut = entry;
++            // A search miss is a successful drive command. The mounted disc defines its entire namespace.
+@@ -476,0 +348,4 @@ namespace
++            ps2x::iop::DiscFileEntry found;
++            if (!disc->findFile(ps2Path, found, layer)) return false;
++            entryOut = {{}, found.size, found.lbn, sectorsForBytes(found.size), found.isDirectory};
++            g_cdFilesByKey.emplace(key, entryOut);
+@@ -479,9 +353,0 @@ namespace
+-        // [DoD] With a disc image the image's own directory is the disc. The host folder beside the ELF holds disc 1's
+-        // boot files, and finding disc 1's boot file there while disc 2 is in makes a multi-disc game take disc 2 for
+-        // disc 1. The search itself worked: sceCdGetError stays SCECdErNO, which games read as "not on this disc"
+-        // (DoD's 0x153390 retries the search on any other error).
+-        if (!g_isoFiles.empty() && g_isoFilesImage == getCdImagePath())
+-        {
+-            g_lastCdError = 0;
+-            return false;
+-        }
+@@ -611,0 +478 @@ namespace
++        const auto disc = currentCdImage();
+@@ -627,2 +494 @@ namespace
+-        const std::filesystem::path cdImage = getCdImagePath();
+-        if (!cdImage.empty())
++        if (disc)
+@@ -630,2 +496,4 @@ namespace
+-            uint64_t totalSectors = 0;
+-            if (tryGetCdImageTotalSectors(totalSectors))
++            const uint64_t fullBytes = uint64_t{sectors} * kCdSectorSize;
++            g_lastCdError = -1;
++            if (!dst || byteCount > fullBytes || uint64_t{lbn} + sectors > disc->sectorCount()) return false;
++            if (byteCount == fullBytes)
+@@ -633,3 +501,8 @@ namespace
+-                const uint64_t start = static_cast<uint64_t>(lbn);
+-                const uint64_t end = start + static_cast<uint64_t>(sectors);
+-                if (start >= totalSectors || end > totalSectors)
++                if (!disc->readSectors(lbn, sectors, dst)) return false;
++            }
++            else
++            {
++                // The guest buffer ends partway through the request. Only the final partial sector needs scratch.
++                const uint32_t whole = static_cast<uint32_t>(byteCount / kCdSectorSize);
++                if (!disc->readSectors(lbn, whole, dst)) return false;
++                if (const size_t tail = byteCount % kCdSectorSize)
+@@ -637,2 +510,3 @@ namespace
+-                    g_lastCdError = -1;
+-                    return false;
++                    std::array<uint8_t, kCdSectorSize> sector;
++                    if (!disc->readSectors(lbn + whole, 1, sector.data())) return false;
++                    std::memcpy(dst + byteCount - tail, sector.data(), tail);
+@@ -641,3 +515,2 @@ namespace
+-
+-            const uint64_t offset = static_cast<uint64_t>(lbn) * kCdSectorSize;
+-            return readHostRange(cdImage, offset, dst, byteCount);
++            g_lastCdError = 0;
++            return true;
+@@ -654,0 +528 @@ namespace
++        const auto disc = currentCdImage();
+@@ -664,7 +538 @@ namespace
+-        uint64_t totalSectors = 0;
+-        if (tryGetCdImageTotalSectors(totalSectors))
+-        {
+-            return static_cast<uint64_t>(lbn) < totalSectors;
+-        }
+-
+-        return false;
++        return disc && lbn < disc->sectorCount();
+@@ -674,0 +543 @@ namespace
++        currentCdImage();
+@@ -710,4 +579,6 @@ namespace
+-        std::filesystem::path leafPath(normalizeCdPathNoPrefix(ps2Path));
+-        std::string leaf = leafPath.filename().string();
+-        leaf = stripIsoVersionSuffix(std::move(leaf));
+-        std::strncpy(reinterpret_cast<char *>(packed.data() + 8), leaf.c_str(), 15);
++        const std::string normalized = normalizeCdPathNoPrefix(ps2Path);
++        std::string leaf = normalized.substr(normalized.find_last_of('/') + 1);
++        for (char &c : leaf)
++            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
++        std::memcpy(packed.data() + 8, leaf.data(), std::min<size_t>(leaf.size(), 16));
++        packed[24] = entry.isDirectory ? 2u : 0u;
+diff --git a/ps2xRuntime/src/lib/ps2_disc.h b/ps2xRuntime/src/lib/ps2_disc.h
+index 45c1e69..d693eac 100644
+--- a/ps2xRuntime/src/lib/ps2_disc.h
++++ b/ps2xRuntime/src/lib/ps2_disc.h
+@@ -3 +3 @@
+-#include <filesystem>
++#include "ps2x/iop/ps2_disc_image.h"
+@@ -5,3 +5,3 @@
+-// [DoD] Disc change: switches PS2Runtime's CdImage path while the IOP (which may run on its own thread and reads that
+-// path) is held, and closes the IOP cdvd's open image. Defined in ps2_runtime.cpp; used by Kernel/Stubs/CD.cpp, which
+-// also drops the EE-side file table of the old disc.
++// Generation changes on media or loose-root replacement so EE file registrations can expire together.
++std::shared_ptr<ps2x::iop::Ps2DiscImage> ps2GetSharedDiscImage(uint64_t *generation = nullptr);
++void ps2ResetSharedDiscImage();
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index cc46a37..ecb023d 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -2,0 +3 @@
++#include "ps2_disc.h"
+@@ -925,0 +927,5 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
++std::shared_ptr<ps2x::iop::Ps2DiscImage> PS2IopHostAdapter::sharedDiscImage() const
++{
++    return ps2GetSharedDiscImage();
++}
++
+@@ -934 +940,4 @@ std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
+-        return paths.cdImage.string();
++    {
++        const auto utf8 = paths.cdImage.u8string();
++        return {utf8.begin(), utf8.end()};
++    }
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index b7da50a..db8538b 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -73,0 +74 @@ public:
++    std::shared_ptr<ps2x::iop::Ps2DiscImage> sharedDiscImage() const override;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 2846e5c..23c48c1 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -358,0 +359,21 @@ namespace
++    struct DiscManager
++    {
++        std::mutex mutex;
++        uint64_t pathsVersion = 1;
++        uint64_t mediaVersion = 1;
++        std::shared_ptr<ps2x::iop::Ps2DiscImage> image;
++
++        void resetImage()
++        {
++            if (image) image->close(); // Outstanding EE/IOP references must release the old OS handle too.
++            image.reset();
++            ++mediaVersion;
++        }
++    };
++
++    DiscManager &discManager()
++    {
++        static DiscManager manager;
++        return manager;
++    }
++
+@@ -1279 +1300,34 @@ const PS2Runtime::IoPaths &PS2Runtime::getIoPaths()
+-    return runtimeIoPaths();
++    // Preserve the reference-returning API without letting a writer mutate another thread's paths.
++    thread_local IoPaths snapshot;
++    thread_local uint64_t version = 0;
++    auto &manager = discManager();
++    std::lock_guard lock(manager.mutex);
++    if (version != manager.pathsVersion)
++    {
++        snapshot = runtimeIoPaths();
++        version = manager.pathsVersion;
++    }
++    return snapshot;
++}
++
++std::shared_ptr<ps2x::iop::Ps2DiscImage> ps2GetSharedDiscImage(uint64_t *generation)
++{
++    auto &manager = discManager();
++    std::lock_guard lock(manager.mutex);
++    if (generation) *generation = manager.mediaVersion;
++    const auto &path = runtimeIoPaths().cdImage;
++    if (path.empty()) return nullptr;
++    if (!manager.image)
++    {
++        auto image = std::make_shared<ps2x::iop::Ps2DiscImage>();
++        image->open(path);
++        manager.image = std::move(image);
++    }
++    return manager.image->isOpen() ? manager.image : nullptr;
++}
++
++void ps2ResetSharedDiscImage()
++{
++    auto &manager = discManager();
++    std::lock_guard lock(manager.mutex);
++    manager.resetImage();
+@@ -1311 +1365,9 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
+-    runtimeIoPaths() = normalized;
++    auto &manager = discManager();
++    std::lock_guard lock(manager.mutex);
++    auto &current = runtimeIoPaths();
++    if (current.cdImage != normalized.cdImage)
++        manager.resetImage();
++    else if (current.cdRoot != normalized.cdRoot)
++        ++manager.mediaVersion;
++    current = std::move(normalized);
++    ++manager.pathsVersion;
+@@ -1318,0 +1381,2 @@ void ps2ChangeCdImage(const std::filesystem::path &image)
++        if (paths.cdImage == normalizeAbsolutePath(image))
++            ps2ResetSharedDiscImage();
+@@ -1330 +1394 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+-    IoPaths paths = runtimeIoPaths();
++    IoPaths paths = getIoPaths();
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index 223ec13..69e7991 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -1,0 +2,4 @@
++#include "ps2_disc.h"
++#include "ps2_iop_host.h"
++#include "Kernel/Stubs/CD.h"
++#include "../../ps2xIOP/tests/disc_test_image.h"
+@@ -1251,0 +1256,89 @@ void register_ps2_runtime_io_tests()
++        tc.Run("EE and IOP share mounted media, DVD9 layers and the CHD cache", [](TestCase &t)
++        {
++            using namespace disc_test;
++            TestContext test;
++            PS2IopHostAdapter host(test.runtime);
++            const fs::path dvd = test.paths.base / u8"光碟.iso", cd = test.paths.base / "data.bin";
++            const fs::path packed = test.paths.base / "data.chd";
++            write(dvd, iso(volume));
++            write(cd, bin(iso(), 1));
++            write(packed, chd(iso(volume - 16)));
++            text(test.paths.cdRoot / "loose.dat", "loose");
++            constexpr uint32_t name = 0x1000, file = 0x2200, buf = 0x3000;
++            const auto call = [&](auto fn, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0)
++            {
++                clearContext(test.ctx);
++                setRegU32(test.ctx, 4, a0);
++                setRegU32(test.ctx, 5, a1);
++                setRegU32(test.ctx, 6, a2);
++                fn(test.rdram.data(), &test.ctx, nullptr);
++                return getRegS32(&test.ctx, 2);
++            };
++            const auto search = [&](const char *key, int layer = -1)
++            {
++                writeGuestString(test.rdram.data(), name, key);
++                return layer < 0 ? call(ps2_stubs::sceCdSearchFile, file, name) :
++                                   call(ps2_stubs::sceCdLayerSearchFile, file, name, layer);
++            };
++            t.Equals(search("loose.dat"), 1, "loose file registered before mounting");
++            auto paths = PS2Runtime::getIoPaths();
++            paths.cdImage = dvd;
++            PS2Runtime::setIoPaths(paths);
++            auto old = host.sharedDiscImage();
++            t.IsTrue(old && old == ps2GetSharedDiscImage(), "adapter and EE share the mount");
++            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x14, "DVD type");
++            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "DVD dual info");
++            t.Equals(readGuestU32(test.rdram.data(), buf), 1u, "dual flag");
++            t.Equals(readGuestU32(test.rdram.data(), buf + 4), volume, "standard DVD9");
++            t.Equals(search("cdrom0:\\dir\\same.bin;1"), 1, "plain search");
++            t.Equals(readGuestU32(test.rdram.data(), file), payload, "layer zero LBN");
++            t.Equals(search("dir/same.bin", 1), 1, "same path on layer one");
++            t.Equals(readGuestU32(test.rdram.data(), file), volume + payload, "layer one LBN");
++            t.Equals(readGuestU32(test.rdram.data(), file + 4), 37u, "layer one size");
++            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN", 8), 0, "uppercase leaf");
++            t.Equals(call(ps2_stubs::sceCdRead, volume + payload, 1, buf), 1, "layer one read");
++            t.Equals(test.rdram[buf], uint8_t{0xb2}, "layer one bytes");
++            t.Equals(search("dir/same.bin", 0), 1, "layer zero after layer one");
++            t.Equals(readGuestU32(test.rdram.data(), file), payload, "distinct cache keys");
++            t.Equals(search("DIR", 1), 1, "directory search");
++            t.Equals(test.rdram[file + 24], uint8_t{2}, "directory flag");
++            t.Equals(search("loose.dat"), 0, "mounted disc hides registered loose file");
++            t.Equals(call(ps2_stubs::sceCdGetError), 0, "file absent on current disc");
++
++            ps2ChangeCdImage(cd);
++            t.IsTrue(old && !old->isOpen() && fs::remove(dvd), "swapping closes outstanding handles");
++            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x12, "raw CD type");
++            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "CD dual info");
++            t.Equals(readGuestU32(test.rdram.data(), buf), 0u, "CD dual flag");
++            t.Equals(readGuestU32(test.rdram.data(), buf + 4), 0u, "CD layer start");
++            t.Equals(call(ps2_stubs::sceCdRead, payload, 1, PS2_RAM_SIZE - 19), 1, "RAM-end read");
++            t.Equals(test.rdram.back(), uint8_t{0xa1}, "last valid guest byte");
++
++            paths.cdImage = packed;
++            PS2Runtime::setIoPaths(paths);
++            t.IsTrue(fs::remove(cd), "setIoPaths releases the BIN");
++            auto shared = host.sharedDiscImage();
++            t.IsTrue(shared && shared == ps2GetSharedDiscImage(), "CHD mount shared with IOP");
++            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x14, "CHD media");
++            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "CHD dual info");
++            t.Equals(readGuestU32(test.rdram.data(), buf + 4), volume - 16, "merged DVD9 in CHD");
++            t.Equals(search("dir/same.bin", 1), 1, "new disc directory");
++            const auto lba = readGuestU32(test.rdram.data(), file);
++            t.Equals(lba, volume - 16 + payload, "new disc LBN");
++            t.Equals(call(ps2_stubs::sceCdRead, lba, 1, buf), 1, "CHD read");
++            const auto stats = shared ? shared->cacheStats() : ps2x::iop::DiscCacheStats{};
++            t.Equals(call(ps2_stubs::sceCdRead, lba, 1, buf), 1, "repeated CHD read");
++            t.IsTrue(shared && shared->cacheStats().hits == stats.hits + 1, "EE read hits shared cache");
++            t.Equals(test.rdram[buf], uint8_t{0xb2}, "CHD payload");
++            const auto snap = ps2_stubs::getCdDebugSnapshot();
++            t.IsTrue(snap.imageSizeValid && snap.imageSizeBytes == uint64_t{2 * volume - 16} * sector,
++                     "debug size is the logical disc size");
++
++            paths.cdImage.clear();
++            PS2Runtime::setIoPaths(paths);
++            t.IsTrue(shared && !shared->isOpen() && !host.sharedDiscImage() && fs::remove(packed), "eject closes CHD");
++            t.Equals(search("loose.dat"), 1, "loose namespace after eject");
++            t.Equals(call(ps2_stubs::sceCdRead, readGuestU32(test.rdram.data(), file), 1, buf), 1, "loose read");
++            t.Equals(std::memcmp(test.rdram.data() + buf, "loose", 5), 0, "loose bytes");
++        });
++
+@@ -1285,0 +1379 @@ void register_ps2_runtime_io_tests()
++            ps2ChangeCdImage({});

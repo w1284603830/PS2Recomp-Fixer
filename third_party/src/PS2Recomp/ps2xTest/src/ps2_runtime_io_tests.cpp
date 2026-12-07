@@ -1,7 +1,14 @@
 #include "MiniTest.h"
+#include "ps2_disc.h"
+#include "ps2_iop_host.h"
+#include "Kernel/Stubs/CD.h"
+#include "../../ps2xIOP/tests/disc_test_image.h"
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "ps2_host_os.h"
+#include "ps2x/iop/ps2_cdvd.h"
+#include "runtime/ee_scheduler.h"
 
 #include <filesystem>
 #include <fstream>
@@ -10,6 +17,12 @@
 #include <vector>
 #include <cstring>
 #include <chrono>
+#include <cstdlib>
+#include <initializer_list>
+#include <iterator>
+#include <optional>
+#include <set>
+#include <stdexcept>
 
 using namespace ps2_syscalls;
 
@@ -161,13 +174,293 @@ namespace
             ioPaths.mcRoot = paths.mcRoot;
             PS2Runtime::setIoPaths(ioPaths);
         }
+        ~TestContext() { ps2_stubs::sceMcEnd(rdram.data(), &ctx, nullptr); }
     };
+
+    namespace fs = std::filesystem;
+
+    struct ScopedTestEnv
+    {
+        const char *name;
+        std::optional<std::string> before;
+        ScopedTestEnv(const char *key, const char *value) : name(key)
+        {
+            if (const char *old = std::getenv(key))
+                before = old;
+            set(value);
+        }
+        void set(const char *value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value ? value : "");
+#else
+            if (value)
+                setenv(name, value, 1);
+            else
+                unsetenv(name);
+#endif
+        }
+        ~ScopedTestEnv() { set(before ? before->c_str() : nullptr); }
+    };
+
+    std::string mcContents(const fs::path &path)
+    {
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+            throw std::runtime_error("could not open expected memory card file");
+        return {std::istreambuf_iterator<char>(input), {}};
+    }
+
+    struct McTest : TestContext
+    {
+        ScopedTestEnv locking{"PS2_MC_LOCK", "1"};
+        ScopedTestEnv cut{"PS2_TEST_CUT_BEFORE_RENAME", "0"};
+        static constexpr int pathAddr = GUEST_STRING_AREA_START;
+        static constexpr int dataAddr = GUEST_BUFFER_AREA_START;
+        using Command = decltype(&ps2_stubs::sceMcOpen);
+
+        McTest() { ps2_stubs::sceMcInit(rdram.data(), &ctx, nullptr); }
+
+        void bind(const fs::path &root)
+        {
+            auto io = PS2Runtime::getIoPaths();
+            paths.mcRoot = root;
+            io.mcRoot = root;
+            PS2Runtime::setIoPaths(io);
+            ps2_stubs::sceMcInit(rdram.data(), &ctx, nullptr);
+        }
+
+        int call(Command command, std::initializer_list<int> args)
+        {
+            clearContext(ctx);
+            int reg = 4;
+            for (int arg : args)
+                setRegU32(ctx, reg++, static_cast<uint32_t>(arg));
+            command(rdram.data(), &ctx, nullptr);
+            writeGuestU32(rdram.data(), GUEST_MC_SYNC_RESULT_ADDR, 0x7fffffff);
+            return syncMc(rdram);
+        }
+
+        int open(const std::string &name, int flags, int port = 0)
+        {
+            writeGuestString(rdram.data(), pathAddr, name);
+            return call(ps2_stubs::sceMcOpen, {port, 0, pathAddr, flags});
+        }
+
+        int write(int fd, std::string_view bytes)
+        {
+            std::memcpy(rdram.data() + dataAddr, bytes.data(), bytes.size());
+            return call(ps2_stubs::sceMcWrite, {fd, dataAddr, static_cast<int>(bytes.size())});
+        }
+
+        int close(int fd) { return call(ps2_stubs::sceMcClose, {fd}); }
+
+        void save(TestCase &t, const std::string &name, const std::string &bytes)
+        {
+            const int fd = open(name, PS2_FIO_WRITE_CREATE_TRUNC);
+            t.IsTrue(fd >= 0, "open for overwrite");
+            t.Equals(write(fd, bytes), static_cast<int>(bytes.size()), "write all save bytes");
+            t.Equals(close(fd), 0, "publish the save on close");
+        }
+    };
+
+    constexpr uint32_t kDraw = 0x100000, kAfterDraw = kDraw + 4, kClock = kDraw + 8, kInterruptDraw = kDraw + 12;
+    constexpr uint32_t kDisplay1 = 0x12000070, kDisplay2 = 0x12000090;
+    enum class PaceGame { Flip, Copy, Film, Interrupt, Off };
+    struct PaceTrace
+    {
+        PaceGame mode{};
+        std::vector<uint64_t> pictures, heldAt;
+        bool registersPreserved = true, statusHidden = true, workFiltered = true;
+    };
+    PaceTrace paceTrace;
+
+    void flipDisplay(PS2Memory &memory)
+    {
+        // Alternate between 64-bit writes to DISPFB1 and high-dword writes to DISPFB2.
+        if (paceTrace.pictures.size() % 2)
+            memory.write64(kDisplay1, memory.read64(kDisplay1) ^ 0x40u);
+        else
+            memory.write32(kDisplay2 + 4, memory.read32(kDisplay2 + 4) ^ 1u);
+    }
+
+    void submitCopy(PS2Runtime &runtime)
+    {
+        auto &memory = runtime.memory();
+        auto &ee = runtime.eeScheduler();
+        const auto before = ee.picturePaceCounters().pictures;
+        const auto send = [&](GifPathId path, const uint64_t *words, uint32_t bytes) {
+            memory.submitGifPacket(path, reinterpret_cast<const uint8_t *>(words), bytes);
+        };
+        const uint64_t ad = 1ull << 60 | 1ull << 15 | 1;
+        const uint64_t work[] = {ad, 0xE, 0x70, 0x4C};
+        // IMAGE pixels and REGLIST values deliberately look like a FRAME write.
+        const uint64_t image[] = {2ull << 58 | 2, 0, ad, 0xE, 0x46, 0x4C};
+        const uint64_t reglist[] = {ad | 1ull << 58, 0xE, 0x46, 0x4D};
+        send(GifPathId::Path3, image, 16);
+        send(GifPathId::Path3, image + 2, 32);
+        send(GifPathId::Path1, reglist, sizeof(reglist));
+        send(GifPathId::Path2, work, sizeof(work));
+        // Zero NREG encodes 16. Only the second of these PACKED descriptors is A+D.
+        uint64_t mixed[34] = {1ull << 15 | 1, 0xE0, 0x46, 0x4C, 0x46, 0x4D};
+        send(GifPathId::Path2, mixed, 32);
+        send(GifPathId::Path1, work, sizeof(work));
+        paceTrace.workFiltered &= before == ee.picturePaceCounters().pictures;
+        send(GifPathId::Path2, mixed + 4, sizeof(mixed) - 32);
+        const uint64_t front[] = {ad, 0xE, 0x46, 0x4C};
+        send(GifPathId::Path3, front, sizeof(front));
+    }
+
+    void paceDraw(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto &ee = runtime->eeScheduler();
+        auto &memory = runtime->memory();
+        paceTrace.pictures.push_back(ee.currentVSyncTick());
+        setRegU32(*ctx, 2, 0x23456789u); // a pacing hold has no guest syscall return value
+        ctx->pc = kAfterDraw;
+        if (paceTrace.mode == PaceGame::Interrupt)
+        {
+            GuestInvocation irq;
+            irq.context.pc = kInterruptDraw;
+            ee.invokeCurrent(std::move(irq));
+        }
+        const auto count = ee.picturePaceCounters().pictures;
+        memory.write64(kDisplay1, memory.read64(kDisplay1));
+        memory.write32(kDisplay2 + 4, memory.read32(kDisplay2 + 4));
+        paceTrace.workFiltered &= ee.picturePaceCounters().pictures == count;
+        if (paceTrace.mode == PaceGame::Copy)
+            submitCopy(*runtime);
+        else
+            flipDisplay(memory);
+    }
+
+    void afterPaceDraw(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto &ee = runtime->eeScheduler();
+        const uint64_t tick = ee.currentVSyncTick();
+        paceTrace.registersPreserved &= ::getRegU32(ctx, 2) == 0x23456789u;
+        if (paceTrace.mode == PaceGame::Film)
+        {
+            if (tick == 4) ee.noteIpuDecoderWork();
+            // Refresh the film window via actual IPU_CMD MMIO before it expires.
+            if (tick == 7 || tick == 10 || tick == 13 || tick == 16)
+            {
+                const uint32_t commands[] = {7, 3, 2, 1}; // CSC, VDEC, BDEC, IDEC
+                runtime->memory().write32(0x10002000u, commands[(tick - 7) / 3] << 28);
+            }
+        }
+        if (paceTrace.pictures.size() >= 26) { ee.requestStop(); return; }
+        ctx->pc = kDraw;
+        // A flip happens at VBlank. A copy finishes in the preceding refresh.
+        if (paceTrace.mode != PaceGame::Copy || tick == paceTrace.pictures.back())
+            ee.waitVSync(tick);
+    }
+
+    void paceClock(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto &ee = runtime->eeScheduler();
+        const GuestThread *main = ee.thread(EeScheduler::kMainThreadId);
+        if (main->wait.reason == EeWaitReason::Pace)
+        {
+            paceTrace.heldAt.push_back(ee.currentVSyncTick());
+            const auto visibleAs = [&](int status) {
+                setRegU32(*ctx, 4, main->id);
+                setRegU32(*ctx, 5, GUEST_BUFFER_AREA_START);
+                return dispatchNumericSyscall(0x30, rdram, ctx, runtime) && getRegS32(ctx, 2) == 0 &&
+                       readGuestS32(rdram, GUEST_BUFFER_AREA_START) == status &&
+                       readGuestU32(rdram, GUEST_BUFFER_AREA_START + 0x24) == 0 &&
+                       readGuestU32(rdram, GUEST_BUFFER_AREA_START + 0x28) == 0;
+            };
+            paceTrace.statusHidden &= main->invocations.empty() && visibleAs(0x02);
+            ee.suspendThread(main->id, true);
+            paceTrace.statusHidden &= visibleAs(0x08);
+            ee.resumeThread(main->id, true);
+        }
+        if (main->status == EeThreadStatus::Waiting)
+            ee.postEvent({EeEventType::VBlankStart});
+        ee.transferIfRequested(false);
+    }
+
+    void runPaceGame(TestCase &test, PaceGame mode)
+    {
+        ScopedTestEnv fallback("DOD_PACE", nullptr);
+        ScopedTestEnv setting("PS2_PACE", mode == PaceGame::Off ? nullptr : mode == PaceGame::Copy ? "30 copy" : "30");
+        PS2Runtime runtime;
+        auto &memory = runtime.memory();
+        test.IsTrue(memory.initialize(), "allocate EE memory");
+        auto &ee = runtime.eeScheduler();
+        R5900Context ctx{};
+        ctx.pc = kDraw;
+        ee.configurePicturePace({1, ps2pace::Sign::Flip});
+        memory.write64(0x12000000u, 1);
+        memory.write64(kDisplay1, 0x46);
+        memory.write64(kDisplay2, 0x70);
+        // The normal session reset reads the environment and starts counting guest draws.
+        ee.reset(memory.getRDRAM(), ctx);
+        runtime.registerFunction(kDraw, paceDraw);
+        runtime.registerFunction(kAfterDraw, afterPaceDraw);
+        runtime.registerFunction(kInterruptDraw, [](uint8_t *, R5900Context *irq, PS2Runtime *rt) {
+            flipDisplay(rt->memory());
+            irq->pc = 0;
+        });
+        runtime.registerFunction(kClock, paceClock);
+        const int clock = ee.createThread(EeThreadCreateParams{0, kClock, 0x20000, 0x400, 0, 50, 0});
+        test.Equals(ee.startThread(clock, 0, ctx, true), 0, "start VBlank driver");
+        paceTrace = {};
+        paceTrace.mode = mode;
+        ee.run();
+        const auto counts = ee.picturePaceCounters();
+        test.IsTrue(paceTrace.registersPreserved && paceTrace.statusHidden, "guest registers and ReferThreadStatus ABI");
+        test.IsTrue(paceTrace.workFiltered, "unchanged DISPFB, work buffers, other GIF formats and descriptors are ignored");
+        test.Equals(paceTrace.pictures.size(), size_t{26}, "guest completed every picture");
+        if (mode == PaceGame::Off)
+        {
+            test.Equals(counts.holds, uint64_t{0}, "unset pace never holds");
+            test.Equals(counts.pictures, uint64_t{0}, "off installs no watchers");
+        }
+        else
+        {
+            test.Equals(counts.pictures, uint64_t{26}, "one sign counted per guest picture");
+            test.IsTrue(counts.holds > 0 && !paceTrace.heldAt.empty(), "observed a real pending scheduler wait");
+        }
+        bool recovered = false;
+        for (size_t i = 2; i < paceTrace.pictures.size(); ++i)
+        {
+            const uint64_t tick = paceTrace.pictures[i];
+            const uint64_t gap = tick - paceTrace.pictures[i - 1];
+            if (mode == PaceGame::Film && tick >= 5 && tick <= 21)
+            {
+                if (tick > 5) test.Equals(gap, uint64_t{1}, "IPU film advances on consecutive fields");
+            }
+            else
+            {
+                test.Equals(gap, uint64_t{mode == PaceGame::Off ? 1u : 2u}, "guest picture cadence in VBlanks");
+                recovered |= tick > 21;
+            }
+        }
+        if (mode == PaceGame::Film)
+        {
+            for (auto tick : paceTrace.heldAt)
+                test.IsTrue(tick < 5 || tick >= 21, "no hold inside the decoder window");
+            test.IsTrue(recovered, "holds resume after decoder stops");
+        }
+        setting.set(nullptr);
+        ee.reset(memory.getRDRAM(), ctx);
+        flipDisplay(memory);
+        test.Equals(ee.picturePaceCounters().pictures, uint64_t{0}, "reset clears counters and rereads environment");
+    }
 }
 
 void register_ps2_runtime_io_tests()
 {
     MiniTest::Case("PS2RuntimeIO", [](TestCase &tc)
     {
+        tc.Run("picture pace flip cadence and guest-ready status", [](TestCase &t) { runPaceGame(t, PaceGame::Flip); });
+        tc.Run("picture pace PACKED copies into shown buffer", [](TestCase &t) { runPaceGame(t, PaceGame::Copy); });
+        tc.Run("picture pace IPU film bypass and recovery", [](TestCase &t) { runPaceGame(t, PaceGame::Film); });
+        tc.Run("picture pace defers interrupt-originated holds", [](TestCase &t) { runPaceGame(t, PaceGame::Interrupt); });
+        tc.Run("picture pace defaults off", [](TestCase &t) { runPaceGame(t, PaceGame::Off); });
+
         tc.Run("ROM0 ROMVER is exposed as the 14-byte firmware pseudo-file", [](TestCase &t)
         {
             TestContext test;
@@ -582,6 +875,221 @@ void register_ps2_runtime_io_tests()
             }
         });
 
+        tc.Run("sceMc Unicode host path open flush close roundtrip", [](TestCase &t)
+        {
+            McTest card;
+            const auto root = card.paths.base / u8"測試_中文_存档🌱";
+            card.bind(root / "");
+            const std::string guest = "/\xe8\xa8\x98\xe9\x8c\x84.bin";
+            const auto file = root / u8"記錄.bin";
+            const int fd = card.open(guest, PS2_FIO_O_CREAT | PS2_FIO_O_RDWR);
+            t.Equals(fd, 0, "open Unicode card and guest filename");
+            const std::string payload("a\0b", 3);
+            t.Equals(card.write(fd, payload), 3, "write binary payload");
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {fd}), 0, "publish without closing");
+            t.Equals(card.call(ps2_stubs::sceMcSeek, {fd, 0, PS2_FIO_SEEK_SET}), 0, "rewind stage");
+            t.Equals(card.call(ps2_stubs::sceMcRead, {fd, card.dataAddr, 3}), 3, "read from staged stream");
+            t.Equals(std::string(reinterpret_cast<char *>(card.rdram.data() + card.dataAddr), 3), payload, "readback bytes");
+
+            const int other = card.open("/empty", PS2_FIO_O_CREAT);
+            t.IsTrue(other >= 0 && !fs::exists(root / "empty"), "create-only open is staged");
+            std::ofstream(root / "orphan.tmp").put('x');
+            writeGuestString(card.rdram.data(), card.pathAddr, "/*");
+            const int count = card.call(ps2_stubs::sceMcGetDir, {0, 0, card.pathAddr, 0, 10, GUEST_MC_TABLE_ADDR});
+            t.Equals(count, 3, "only dot entries and the committed file are visible");
+            const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(card.rdram.data() + GUEST_MC_TABLE_ADDR);
+            t.Equals(std::string(entries[2].entryName), guest.substr(1), "Unicode name survives sorting/listing");
+            t.Equals(card.close(other), 0, "closing create-only publishes the empty file");
+            t.Equals(fs::file_size(root / "empty"), uintmax_t{0}, "empty file size");
+            const int existingEmpty = card.open("/empty", PS2_FIO_O_WRONLY);
+            t.Equals(card.write(existingEmpty, "x"), 1, "seed a stage from an existing zero-byte file");
+            t.Equals(card.close(existingEmpty), 0, "publish overwrite of empty file");
+            t.Equals(mcContents(root / "empty"), std::string("x"), "empty file overwrite bytes");
+            t.Equals(card.close(fd), 0, "close clean flushed stage");
+            t.Equals(mcContents(file), payload, "committed Unicode path");
+            for (const auto &entry : fs::directory_iterator(root))
+                t.IsTrue(entry.path().filename().u8string().find(u8".ps2mc_tmp") == std::u8string::npos, "clean up all stages");
+            const int second = card.open("/slot.bin", PS2_FIO_O_CREAT, 1);
+            t.Equals(card.close(second), 0, "write on second Unicode port");
+            auto slot = root;
+            slot += "_slot1";
+            t.IsTrue(fs::exists(slot / "slot.bin"), "second port uses a sibling of the Unicode root");
+        });
+
+        tc.Run("sceMc atomic flush keeps existing file intact until flush or close", [](TestCase &t)
+        {
+            McTest card;
+            const auto save = card.paths.mcRoot / "save";
+            std::ofstream(save, std::ios::binary) << "OLD_SAVE_V1";
+            const int fd = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_TRUNC);
+            t.Equals(card.write(fd, "NEW_PARTIAL"), 11, "stage truncated save");
+            t.Equals(mcContents(save), std::string("OLD_SAVE_V1"), "old bytes survive open and write");
+            const auto temp = card.paths.mcRoot / "save.tmp";
+            fs::create_directory(temp);
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {fd}), -5, "report blocked atomic replacement");
+            t.Equals(mcContents(save), std::string("OLD_SAVE_V1"), "failed flush preserves old bytes");
+            fs::remove(temp);
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {fd}), 0, "retry dirty flush");
+            t.Equals(mcContents(save), std::string("NEW_PARTIAL"), "flush publishes the complete stage");
+            t.Equals(card.write(fd, "_END"), 4, "flush preserves stream position");
+            t.Equals(card.close(fd), 0, "close publishes remaining changes");
+            t.Equals(mcContents(save), std::string("NEW_PARTIAL_END"), "complete final payload");
+
+            const int partial = card.open("/save", PS2_FIO_O_WRONLY);
+            t.Equals(card.call(ps2_stubs::sceMcSeek, {partial, 4, PS2_FIO_SEEK_SET}), 4, "seek into existing save");
+            t.Equals(card.write(partial, "OK"), 2, "overwrite selected bytes");
+            ps2_stubs::sceMcInit(card.rdram.data(), &card.ctx, nullptr);
+            t.Equals(mcContents(save), std::string("NEW_OKRTIAL_END"), "init commits partial overwrite, retaining the tail");
+            const int append = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_APPEND);
+            t.Equals(card.call(ps2_stubs::sceMcSeek, {append, 0, PS2_FIO_SEEK_SET}), 0, "seek append stream");
+            t.Equals(card.write(append, "!"), 1, "append after seek");
+            ps2_stubs::sceMcEnd(card.rdram.data(), &card.ctx, nullptr);
+            t.Equals(mcContents(save), std::string("NEW_OKRTIAL_END!"), "end commits the append at EOF");
+        });
+
+        tc.Run("sceMc backup rotation deduplication pruning and disable switch", [](TestCase &t)
+        {
+            ScopedTestEnv backup("PS2_MC_BACKUP", "1"), interval("PS2_MC_BACKUP_INTERVAL_SEC", "0");
+            McTest card;
+            const auto root = card.paths.mcRoot;
+            auto dir = root;
+            dir += ".backups";
+            fs::create_directories(root / "sub" / "empty");
+            fs::create_directories(dir / "mc_2099-01-01_00-00-00.tmp");
+            std::ofstream(root / "sub" / "bytes", std::ios::binary).write("a\0b", 3);
+            std::ofstream(root / "save", std::ios::binary) << "state0";
+            std::ofstream(root / "old.ps2mc_tmp.1") << "discarded";
+            auto snapshots = [&] {
+                std::vector<fs::path> paths;
+                for (const auto &entry : fs::directory_iterator(dir))
+                    if (!entry.path().filename().u8string().ends_with(u8".tmp"))
+                        paths.push_back(entry.path());
+                return paths;
+            };
+            card.save(t, "/save", "state1");
+            auto copies = snapshots();
+            t.Equals(copies.size(), size_t{1}, "one snapshot for first overwrite");
+            if (copies.empty())
+                return;
+            t.Equals(mcContents(copies.front() / "save"), std::string("state0"), "snapshot contains pre-overwrite bytes");
+            t.Equals(mcContents(copies.front() / "sub" / "bytes"), std::string("a\0b", 3), "binary subtree snapshot");
+            t.IsTrue(fs::is_directory(copies.front() / "sub" / "empty"), "preserve empty directories");
+            t.IsFalse(fs::exists(copies.front() / "old.ps2mc_tmp.1"), "skip abandoned stages");
+            std::ofstream(root / "save", std::ios::binary) << "state0";
+            card.save(t, "/save", "state1");
+            t.Equals(snapshots().size(), size_t{1}, "deduplicate the identical pre-state");
+            interval.set("900");
+            card.save(t, "/save", "state2");
+            t.Equals(snapshots().size(), size_t{1}, "default cadence suppresses immediate second snapshot");
+            interval.set("0");
+            for (int i = 3; i <= 15; ++i)
+                card.save(t, "/save", "state" + std::to_string(i));
+            copies = snapshots();
+            t.Equals(copies.size(), size_t{10}, "prune to ten completed snapshots");
+            std::set<std::string> states;
+            for (const auto &path : copies)
+                states.insert(mcContents(path / "save"));
+            for (int i = 5; i <= 14; ++i)
+                t.IsTrue(states.count("state" + std::to_string(i)) == 1, "retain each of the ten newest pre-states");
+            t.IsTrue(fs::exists(dir / "mc_2099-01-01_00-00-00.tmp"), "ignore unrelated partial snapshots");
+
+            backup.set("0");
+            const auto other = card.paths.base / "other-card";
+            card.bind(other);
+            std::ofstream(other / "save") << "old";
+            card.save(t, "/save", "new");
+            auto disabledDir = other;
+            disabledDir += ".backups";
+            t.IsFalse(fs::exists(disabledDir), "disabled backups create no directory");
+            backup.set("1");
+            interval.set("900");
+            int dirty = card.open("/save", PS2_FIO_WRITE_CREATE_TRUNC);
+            t.Equals(card.write(dirty, "unpublished"), 11, "prepare dirty file for format");
+            t.Equals(card.call(ps2_stubs::sceMcFormat, {0, 0}), 0, "format discards open stages under a sibling lock");
+            t.IsTrue(fs::is_empty(other), "format leaves an empty card");
+            const fs::directory_iterator formatted(disabledDir);
+            t.IsTrue(formatted != fs::directory_iterator{}, "format created a pre-wipe snapshot");
+            if (formatted != fs::directory_iterator{})
+                t.Equals(mcContents(formatted->path() / "save"), std::string("new"), "format snapshots committed bytes");
+            card.save(t, "/save", "later");
+            dirty = card.open("/save", PS2_FIO_WRITE_CREATE_TRUNC);
+            t.Equals(card.call(ps2_stubs::sceMcUnformat, {0, 0}), 0, "unformat discards open stages");
+            t.IsTrue(fs::is_empty(other), "unformat clears the card");
+            t.Equals(card.close(dirty), -4, "unformat invalidates old descriptor");
+
+            const auto fresh = card.paths.base / "fresh";
+            card.bind(fresh);
+            interval.set("0");
+            auto freshDir = fresh;
+            freshDir += ".backups";
+            card.save(t, "/a", "source");
+            t.IsFalse(fs::exists(freshDir), "first create on an empty card ignores its own stage");
+            std::ofstream(fresh / "b") << "destination";
+            writeGuestString(card.rdram.data(), card.pathAddr, "/a");
+            writeGuestString(card.rdram.data(), card.pathAddr + 64, "/b");
+            t.Equals(card.call(ps2_stubs::sceMcRename, {0, 0, card.pathAddr, card.pathAddr + 64}), 0, "replace existing save by rename");
+            t.Equals(mcContents(fresh / "b"), std::string("source"), "renamed file bytes");
+            t.Equals(card.call(ps2_stubs::sceMcDelete, {0, 0, card.pathAddr + 64}), 0, "delete the renamed save");
+            bool sawRename = false, sawDelete = false;
+            for (const auto &snapshot : fs::directory_iterator(freshDir))
+            {
+                const auto a = snapshot.path() / "a", b = snapshot.path() / "b";
+                if (fs::exists(a))
+                    sawRename |= mcContents(a) == "source" && mcContents(b) == "destination";
+                else
+                    sawDelete |= mcContents(b) == "source";
+            }
+            t.IsTrue(sawRename && sawDelete, "rename and delete each preserve the complete pre-mutation tree");
+        });
+
+        tc.Run("sceMc held external lock blocks writes without altering existing saves", [](TestCase &t)
+        {
+            McTest card;
+            const auto root = card.paths.mcRoot;
+            const auto save = root / "save";
+            std::ofstream(save, std::ios::binary) << "original";
+            auto lockPath = root;
+            lockPath += ".lock";
+            ps2host::FileLock external;
+            bool busy = false;
+            std::string why;
+            t.IsTrue(external.take(lockPath, busy, why), "external writer holds sibling lock");
+            t.Equals(card.open("/save", PS2_FIO_O_CREAT | PS2_FIO_O_WRONLY), -5, "deny writable open");
+            t.Equals(card.open("/save", PS2_FIO_O_TRUNC | PS2_FIO_O_RDONLY), -5, "deny truncate flag");
+            const int reader = card.open("/save", PS2_FIO_O_RDONLY);
+            t.IsTrue(reader >= 0, "allow existing saves to be read");
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {reader}), 0, "flushing a read-only handle succeeds");
+            t.Equals(card.close(reader), 0, "close reader");
+            writeGuestString(card.rdram.data(), card.pathAddr + 64, "/renamed");
+            t.Equals(card.call(ps2_stubs::sceMcRename, {0, 0, card.pathAddr, card.pathAddr + 64}), -5, "deny rename");
+            t.Equals(card.call(ps2_stubs::sceMcDelete, {0, 0, card.pathAddr}), -5, "deny delete");
+            t.Equals(card.call(ps2_stubs::sceMcMkdir, {0, 0, card.pathAddr + 64}), -5, "deny mkdir");
+            t.Equals(card.call(ps2_stubs::sceMcFormat, {0, 0}), -5, "deny format");
+            t.Equals(card.call(ps2_stubs::sceMcUnformat, {0, 0}), -5, "deny unformat");
+            t.Equals(mcContents(save), std::string("original"), "locked mutations leave bytes untouched");
+            t.IsFalse(fs::exists(root / "renamed"), "locked operations create no entries");
+
+            card.locking.set("0");
+            const int dirty = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_TRUNC);
+            t.Equals(card.write(dirty, "allowed"), 7, "explicit lock opt-out");
+            card.locking.set("1");
+            t.Equals(card.write(dirty, "!"), -5, "re-enabled lock blocks already open writer");
+            t.Equals(card.call(ps2_stubs::sceMcFlush, {dirty}), -5, "locked stage cannot flush");
+            t.Equals(card.close(dirty), -5, "locked stage cannot commit on close");
+            t.Equals(mcContents(save), std::string("original"), "old save survives denied staged close");
+
+            external.release();
+            card.save(t, "/save", "unlocked");
+            t.Equals(mcContents(save), std::string("unlocked"), "retry succeeds after external release");
+            const int pending = card.open("/save", PS2_FIO_O_WRONLY | PS2_FIO_O_APPEND);
+            t.Equals(card.write(pending, "!"), 1, "stage append before root change");
+            auto io = PS2Runtime::getIoPaths();
+            io.mcRoot = card.paths.base / "next";
+            PS2Runtime::setIoPaths(io);
+            t.Equals(mcContents(save), std::string("unlocked!"), "root change commits old file while owning its lock");
+            t.IsTrue(external.take(lockPath, busy, why), "old root is available immediately after rebind");
+        });
+
         tc.Run("sceMcGetDir includes dot entries and file metadata", [](TestCase &t)
         {
             TestContext test;
@@ -746,6 +1254,95 @@ void register_ps2_runtime_io_tests()
                      "sceCdSearchFile should assign a pseudo LSN for the resolved host file");
         });
 
+        tc.Run("EE and IOP share mounted media, DVD9 layers and the CHD cache", [](TestCase &t)
+        {
+            using namespace disc_test;
+            TestContext test;
+            PS2IopHostAdapter host(test.runtime);
+            const fs::path dvd = test.paths.base / u8"光碟.iso", cd = test.paths.base / "data.bin";
+            const fs::path packed = test.paths.base / "data.chd";
+            write(dvd, iso(volume));
+            write(cd, bin(iso(), 1));
+            write(packed, chd(iso(volume - 16)));
+            text(test.paths.cdRoot / "loose.dat", "loose");
+            constexpr uint32_t name = 0x1000, file = 0x2200, buf = 0x3000;
+            const auto call = [&](auto fn, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, a0);
+                setRegU32(test.ctx, 5, a1);
+                setRegU32(test.ctx, 6, a2);
+                fn(test.rdram.data(), &test.ctx, nullptr);
+                return getRegS32(&test.ctx, 2);
+            };
+            const auto search = [&](const char *key, int layer = -1)
+            {
+                writeGuestString(test.rdram.data(), name, key);
+                return layer < 0 ? call(ps2_stubs::sceCdSearchFile, file, name) :
+                                   call(ps2_stubs::sceCdLayerSearchFile, file, name, layer);
+            };
+            t.Equals(search("loose.dat"), 1, "loose file registered before mounting");
+            auto paths = PS2Runtime::getIoPaths();
+            paths.cdImage = dvd;
+            PS2Runtime::setIoPaths(paths);
+            auto old = host.sharedDiscImage();
+            t.IsTrue(old && old == ps2GetSharedDiscImage(), "adapter and EE share the mount");
+            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x14, "DVD type");
+            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "DVD dual info");
+            t.Equals(readGuestU32(test.rdram.data(), buf), 1u, "dual flag");
+            t.Equals(readGuestU32(test.rdram.data(), buf + 4), volume, "standard DVD9");
+            t.Equals(search("cdrom0:\\dir\\same.bin;1"), 1, "plain search");
+            t.Equals(readGuestU32(test.rdram.data(), file), payload, "layer zero LBN");
+            t.Equals(search("dir/same.bin", 1), 1, "same path on layer one");
+            t.Equals(readGuestU32(test.rdram.data(), file), volume + payload, "layer one LBN");
+            t.Equals(readGuestU32(test.rdram.data(), file + 4), 37u, "layer one size");
+            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN", 8), 0, "uppercase leaf");
+            t.Equals(call(ps2_stubs::sceCdRead, volume + payload, 1, buf), 1, "layer one read");
+            t.Equals(test.rdram[buf], uint8_t{0xb2}, "layer one bytes");
+            t.Equals(search("dir/same.bin", 0), 1, "layer zero after layer one");
+            t.Equals(readGuestU32(test.rdram.data(), file), payload, "distinct cache keys");
+            t.Equals(search("DIR", 1), 1, "directory search");
+            t.Equals(test.rdram[file + 24], uint8_t{2}, "directory flag");
+            t.Equals(search("loose.dat"), 0, "mounted disc hides registered loose file");
+            t.Equals(call(ps2_stubs::sceCdGetError), 0, "file absent on current disc");
+
+            ps2ChangeCdImage(cd);
+            t.IsTrue(old && !old->isOpen() && fs::remove(dvd), "swapping closes outstanding handles");
+            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x12, "raw CD type");
+            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "CD dual info");
+            t.Equals(readGuestU32(test.rdram.data(), buf), 0u, "CD dual flag");
+            t.Equals(readGuestU32(test.rdram.data(), buf + 4), 0u, "CD layer start");
+            t.Equals(call(ps2_stubs::sceCdRead, payload, 1, PS2_RAM_SIZE - 19), 1, "RAM-end read");
+            t.Equals(test.rdram.back(), uint8_t{0xa1}, "last valid guest byte");
+
+            paths.cdImage = packed;
+            PS2Runtime::setIoPaths(paths);
+            t.IsTrue(fs::remove(cd), "setIoPaths releases the BIN");
+            auto shared = host.sharedDiscImage();
+            t.IsTrue(shared && shared == ps2GetSharedDiscImage(), "CHD mount shared with IOP");
+            t.Equals(call(ps2_stubs::sceCdGetDiskType), 0x14, "CHD media");
+            t.Equals(call(ps2_stubs::sceCdReadDvdDualInfo, buf, buf + 4), 1, "CHD dual info");
+            t.Equals(readGuestU32(test.rdram.data(), buf + 4), volume - 16, "merged DVD9 in CHD");
+            t.Equals(search("dir/same.bin", 1), 1, "new disc directory");
+            const auto lba = readGuestU32(test.rdram.data(), file);
+            t.Equals(lba, volume - 16 + payload, "new disc LBN");
+            t.Equals(call(ps2_stubs::sceCdRead, lba, 1, buf), 1, "CHD read");
+            const auto stats = shared ? shared->cacheStats() : ps2x::iop::DiscCacheStats{};
+            t.Equals(call(ps2_stubs::sceCdRead, lba, 1, buf), 1, "repeated CHD read");
+            t.IsTrue(shared && shared->cacheStats().hits == stats.hits + 1, "EE read hits shared cache");
+            t.Equals(test.rdram[buf], uint8_t{0xb2}, "CHD payload");
+            const auto snap = ps2_stubs::getCdDebugSnapshot();
+            t.IsTrue(snap.imageSizeValid && snap.imageSizeBytes == uint64_t{2 * volume - 16} * sector,
+                     "debug size is the logical disc size");
+
+            paths.cdImage.clear();
+            PS2Runtime::setIoPaths(paths);
+            t.IsTrue(shared && !shared->isOpen() && !host.sharedDiscImage() && fs::remove(packed), "eject closes CHD");
+            t.Equals(search("loose.dat"), 1, "loose namespace after eject");
+            t.Equals(call(ps2_stubs::sceCdRead, readGuestU32(test.rdram.data(), file), 1, buf), 1, "loose read");
+            t.Equals(std::memcmp(test.rdram.data() + buf, "loose", 5), 0, "loose bytes");
+        });
+
         tc.Run("sceCdRead reads from explicit cdImage path", [](TestCase &t)
         {
             TestContext test;
@@ -780,6 +1377,190 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRead should succeed when cdImage is configured");
             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
                      "sceCdRead should copy sector data from the configured image");
+            ps2ChangeCdImage({});
+        });
+
+        tc.Run("PS2RomDevice derives ROMVER region from disc boot identity and honors explicit profiles", [](TestCase &t)
+        {
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLUS_211.80"), 'A', "SLUS maps to A");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SCUS_971.29"), 'A', "SCUS maps to A");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLES_541.23"), 'E', "SLES maps to E");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPS_256.01"), 'J', "SLPS maps to J");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPM_662.75"), 'J', "SLPM maps to J");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'K', "SLKA maps to K");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLAJ_250.01"), 'H', "SLAJ maps to H");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("cdrom0:\\SLPM_662.75;1"), 'J', "cdrom0 prefix stripped");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("unknown.elf"), 'A', "unknown prefix defaults to A");
+
+            PS2RomDevice rom;
+            std::vector<uint8_t> romver;
+            t.IsTrue(rom.configure({"SLES_500.01", 0u, 0u}), "configure SLES");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read SLES ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'E', "SLES updates ROMVER region byte to E");
+
+            t.IsTrue(rom.configure({"SLPM_600.01", 0u, 0u}), "configure SLPM");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read SLPM ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'J', "SLPM updates ROMVER region byte to J");
+
+            // Fallback boot name from SYSTEM.CNF applies when elfName has no standard prefix.
+            t.IsTrue(rom.configure({"boot.elf", 0u, 0u}, nullptr, "cdrom0:\\SLKA_250.01;1"), "configure fallback boot name");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read fallback ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'K', "fallback disc boot name sets ROMVER region K");
+
+            // Explicit profile must still win over derived region!
+            PS2RomProfile explicitProfile;
+            explicitProfile.id = "region-override-test";
+            explicitProfile.provider = "test-extension";
+            explicitProfile.matcher.elfName = "SLES_999.99";
+            explicitProfile.files["ROMVER"] = {'0', '2', '2', '0', 'J', 'C', '2', '0', '0', '6', '0', '2', '1', '0'};
+            PS2RomDevice::registerProfile(std::move(explicitProfile));
+            t.IsTrue(rom.configure({"SLES_999.99", 0u, 0u}), "configure explicit override");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read overridden ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'J', "explicit ROM profile must override derived region");
+        });
+
+        tc.Run("EE sceCdRM, sceCdRI, and JST sceCdReadClock reply with valid retail formats", [](TestCase &t)
+        {
+            TestContext test;
+            constexpr uint32_t kModelAddr = GUEST_BUFFER_AREA_START;
+            constexpr uint32_t kIdAddr = GUEST_BUFFER_AREA_START + 0x20u;
+            constexpr uint32_t kStatusAddr = GUEST_BUFFER_AREA_START + 0x40u;
+            constexpr uint32_t kClockAddr = GUEST_BUFFER_AREA_START + 0x60u;
+
+            std::memset(test.rdram.data() + kModelAddr, 0xCC, 16u);
+            std::memset(test.rdram.data() + kIdAddr, 0xCC, 8u);
+            writeGuestU32(test.rdram.data(), kStatusAddr, 0xDEADBEEFu);
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kModelAddr);
+            setRegU32(test.ctx, 5, kStatusAddr);
+            ps2_stubs::sceCdRM(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRM should succeed");
+            t.Equals(readGuestU32(test.rdram.data(), kStatusAddr), 0u, "sceCdRM status should be 0");
+            t.Equals(std::memcmp(test.rdram.data() + kModelAddr, ps2x::iop::kCdModel, sizeof(ps2x::iop::kCdModel)), 0,
+                     "sceCdRM should write SCPH-39001 NUL-padded");
+
+            writeGuestU32(test.rdram.data(), kStatusAddr, 0xDEADBEEFu);
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kIdAddr);
+            setRegU32(test.ctx, 5, kStatusAddr);
+            ps2_stubs::sceCdRI(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRI should succeed");
+            t.Equals(readGuestU32(test.rdram.data(), kStatusAddr), 0u, "sceCdRI status should be 0");
+            t.Equals(std::memcmp(test.rdram.data() + kIdAddr, ps2x::iop::kCdConsoleId.data(), ps2x::iop::kCdConsoleId.size()), 0,
+                     "sceCdRI should write 8 zero bytes");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kClockAddr);
+            ps2_stubs::sceCdReadClock(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdReadClock should succeed");
+            t.Equals(static_cast<uint32_t>(test.rdram[kClockAddr + 0u]), 0u, "clock status byte must be 0");
+            t.Equals(static_cast<uint32_t>(test.rdram[kClockAddr + 4u]), 0u, "clock pad byte must be 0");
+        });
+
+        tc.Run("EE SifCallRpc accepts Scratchpad 0x70000000 buffers and guards overlapping NOWAIT calls", [](TestCase &t)
+        {
+            TestContext test;
+            t.IsTrue(test.runtime.memory().initialize(), "initialize runtime memory");
+            uint8_t *rdram = test.runtime.memory().getRDRAM();
+            uint8_t *scratch = test.runtime.memory().getScratchpad();
+            ps2SetScratchpadHostPtr(scratch);
+            struct ClearScratch { ~ClearScratch() { ps2SetScratchpadHostPtr(nullptr); } } clearScratch;
+
+            constexpr uint32_t kQdAddr = 0x00028000u;
+            constexpr uint32_t kSdAddr = 0x00028100u;
+            constexpr uint32_t kSdFuncAddr = 0x00028180u;
+            constexpr uint32_t kClientAddr = 0x00028200u;
+            constexpr uint32_t kServerBufAddr = 0x00028300u;
+            constexpr uint32_t kSid = 0x20000555u;
+            constexpr uint32_t kSidFunc = 0x20000556u;
+            constexpr uint32_t kSpSend = 0x70000100u;
+            constexpr uint32_t kSpRecv = 0x70000200u;
+            constexpr uint32_t kStack = 0x00080000u;
+
+            SifInitRpc(rdram, &test.ctx, &test.runtime);
+            setRegU32(test.ctx, 4, kQdAddr);
+            setRegU32(test.ctx, 5, 1u);
+            SifSetRpcQueue(rdram, &test.ctx, &test.runtime);
+
+            setRegU32(test.ctx, 29, kStack);
+            writeGuestU32(rdram, kStack + 0x10u, 0u);
+            writeGuestU32(rdram, kStack + 0x14u, 0u);
+            writeGuestU32(rdram, kStack + 0x18u, kQdAddr);
+            setRegU32(test.ctx, 4, kSdAddr);
+            setRegU32(test.ctx, 5, kSid);
+            setRegU32(test.ctx, 6, 0u);
+            setRegU32(test.ctx, 7, kServerBufAddr);
+            SifRegisterRpc(rdram, &test.ctx, &test.runtime);
+
+            // Second EE server with a live callback for IOP -> EE callEeRpcServer verification.
+            test.runtime.registerFunction(0x00123000u, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *) {
+                const uint32_t buf = ::getRegU32(ctx, 5);
+                const uint32_t inWord = readGuestU32(ram, buf);
+                writeGuestU32(ram, buf, inWord ^ 0xA5A5A5A5u);
+                setRegU32(*ctx, 2, buf);
+                ctx->pc = ::getRegU32(ctx, 31);
+            });
+            setRegU32(test.ctx, 4, kSdFuncAddr);
+            setRegU32(test.ctx, 5, kSidFunc);
+            setRegU32(test.ctx, 6, 0x00123000u);
+            setRegU32(test.ctx, 7, kServerBufAddr);
+            SifRegisterRpc(rdram, &test.ctx, &test.runtime);
+
+            setRegU32(test.ctx, 4, kClientAddr);
+            setRegU32(test.ctx, 5, kSid);
+            setRegU32(test.ctx, 6, 0u);
+            SifBindRpc(rdram, &test.ctx, &test.runtime);
+
+            // Seed Scratchpad send buffer and invoke SifCallRpc with Scratchpad send & recv buffers!
+            const uint32_t magic = 0x12345678u;
+            std::memcpy(scratch + 0x100u, &magic, sizeof(magic));
+            std::memset(scratch + 0x200u, 0, 4u);
+            setRegU32(test.ctx, 4, kClientAddr);
+            setRegU32(test.ctx, 5, 1u);
+            setRegU32(test.ctx, 6, 1u); // NOWAIT
+            setRegU32(test.ctx, 7, kSpSend);
+            setRegU32(test.ctx, 8, 4u);
+            setRegU32(test.ctx, 9, kSpRecv);
+            setRegU32(test.ctx, 10, 4u);
+            setRegU32(test.ctx, 11, 0u);
+            setRegU32(test.ctx, 29, kStack);
+            writeGuestU32(rdram, kStack + 0x00u, 0u);
+            SifCallRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "SifCallRpc with Scratchpad send/recv should succeed");
+            t.Equals(readGuestU32(rdram, kServerBufAddr), magic, "Scratchpad send buffer copied into server buf");
+            uint32_t recvWord = 0u;
+            std::memcpy(&recvWord, scratch + 0x200u, sizeof(recvWord));
+            t.Equals(recvWord, magic, "Scratchpad recv buffer received echoed payload");
+
+            // Overlapping NOWAIT call on the same clientPtr must stay busy cleanly.
+            setRegU32(test.ctx, 4, kClientAddr);
+            SifCheckStatRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "first NOWAIT call marks client busy");
+
+            setRegU32(test.ctx, 4, kClientAddr);
+            setRegU32(test.ctx, 5, 2u);
+            setRegU32(test.ctx, 6, 1u); // second overlapping NOWAIT
+            setRegU32(test.ctx, 7, kSpSend);
+            setRegU32(test.ctx, 8, 4u);
+            setRegU32(test.ctx, 9, kSpRecv);
+            setRegU32(test.ctx, 10, 4u);
+            setRegU32(test.ctx, 11, 0u);
+            SifCallRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "overlapping NOWAIT SifCallRpc should succeed");
+
+            setRegU32(test.ctx, 4, kClientAddr);
+            SifCheckStatRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "client remains busy after overlapping NOWAIT");
+
+            // Test PS2IopHostAdapter::callEeRpcServer directly (IOP -> EE path).
+            PS2IopHostAdapter host(test.runtime);
+            uint32_t outWord = 0u;
+            size_t replySize = 0u;
+            t.IsTrue(host.callEeRpcServer(kSdFuncAddr, 9u, &magic, sizeof(magic), &outWord, sizeof(outWord), replySize),
+                     "PS2IopHostAdapter::callEeRpcServer should invoke EE server function");
+            t.Equals(replySize, sizeof(outWord), "EE server reply size mismatch");
+            t.Equals(outWord, magic ^ 0xA5A5A5A5u, "EE server transformed reply mismatch");
         });
     });
 }

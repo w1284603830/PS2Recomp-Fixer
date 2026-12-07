@@ -3,6 +3,8 @@
 #include "MiniTest.h"
 #include "ps2_overlays.h"
 #include "ps2_runtime.h"
+#include "ps2_syscalls.h"
+#include "runtime/ee_scheduler.h"
 #include "ps2recomp/config_manager.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
@@ -395,6 +397,306 @@ void register_ps2_overlay_tests()
             PS2Runtime::setIoPaths(savedPaths);
             std::error_code ignored;
             std::filesystem::remove_all(missing.parent_path(), ignored);
+        });
+
+        tc.Run("setMissesFile deduplicates missing targets, tracks hit counts, and tags resident overlays", [](TestCase &t)
+        {
+            ps2_overlays::clear();
+            const std::filesystem::path dir = uniqueTempDir("ps2x-misses-file");
+            const std::filesystem::path missesPath = dir / "misses.txt";
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            std::memcpy(rdram + kBase, kSigA, sizeof(kSigA));
+            t.IsTrue(ps2_overlays::registerImage(makeImage("ovl_miss", kBase, 0x100u, kSigA, 4u, kEntriesA, 2u)) ==
+                         ps2_overlays::Status::Ok, "overlay registers for miss attribution");
+
+            runtime.setMissingFunctionPolicy(PS2Runtime::MissingFunctionPolicy::ContinueToTarget);
+            runtime.setMissesFile(missesPath);
+            t.Equals(runtime.missesFile().string(), missesPath.string(), "missesFile getter reflects configured path");
+
+            R5900Context ctx{};
+            ctx.pc = 0x00110000u;
+            ctx.r[31] = _mm_set_epi64x(0, 0x00110008ll);
+            runtime.reportMissingFunction(rdram, &ctx, 0x00123456u, 0x00110000u,
+                                          PS2Runtime::GuestBranchKind::IndirectCall, "test");
+            runtime.reportMissingFunction(rdram, &ctx, 0x00123456u, 0x00110000u,
+                                          PS2Runtime::GuestBranchKind::IndirectCall, "test");
+
+            ctx.pc = 0x00110010u;
+            ctx.r[31] = _mm_set_epi64x(0, 0x00110018ll);
+            runtime.reportMissingFunction(rdram, &ctx, kBase + 0x30u, 0x00110010u,
+                                          PS2Runtime::GuestBranchKind::DirectCall, "test-ovl");
+
+            runtime.flushMissesFile();
+            const std::string text = readText(missesPath);
+            t.IsTrue(text.find("# target_pc caller_ra source_pc module hits\n") == 0u, "header is written");
+            t.IsTrue(text.find("0x00123456 caller=0x00110008 source=0x00110000 module=- hits=2\n") != std::string::npos,
+                     "repeated miss is deduplicated with updated hit count");
+            t.IsTrue(text.find("0x00400030 caller=0x00110018 source=0x00110010 module=ovl_miss hits=1\n") !=
+                         std::string::npos,
+                     "overlay miss is attributed to the resident overlay name");
+
+            // Disabling misses file must not create a new file.
+            const std::filesystem::path disabledPath = dir / "should_not_exist.txt";
+            runtime.setMissesFile({});
+            runtime.reportMissingFunction(rdram, &ctx, 0x00129998u, 0x00110020u,
+                                          PS2Runtime::GuestBranchKind::DirectJump, "disabled");
+            runtime.flushMissesFile();
+            t.IsFalse(std::filesystem::exists(disabledPath), "no file written when misses logging is disabled");
+
+            ps2_overlays::clear();
+            std::error_code ignored;
+            std::filesystem::remove_all(dir, ignored);
+        });
+
+        tc.Run("LoadExecPS2 loads validated ELF, clears user RAM, passes argc/argv, and rejects rom0/missing", [](TestCase &t)
+        {
+            ps2_overlays::clear();
+            const PS2Runtime::IoPaths savedPaths = PS2Runtime::getIoPaths();
+            const std::filesystem::path dir = uniqueTempDir("ps2x-loadexecps2");
+            const std::filesystem::path childElf = dir / "child.elf";
+
+            // Build a valid 32-bit little-endian MIPS PS2 ELF with one PT_LOAD (filesz=0x20, memsz=0x40).
+            constexpr uint32_t kChildBase = 0x00300000u;
+            constexpr uint32_t kChildEntry = 0x00300010u;
+            {
+                ELFIO::elfio writer;
+                writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
+                writer.set_type(ELFIO::ET_EXEC);
+                writer.set_machine(ELFIO::EM_MIPS);
+                writer.set_entry(kChildEntry);
+
+                ELFIO::section *text = writer.sections.add(".text");
+                text->set_type(ELFIO::SHT_PROGBITS);
+                text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+                text->set_addr_align(4);
+                text->set_address(kChildBase);
+                char payload[0x20] = {};
+                std::memcpy(payload, "EXECELF1", 8u);
+                const uint32_t nopWord = 0x00000000u;
+                std::memcpy(payload + 0x10, &nopWord, 4u);
+                text->set_data(payload, sizeof(payload));
+
+                ELFIO::segment *seg = writer.segments.add();
+                seg->set_type(ELFIO::PT_LOAD);
+                seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+                seg->set_virtual_address(kChildBase);
+                seg->set_physical_address(kChildBase);
+                seg->set_file_size(0x20u);
+                seg->set_memory_size(0x40u);
+                seg->add_section_index(text->get_index(), text->get_addr_align());
+                t.IsTrue(writer.save(childElf.string()), "child ELF written");
+            }
+
+            PS2Runtime::IoPaths ioPaths = savedPaths;
+            ioPaths.cdRoot = dir;
+            PS2Runtime::setIoPaths(ioPaths);
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            // Write sentinels in kernel RAM, old user RAM, and child .bss range.
+            rdram[0x00004100u] = 0x5Au;
+            rdram[0x00200000u] = 0xA5u;
+            rdram[kChildBase + 0x28u] = 0xEEu;
+
+            // Reject rom0: and missing targets without clobbering EE RAM.
+            auto callLoadExecDirect = [&](const char *path) -> int32_t
+            {
+                constexpr uint32_t kPathAddr = 0x00190000u;
+                std::strcpy(reinterpret_cast<char *>(rdram + kPathAddr), path);
+                R5900Context ctx{};
+                ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kPathAddr));
+                ctx.r[5] = _mm_set_epi64x(0, 0);
+                ctx.r[6] = _mm_set_epi64x(0, 0);
+                ps2_syscalls::dispatchNumericSyscall(0x06u, rdram, &ctx, &runtime);
+                return static_cast<int32_t>(_mm_extract_epi32(ctx.r[2], 0));
+            };
+            t.Equals(callLoadExecDirect("rom0:OSDSYS"), -1, "rom0: target is rejected");
+            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "rejected rom0: preserves user RAM");
+            t.Equals(callLoadExecDirect("cdrom0:\\missing.elf;1"), -1, "missing ELF target is rejected");
+            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "rejected missing ELF preserves user RAM");
+
+            // Now test full transition inside EeScheduler::run() dispatching into child overlay.
+            struct ChildObserved
+            {
+                bool ran = false;
+                uint32_t argc = 0u;
+                std::vector<std::string> argv;
+                uint8_t kernelSentinel = 0u;
+                uint8_t oldUserByte = 0xFFu;
+                uint8_t bssByte = 0xFFu;
+            };
+            static ChildObserved g_childObs{};
+            g_childObs = {};
+
+            auto childEntryFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
+            {
+                g_childObs.ran = true;
+                g_childObs.argc = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[4], 0));
+                const uint32_t argvPtr = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[5], 0));
+                for (uint32_t i = 0u; i < g_childObs.argc && i < 8u; ++i)
+                {
+                    uint32_t strPtr = 0u;
+                    std::memcpy(&strPtr, mem + argvPtr + i * 4u, 4u);
+                    if (strPtr != 0u && strPtr < PS2_RAM_SIZE)
+                        g_childObs.argv.emplace_back(reinterpret_cast<const char *>(mem + strPtr));
+                }
+                g_childObs.kernelSentinel = mem[0x00004100u];
+                g_childObs.oldUserByte = mem[0x00200000u];
+                g_childObs.bssByte = mem[kChildBase + 0x28u];
+                ctx->pc = 0u;
+                rt->eeScheduler().requestStop();
+            };
+
+            static const uint8_t kChildSig[8] = {'E', 'X', 'E', 'C', 'E', 'L', 'F', '1'};
+            static const ps2_overlays::Entry kChildEntries[] = {{kChildEntry, +childEntryFn}};
+            t.IsTrue(ps2_overlays::registerImage(
+                         makeImage("child_elf_ovl", kChildBase, 0x40u, kChildSig, 8u, kChildEntries, 1u)) ==
+                         ps2_overlays::Status::Ok,
+                     "child ELF overlay registers");
+
+            constexpr uint32_t kBootEntry = 0x00100000u;
+            auto bootFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
+            {
+                constexpr uint32_t kScratch = 0x00180000u;
+                const char *path = "cdrom0:\\child.elf;1";
+                const char *arg0 = "--stage";
+                const char *arg1 = "demo";
+                const uint32_t pathAddr = kScratch;
+                const uint32_t arg0Addr = kScratch + 0x40u;
+                const uint32_t arg1Addr = kScratch + 0x80u;
+                const uint32_t argvAddr = kScratch + 0xC0u;
+                std::strcpy(reinterpret_cast<char *>(mem + pathAddr), path);
+                std::strcpy(reinterpret_cast<char *>(mem + arg0Addr), arg0);
+                std::strcpy(reinterpret_cast<char *>(mem + arg1Addr), arg1);
+                const uint32_t ptrs[3] = {arg0Addr, arg1Addr, 0u};
+                std::memcpy(mem + argvAddr, ptrs, sizeof(ptrs));
+
+                ctx->r[4] = _mm_set_epi64x(0, static_cast<int64_t>(pathAddr));
+                ctx->r[5] = _mm_set_epi64x(0, 2);
+                ctx->r[6] = _mm_set_epi64x(0, static_cast<int64_t>(argvAddr));
+                ps2_syscalls::dispatchNumericSyscall(0x06u, mem, ctx, rt);
+                // Should not return when LoadExecPS2 succeeds.
+                ctx->pc = 0u;
+                rt->eeScheduler().requestStop();
+            };
+
+            t.IsTrue(runtime.registerFunction(kBootEntry, +bootFn), "boot function registers");
+            R5900Context initCtx{};
+            initCtx.pc = kBootEntry;
+            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
+            runtime.eeScheduler().reset(rdram, initCtx);
+            runtime.eeScheduler().run();
+
+            t.IsTrue(g_childObs.ran, "child ELF entry executed after LoadExecPS2");
+            t.Equals(g_childObs.argc, 3u, "LoadExecPS2 prepends filename as argv[0]");
+            t.Equals(g_childObs.argv.size(), static_cast<size_t>(3u), "3 argv strings readable");
+            if (g_childObs.argv.size() == 3u)
+            {
+                t.Equals(g_childObs.argv[0], std::string("cdrom0:\\child.elf;1"), "argv[0] is ELF filename");
+                t.Equals(g_childObs.argv[1], std::string("--stage"), "argv[1] matches");
+                t.Equals(g_childObs.argv[2], std::string("demo"), "argv[2] matches");
+            }
+            t.Equals(static_cast<uint32_t>(g_childObs.kernelSentinel), 0x5Au, "kernel space < 0x80000 preserved");
+            t.Equals(static_cast<uint32_t>(g_childObs.oldUserByte), 0u, "old user RAM cleared");
+            t.Equals(static_cast<uint32_t>(g_childObs.bssByte), 0u, "child ELF .bss zero-initialized");
+
+            ps2_overlays::clear();
+            PS2Runtime::setIoPaths(savedPaths);
+            std::error_code ignored;
+            std::filesystem::remove_all(dir, ignored);
+        });
+
+        tc.Run("ExecPS2 resets threads and transfers control with gp and argc/argv", [](TestCase &t)
+        {
+            ps2_overlays::clear();
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            constexpr uint32_t kCallerEntry = 0x00100100u;
+            constexpr uint32_t kTargetEntry = 0x00100200u;
+            constexpr uint32_t kTargetGp = 0x00123450u;
+
+            struct ExecObs
+            {
+                bool ran = false;
+                uint32_t gp = 0u;
+                uint32_t argc = 0u;
+                std::string arg0;
+                size_t threadCount = 0u;
+                uint64_t cycleAfter = 0u;
+            };
+            static ExecObs g_execObs{};
+            static uint64_t g_cycleBefore = 0u;
+            g_execObs = {};
+            g_cycleBefore = 0u;
+
+            auto callerFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
+            {
+                // Spawn a dormant extra thread to confirm resetForExec cleans up old threads.
+                EeThreadCreateParams spec{};
+                spec.entry = kCallerEntry;
+                spec.stack = 0x00170000u;
+                spec.stackSize = 0x1000u;
+                spec.gp = 0u;
+                spec.priority = 32;
+                (void)rt->eeScheduler().createThread(spec);
+                rt->eeScheduler().accountCycles(1000u);
+                rt->eeScheduler().publishSnapshot();
+                g_cycleBefore = rt->eeScheduler().snapshot().eeCycle;
+
+                constexpr uint32_t kArgStr = 0x00181000u;
+                constexpr uint32_t kArgv = 0x00181040u;
+                std::strcpy(reinterpret_cast<char *>(mem + kArgStr), "direct-arg");
+                const uint32_t ptrs[2] = {kArgStr, 0u};
+                std::memcpy(mem + kArgv, ptrs, sizeof(ptrs));
+
+                ctx->r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kTargetEntry));
+                ctx->r[5] = _mm_set_epi64x(0, static_cast<int64_t>(kTargetGp));
+                ctx->r[6] = _mm_set_epi64x(0, 1);
+                ctx->r[7] = _mm_set_epi64x(0, static_cast<int64_t>(kArgv));
+                ps2_syscalls::dispatchNumericSyscall(0x07u, mem, ctx, rt);
+                ctx->pc = 0u;
+                rt->eeScheduler().requestStop();
+            };
+
+            auto targetFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
+            {
+                g_execObs.ran = true;
+                g_execObs.gp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[28], 0));
+                g_execObs.argc = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[4], 0));
+                const uint32_t argvPtr = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[5], 0));
+                uint32_t strPtr = 0u;
+                std::memcpy(&strPtr, mem + argvPtr, 4u);
+                if (strPtr != 0u && strPtr < PS2_RAM_SIZE)
+                    g_execObs.arg0 = reinterpret_cast<const char *>(mem + strPtr);
+                rt->eeScheduler().publishSnapshot();
+                const EeKernelSnapshot snap = rt->eeScheduler().snapshot();
+                g_execObs.threadCount = snap.threads.size();
+                g_execObs.cycleAfter = snap.eeCycle;
+                ctx->pc = 0u;
+                rt->eeScheduler().requestStop();
+            };
+
+            t.IsTrue(runtime.registerFunction(kCallerEntry, +callerFn), "caller registers");
+            t.IsTrue(runtime.registerFunction(kTargetEntry, +targetFn), "target registers");
+            R5900Context initCtx{};
+            initCtx.pc = kCallerEntry;
+            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
+            runtime.eeScheduler().reset(rdram, initCtx);
+            runtime.eeScheduler().run();
+
+            t.IsTrue(g_execObs.ran, "ExecPS2 target entry executed");
+            t.Equals(g_execObs.gp, kTargetGp, "ExecPS2 sets target $gp");
+            t.Equals(g_execObs.argc, 1u, "ExecPS2 passes argc");
+            t.Equals(g_execObs.arg0, std::string("direct-arg"), "ExecPS2 marshals argv strings");
+            t.Equals(g_execObs.threadCount, static_cast<size_t>(1u), "old threads are cleared by ExecPS2");
+            t.IsTrue(g_execObs.cycleAfter >= g_cycleBefore, "monotonic EE cycle is preserved across ExecPS2");
         });
     });
 

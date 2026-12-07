@@ -31,6 +31,11 @@ void ps2EnvAliasesInstall()
         const char *eq = std::strchr(entry, '=');
         if (!eq || eq == entry + 4)
             return;
+        // These switches resolve their own aliases at use/configuration time. Mirroring would
+        // erase the original fallback when a launcher later clears PS2_PACE for a new ELF.
+        const std::string name(entry, eq);
+        if (name == "PS2_PACE" || name == "PS2_STICK_SQUARE" || name == "PS2_LOG_FULL_PATHS")
+            return;
         aliases.emplace_back(std::string("DOD_") + std::string(entry + 4, eq), std::string(eq + 1));
     };
 #ifdef _WIN32

@@ -839,6 +839,13 @@ namespace ps2_ipu
         }
     }
 
+    void noteDecoderCommand(uint32_t value, const std::function<void()> &onDecode)
+    {
+        const auto cmd = value >> 28;
+        if (cmd == IDEC || cmd == BDEC || cmd == VDEC || cmd == CSC)
+            onDecode();
+    }
+
     void reset()
     {
         std::lock_guard<std::mutex> lock(g_mutex);

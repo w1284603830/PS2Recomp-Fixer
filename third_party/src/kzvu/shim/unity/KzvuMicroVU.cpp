@@ -11,7 +11,13 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include "x86/microVU_Misc.h"
+
+// PCSX2 disables its existing D-bit handlers for release games. VCALLMS must honor FBRST.DE0.
+// The handlers emit a run-time FBRST test, so one cached program supports both settings.
+#define doDBitHandling isVU0
 #include "x86/microVU.h"
+#undef doDBitHandling
 
 // Diagnostic build (-DKZVU_SEARCH_STATS): every memcmp in microVU's sources, i.e. its program lookup comparing the compiled
 // ranges of the candidate programs with the micro memory, is counted and timed (KZ_VU_STATS prints it). Measured this way:
@@ -149,15 +155,13 @@ namespace
 	Memo g_memo;
 	constexpr size_t kMemoMaxStates = 65536;
 
-	// 128-bit content key of the 16 KB micro memory: eight AES-round accumulators over 16-byte blocks (each block position
-	// feeds one lane, every lane has its own start value, the lanes are folded with extra rounds). States are only compared
-	// by this key, without keeping the content: not a cryptographic hash, but a chance of ~2^-128 per pair of different
-	// contents for non-adversarial data (KZVU_STATE_MEMO_VERIFY=1 also compares the content).
+	// Keep AES instructions out of the baseline dispatcher even under link-time optimization.
 #if defined(__clang__)
-	// MSVC accepts _mm_aesenc_si128 without any /arch flag; clang wants the target feature on the function.
-	__attribute__((target("aes")))
+	__attribute__((target("aes"), noinline))
+#else
+	__declspec(noinline)
 #endif
-	MemoKey memoHash(const u8* p)
+	MemoKey memoHashAes(const u8* p)
 	{
 		const __m128i* q = reinterpret_cast<const __m128i*>(p);
 		__m128i a0 = _mm_set_epi64x(0x243F6A8885A308D3ll, 0x13198A2E03707344ll);
@@ -188,6 +192,50 @@ namespace
 		k.a = static_cast<u64>(_mm_cvtsi128_si64(r));
 		k.b = static_cast<u64>(_mm_extract_epi64(r, 1));
 		return k;
+	}
+
+	// MurmurHash3 x64 128-bit block and final mixers. VU1 micro memory consists of whole 16-byte blocks.
+	u64 memoAvalanche(u64 x)
+	{
+		x ^= x >> 33;
+		x *= 0xff51afd7ed558ccdull;
+		x ^= x >> 33;
+		x *= 0xc4ceb9fe1a85ec53ull;
+		return x ^ (x >> 33);
+	}
+
+	MemoKey memoHashPortable(const u8* p)
+	{
+		constexpr u64 c1 = 0x87c37b91114253d5ull, c2 = 0x4cf5ad432745937full;
+		u64 a = 0, b = 0;
+		for (size_t offset = 0; offset < kKzvuCodeSize; offset += 16)
+		{
+			u64 x, y;
+			std::memcpy(&x, p + offset, sizeof(x));
+			std::memcpy(&y, p + offset + 8, sizeof(y));
+			a ^= _rotl64(x * c1, 31) * c2;
+			a = (_rotl64(a, 27) + b) * 5 + 0x52dce729;
+			b ^= _rotl64(y * c2, 33) * c1;
+			b = (_rotl64(b, 31) + a) * 5 + 0x38495ab5;
+		}
+		a ^= kKzvuCodeSize;
+		b ^= kKzvuCodeSize;
+		a += b;
+		b += a;
+		a = memoAvalanche(a);
+		b = memoAvalanche(b);
+		a += b;
+		return {a, b + a};
+	}
+
+	MemoKey memoHash(const u8* p)
+	{
+		static const bool hasAes = [] {
+			int regs[4];
+			__cpuid(regs, 1);
+			return (regs[2] & (1u << 25)) != 0;
+		}();
+		return hasAes ? memoHashAes(p) : memoHashPortable(p);
 	}
 
 	// The ranges the program was compiled from equal `mem` (the program's own copy of them is prog.data).

@@ -359,6 +359,21 @@ public:
     void setMissingFunctionPolicy(MissingFunctionPolicy policy);
     MissingFunctionPolicy missingFunctionPolicy() const;
     void resetMissingFunctionReportOnce();
+    void setMissesFile(const std::filesystem::path &path);
+    [[nodiscard]] std::filesystem::path missesFile() const;
+    void flushMissesFile();
+
+    // Multi-ELF execution backing EE syscalls 0x06 (LoadExecPS2) and 0x07 (ExecPS2).
+    // Returns false without modifying EE RAM if the ELF cannot be read or fails validation.
+    bool execPs2Elf(uint8_t *rdram,
+                    R5900Context *ctx,
+                    std::string_view filename,
+                    const std::vector<std::string> &args);
+    bool execPs2Entry(uint8_t *rdram,
+                      R5900Context *ctx,
+                      uint32_t entry,
+                      uint32_t gp,
+                      const std::vector<std::string> &args);
 
     static const IoPaths &getIoPaths();
     static void setIoPaths(const IoPaths &paths);
@@ -366,6 +381,8 @@ public:
 
     void SignalException(R5900Context *ctx, PS2Exception exception);
 
+    using Vu0MicroCallback = std::function<void(R5900Context *ctx, uint32_t startPC)>;
+    void setVu0MicroCallback(Vu0MicroCallback cb) { m_vu0MicroCallback = std::move(cb); }
     void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
     void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
 
@@ -492,6 +509,7 @@ private:
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
     void resetIop();
+    void tickMemoryCardFlush();
 
     friend class PS2IopTransport;
     friend class EeScheduler;
@@ -506,6 +524,7 @@ private:
     PSPadBackend m_padBackend;
     PS2RomDevice m_romDevice;
     PS2Vfs m_vfs;
+    Vu0MicroCallback m_vu0MicroCallback;
     VU1Interpreter m_vu0{VU1Interpreter::Unit::VU0};
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;
@@ -527,6 +546,20 @@ private:
 
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};
+    struct RecordedMiss
+    {
+        uint32_t targetPc = 0u;
+        uint32_t callerRa = 0u;
+        uint32_t sourcePc = 0u;
+        std::string module;
+        uint64_t hits = 0u;
+    };
+    mutable std::mutex m_missesMutex;
+    std::atomic<bool> m_missesEnabled{false};
+    std::filesystem::path m_missesFilePath;
+    bool m_missesHeaderWritten = false;
+    std::unordered_map<std::string, RecordedMiss> m_recordedMisses;
+    void recordMissingTarget(const uint8_t *rdram, uint32_t targetPc, uint32_t callerRa, uint32_t sourcePc);
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_executionFailed{false};
     DebugUiCallback m_debugUiInitCallback = nullptr;

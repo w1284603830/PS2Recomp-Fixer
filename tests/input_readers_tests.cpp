@@ -12,11 +12,18 @@
 #include <vector>
 static bool pad=false,menu=false,trainer=false;static int heldKey=0;
 static std::deque<int> keys;
-bool IsWindowFocused(){return true;} bool IsGamepadAvailable(int){return pad;}
+static bool secondSdl=false, secondRaylib=false;
+static uint8_t secondButtons=0xff;
+bool IsWindowFocused(){return true;} bool IsGamepadAvailable(int port){return port ? secondRaylib : pad;}
 bool IsGamepadButtonDown(int,int){return false;}float GetGamepadAxisMovement(int,int){return 0;}
 bool IsKeyDown(int key){return key==heldKey;}int GetKeyPressed(){if(keys.empty())return 0;int k=keys.front();keys.pop_front();return k;}
 double GetTime(){return 100;}
-bool dodPollGamepad(uint8_t*,bool){return false;}bool dodGamepadBackendReady(){return false;}
+void *GetWindowHandle(){return nullptr;}
+bool dodPollGamepadPort(int port, uint8_t* data, bool){
+ if(port!=1 || !secondSdl)return false;
+ data[3]=secondButtons;data[6]=41;return true;
+}
+bool dodGamepadBackendReady(){return false;}
 bool ps2CheatsMenuOpen(){return menu;}void ps2CheatsSetHostPad(uint16_t,bool){}
 bool ps2TrainerMenuOpen(){return trainer;}void ps2TrainerSetHostPad(uint16_t,bool){}
 void dodPollHostPadInput();bool dodReadHostPadInputForPoll(uint8_t*,size_t);
@@ -25,7 +32,36 @@ int main(int argc,char**argv){
  assert(argc==2);std::string mode=argv[1];ps2input::resetSession();
  auto a=ps2input::registerReader(),b=ps2input::registerReader();assert(a&&b&&a!=b);
  std::array<uint8_t,32> packet{};
- if(mode=="readers"){
+ if(mode=="ports"){
+  auto force = [](const char* value){
+#ifdef _WIN32
+   assert(_putenv_s("PS2_PAD2_CONNECTED",value)==0);
+#else
+   assert(setenv("PS2_PAD2_CONNECTED",value,1)==0);
+#endif
+  };
+  force("");
+  PSPadBackend backend;
+  packet.fill(0x9c); auto untouched=packet;
+  assert(!backend.readState(1,0,packet.data(),32) && packet==untouched);
+  assert(!backend.readState(-1,0,packet.data(),32) && !dodPeekHostPadInput(2,packet.data(),32));
+  force("1");
+  assert(dodPeekHostPadInput(1,packet.data(),32) && buttons(packet)==0xffff && packet[6]==128);
+  force("10");
+  assert(!dodReadHostPadInputForPoll(1,packet.data(),32));
+  keys.push_back(88);secondSdl=true;secondButtons=0xdf;dodPollHostPadInput();
+  secondButtons=0xff;dodPollHostPadInput();
+  assert(dodPeekHostPadInput(1,packet.data(),32) && buttons(packet)==0xdfff && packet[6]==41);
+  assert(dodReadHostPadInputForPoll(packet.data(),32) && buttons(packet)==0xbfff);
+  assert(backend.readState(1,0,packet.data(),32) && buttons(packet)==0xdfff);
+  dodPollHostPadInput();
+  assert(dodReadHostPadInputForPoll(1,packet.data(),32) && buttons(packet)==0xffff);
+  secondSdl=false;dodPollHostPadInput();
+  assert(!dodPeekHostPadInput(1,packet.data(),32));
+  secondRaylib=true;dodPollHostPadInput();
+  assert(dodPeekHostPadInput(1,packet.data(),32) && buttons(packet)==0xffff);
+  secondRaylib=false;force("");
+ }else if(mode=="readers"){
   keys.push_back(88);dodPollHostPadInput(); // short down/up, no held key
   assert(dodReadHostPadInputForPoll(packet.data(),packet.size())&&!(buttons(packet)&0x4000));
   dodPollHostPadInput(); // SIO2 has already acknowledged, reader A and B have not

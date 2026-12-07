@@ -24,8 +24,13 @@ public:
     PS2RomDevice();
 
     static void registerProfile(PS2RomProfile profile);
+    // Maps standard Sony disc boot prefixes (SCUS/SLUS/SLES/SLPS/SLPM/SLKA/SLAJ, etc.)
+    // to their single-letter ROMVER region code ('A', 'E', 'J', 'K', 'H'); unknown -> 'A'.
+    [[nodiscard]] static char deriveRegionFromBootName(std::string_view bootName) noexcept;
 
-    bool configure(const ps2x::iop::GameIdentity &identity, std::string *error = nullptr);
+    bool configure(const ps2x::iop::GameIdentity &identity,
+                   std::string *error = nullptr,
+                   std::string_view fallbackBootName = {});
     [[nodiscard]] bool readFile(std::string_view ps2Path, std::vector<uint8_t> &bytes) const;
     [[nodiscard]] bool fileSize(std::string_view ps2Path, uint64_t &size) const;
     [[nodiscard]] bool contains(std::string_view ps2Path) const;

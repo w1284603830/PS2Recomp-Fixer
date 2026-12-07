@@ -162,6 +162,7 @@ struct RpcServerState
 struct RpcClientState
 {
     bool busy = false;
+    uint32_t activeDepth = 0;
     uint32_t last_rpc = 0;
     uint32_t sid = 0;
 };

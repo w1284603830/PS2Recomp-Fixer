@@ -4,6 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 
+bool dodPeekHostPadInput(uint8_t *data, size_t size);
+bool dodPeekHostPadInput(int port, uint8_t *data, size_t size);
+bool dodReadHostPadInputForPoll(uint8_t *data, size_t size);
+bool dodReadHostPadInputForPoll(int port, uint8_t *data, size_t size);
+
 class PSPadBackend
 {
 public:

@@ -36,4 +36,6 @@ namespace ps2_syscalls
     void Copy(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void GetEntryAddress(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void RegisterExitHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void LoadExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void ExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 }

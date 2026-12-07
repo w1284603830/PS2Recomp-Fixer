@@ -2,13 +2,18 @@
 #include "Common.h"
 #include "SIF.h"
 #include "../Syscalls/RPC.h"
+#include "../../ps2_disc.h"
 #include "../../ps2_iop_transport.h"
+#include "ps2x/iop/ps2_romdir.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ee_scheduler.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace ps2_stubs
@@ -603,8 +608,132 @@ namespace ps2_stubs
         ps2_syscalls::sceSifLoadModuleBuffer(rdram, ctx, runtime);
     }
 
+    namespace
+    {
+        bool startsWithIgnoreCase(std::string_view text, std::string_view prefix)
+        {
+            if (text.size() < prefix.size())
+                return false;
+            for (size_t i = 0u; i < prefix.size(); ++i)
+            {
+                if (std::tolower(static_cast<unsigned char>(text[i])) !=
+                    std::tolower(static_cast<unsigned char>(prefix[i])))
+                    return false;
+            }
+            return true;
+        }
+
+        std::string extractRebootImageToken(std::string_view commandLine)
+        {
+            size_t pos = 0u;
+            std::string fallback;
+            while (pos < commandLine.size())
+            {
+                while (pos < commandLine.size() && std::isspace(static_cast<unsigned char>(commandLine[pos])))
+                    ++pos;
+                if (pos >= commandLine.size())
+                    break;
+                const size_t start = pos;
+                while (pos < commandLine.size() && !std::isspace(static_cast<unsigned char>(commandLine[pos])))
+                    ++pos;
+                const std::string_view token = commandLine.substr(start, pos - start);
+                if (startsWithIgnoreCase(token, "rom0:"))
+                    continue;
+                if (startsWithIgnoreCase(token, "cdrom0:") ||
+                    startsWithIgnoreCase(token, "cdrom:") ||
+                    startsWithIgnoreCase(token, "host0:") ||
+                    startsWithIgnoreCase(token, "host:"))
+                {
+                    return std::string(token);
+                }
+                if (fallback.empty())
+                {
+                    std::string lower(token);
+                    for (char &ch : lower)
+                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (lower.find(".img") != std::string::npos)
+                        fallback.assign(token);
+                }
+            }
+            return fallback;
+        }
+
+        void logIopRebootImage(const uint8_t *rdram, uint32_t argAddr, PS2Runtime *runtime)
+        {
+            if (!rdram || argAddr == 0u)
+                return;
+
+            std::string arg;
+            arg.reserve(64u);
+            for (uint32_t i = 0u; i < 256u; ++i)
+            {
+                const uint8_t *byte = getConstMemPtr(rdram, argAddr + i);
+                if (!byte || *byte == 0u)
+                    break;
+                arg.push_back(static_cast<char>(*byte));
+            }
+            if (arg.empty())
+                return;
+
+            const std::string imageToken = extractRebootImageToken(arg);
+            if (imageToken.empty())
+                return;
+
+            constexpr size_t kMaxRebootImageBytes = 4u * 1024u * 1024u;
+            std::vector<uint8_t> imageBytes;
+            bool loaded = false;
+
+            if (const auto disc = ps2GetSharedDiscImage(); disc && disc->isOpen())
+            {
+                ps2x::iop::DiscFileEntry entry{};
+                if (disc->findFile(imageToken, entry, 0) && !entry.isDirectory && entry.size <= kMaxRebootImageBytes)
+                {
+                    const uint32_t sectorSize = ps2x::iop::Ps2DiscImage::kSectorSize;
+                    const uint32_t sectors = (entry.size + sectorSize - 1u) / sectorSize;
+                    imageBytes.resize(static_cast<size_t>(sectors) * sectorSize, 0u);
+                    if (sectors == 0u || disc->readSectors(entry.lbn, sectors, imageBytes.data()))
+                    {
+                        imageBytes.resize(entry.size);
+                        loaded = true;
+                    }
+                }
+            }
+
+            if (!loaded && runtime)
+            {
+                const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
+                const PS2VfsMounts mounts{paths.hostRoot, paths.cdRoot, paths.mcRoot};
+                std::filesystem::path hostPath;
+                if (runtime->vfs().resolveHostPath(imageToken, mounts, hostPath))
+                {
+                    std::error_code ec;
+                    const uint64_t fileSize = std::filesystem::file_size(hostPath, ec);
+                    if (!ec && fileSize <= kMaxRebootImageBytes)
+                    {
+                        std::ifstream in(hostPath, std::ios::binary);
+                        if (in)
+                        {
+                            imageBytes.resize(static_cast<size_t>(fileSize));
+                            if (fileSize == 0u || in.read(reinterpret_cast<char *>(imageBytes.data()), static_cast<std::streamsize>(fileSize)))
+                            {
+                                loaded = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!loaded)
+                return;
+
+            const ps2x::iop::romdir::Image parsed = ps2x::iop::romdir::parse(imageBytes.data(), imageBytes.size());
+            std::cerr << ps2x::iop::romdir::describe(parsed, imageToken);
+        }
+    }
+
     void sceSifRebootIop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        logIopRebootImage(rdram, getRegU32(ctx, 4), runtime);
         PS2IopTransport::reset(runtime);
         setReturnS32(ctx, 1);
     }
@@ -634,6 +763,7 @@ namespace ps2_stubs
 
     void sceSifResetIop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        logIopRebootImage(rdram, getRegU32(ctx, 4), runtime);
         PS2IopTransport::reset(runtime);
         setReturnS32(ctx, 1);
     }

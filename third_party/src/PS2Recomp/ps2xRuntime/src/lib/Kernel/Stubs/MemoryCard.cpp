@@ -1,6 +1,11 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#include "ps2_host_os.h"
+#include "runtime/ps2_path_utf8.h"
 #include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <memory>
 
 namespace ps2_stubs
 {
@@ -75,12 +80,22 @@ namespace ps2_stubs
             FILE *file = nullptr;
             int32_t port = 0;
             std::filesystem::path hostPath;
+            std::filesystem::path stagePath;
+            bool staged = false;
+            bool dirty = false;
+            bool writeFailed = false;
         };
 
         struct McPortState
         {
             std::string currentDir = "/";
             bool formatted = true;
+            std::filesystem::path lockedRootPath;
+            ps2host::FileLock lock;
+            bool lockBusy = false;
+            bool lockWarningLogged = false;
+            bool backedUp = false;
+            std::chrono::steady_clock::time_point backupTime{};
         };
 
         std::mutex g_mcStateMutex;
@@ -89,6 +104,7 @@ namespace ps2_stubs
         int32_t g_mcLastResult = 0;
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
+        uint64_t g_mcStageSeq = 0;
         int32_t g_cvMcFileCursor = 0;
 
         constexpr int32_t kCvMcSaveFileBytes = 0x838;
@@ -112,32 +128,35 @@ namespace ps2_stubs
             return port >= 0 && port < static_cast<int32_t>(g_mcPorts.size()) && slot == 0;
         }
 
+        std::string mcPathUtf8(const std::filesystem::path &path)
+        {
+            const auto text = path.u8string();
+            return {text.begin(), text.end()};
+        }
+
+        std::filesystem::path mcGuestRelativePath(const std::string &bytes)
+        {
+            if (ps2::paths::validUtf8(bytes))
+                return std::filesystem::path(std::u8string(bytes.begin(), bytes.end()));
+            return std::filesystem::path(bytes); // [Fixer] Preserve the native legacy guest encoding.
+        }
+
+        std::filesystem::path &mcRootLocked()
+        {
+            static std::filesystem::path root = PS2Runtime::getIoPaths().mcRoot;
+            return root;
+        }
+
         std::filesystem::path getMcRootPath(int32_t port)
         {
-            const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
-            std::filesystem::path root = paths.mcRoot;
-            if (root.empty())
-            {
-                if (!paths.elfDirectory.empty())
-                {
-                    root = paths.elfDirectory / "mc0";
-                }
-                else
-                {
-                    std::error_code ec;
-                    const std::filesystem::path cwd = std::filesystem::current_path(ec);
-                    root = ec ? std::filesystem::path("mc0") : (cwd / "mc0");
-                }
-            }
-
-            root = root.lexically_normal();
+            auto root = mcRootLocked();
             if (port <= 0)
             {
                 return root;
             }
 
             const std::filesystem::path parent = root.parent_path();
-            const std::string leaf = root.filename().string();
+            const std::string leaf = mcPathUtf8(root.filename());
             const std::string lowerLeaf = toLowerAscii(leaf);
             if (lowerLeaf == "mc0")
             {
@@ -148,7 +167,8 @@ namespace ps2_stubs
                 return (root / "mc1").lexically_normal();
             }
 
-            return (parent / (leaf + "_slot" + std::to_string(port))).lexically_normal();
+            root += "_slot" + std::to_string(port);
+            return root;
         }
 
         void ensureMcRootExists(int32_t port)
@@ -247,7 +267,7 @@ namespace ps2_stubs
             std::filesystem::path resolved = getMcRootPath(port);
             if (guestPath.size() > 1u)
             {
-                resolved /= std::filesystem::path(guestPath.substr(1));
+                resolved /= mcGuestRelativePath(guestPath.substr(1));
             }
             return resolved.lexically_normal();
         }
@@ -269,7 +289,7 @@ namespace ps2_stubs
             }
             const bool valid = isValidMcPortSlot(port, slot);
             const std::string guestPath = valid ? normalizeGuestMcPathLocked(port, path) : "";
-            const std::string hostPath = valid ? guestMcPathToHostPath(port, guestPath).string() : "";
+            const std::string hostPath = valid ? mcPathUtf8(guestMcPathToHostPath(port, guestPath)) : "";
             const char *cwd = valid ? g_mcPorts[static_cast<size_t>(port)].currentDir.c_str() : "";
             std::fprintf(stderr,
                          "[mc-path] n=%u op=%s ra=%08x port=%d slot=%d flags=%08x "
@@ -395,29 +415,361 @@ namespace ps2_stubs
             g_mcCommandPending = true;
         }
 
-        void closeMcFilesLocked()
+        namespace fs = std::filesystem;
+        using McFilePtr = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+        constexpr size_t kMcCopyChunk = 16384;
+        constexpr size_t kKeepBackups = 10;
+        constexpr int64_t kDefaultBackupIntervalSec = 900;
+
+        bool mcOptionDisabled(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value && std::strcmp(value, "0") == 0;
+        }
+
+        void releaseMcPortLockLocked(McPortState &state)
+        {
+            state.lock.release();
+            state.lockBusy = false;
+            state.lockWarningLogged = false;
+        }
+
+        bool mcPortWritableLocked(int32_t port)
+        {
+            auto &state = g_mcPorts[port];
+            const auto root = getMcRootPath(port);
+            if (state.lockedRootPath != root)
+            {
+                releaseMcPortLockLocked(state);
+                state.lockedRootPath = root;
+                state.backedUp = false;
+                state.backupTime = {};
+            }
+            if (mcOptionDisabled("PS2_MC_LOCK"))
+            {
+                releaseMcPortLockLocked(state);
+                return true;
+            }
+            if (state.lock.held())
+                return true;
+
+            fs::path lockPath = root;
+            lockPath += ".lock";
+            std::error_code ec;
+            if (!lockPath.parent_path().empty())
+                fs::create_directories(lockPath.parent_path(), ec);
+            std::string why;
+            if (!ec && state.lock.take(lockPath, state.lockBusy, why))
+            {
+                state.lockWarningLogged = false;
+                return true;
+            }
+            if (!state.lockWarningLogged)
+            {
+                if (state.lockBusy)
+                    std::fprintf(stderr, "[mc] port %d is locked by another process; writes blocked\n", port);
+                else
+                    std::fprintf(stderr, "[mc] cannot lock port %d: %s\n", port, ec ? ec.message().c_str() : why.c_str());
+                state.lockWarningLogged = true;
+            }
+            return false;
+        }
+
+        template<class Consume>
+        bool readMcChunks(const fs::path &source, Consume consume)
+        {
+            McFilePtr input(ps2host::openFile(source, "rb"), std::fclose);
+            if (!input)
+                return false;
+            std::array<unsigned char, kMcCopyChunk> block;
+            for (;;)
+            {
+                const size_t count = std::fread(block.data(), 1, block.size(), input.get());
+                if (count && !consume(block.data(), count))
+                    return false;
+                if (count < block.size())
+                    return !std::ferror(input.get());
+            }
+        }
+
+        bool copyMcBytes(const fs::path &source, std::FILE *output)
+        {
+            return readMcChunks(source, [output](const unsigned char *bytes, size_t count) {
+                return std::fwrite(bytes, 1, count, output) == count;
+            });
+        }
+
+        bool sameMcBytes(const fs::path &source, const fs::path &other)
+        {
+            McFilePtr input(ps2host::openFile(other, "rb"), std::fclose);
+            std::array<unsigned char, kMcCopyChunk> block;
+            return input && readMcChunks(source, [&](const unsigned char *bytes, size_t count) {
+                return std::fread(block.data(), 1, count, input.get()) == count &&
+                       std::memcmp(bytes, block.data(), count) == 0;
+            }) && std::fgetc(input.get()) == EOF && !std::ferror(input.get());
+        }
+
+        bool mcStageName(const std::string &name)
+        {
+            return name.find(".ps2mc_tmp") != std::string::npos;
+        }
+
+        struct McTree
+        {
+            std::vector<fs::path> directories;
+            std::vector<fs::path> files;
+        };
+
+        McTree mcTree(const fs::path &root)
+        {
+            McTree tree;
+            for (fs::recursive_directory_iterator it(root), end; it != end; ++it)
+            {
+                if (mcStageName(mcPathUtf8(it->path().filename())))
+                {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                const auto status = it->symlink_status();
+                if (fs::is_directory(status))
+                    tree.directories.push_back(it->path().lexically_relative(root));
+                else if (fs::is_regular_file(status))
+                    tree.files.push_back(it->path().lexically_relative(root));
+            }
+            std::sort(tree.directories.begin(), tree.directories.end());
+            std::sort(tree.files.begin(), tree.files.end());
+            return tree;
+        }
+
+        bool isMcSnapshotName(const std::string &name)
+        {
+            constexpr std::string_view pattern = "mc_0000-00-00_00-00-00";
+            if (name.size() < pattern.size())
+                return false;
+            for (size_t i = 0; i < pattern.size(); ++i)
+            {
+                if (pattern[i] == '0' ? name[i] < '0' || name[i] > '9' : name[i] != pattern[i])
+                    return false;
+            }
+            if (name.size() == pattern.size())
+                return true;
+            const auto suffix = std::string_view(name).substr(pattern.size());
+            return suffix.size() >= 2 && suffix.front() == '_' && suffix[1] != '0' && suffix != "_1" &&
+                   suffix.find_first_not_of("0123456789", 1) == std::string_view::npos;
+        }
+
+        using McSnapshot = std::pair<fs::file_time_type, fs::path>;
+        std::vector<McSnapshot> mcSnapshots(const fs::path &dir)
+        {
+            std::vector<McSnapshot> snapshots;
+            for (const auto &entry : fs::directory_iterator(dir))
+            {
+                if (fs::is_directory(entry.symlink_status()) && isMcSnapshotName(mcPathUtf8(entry.path().filename())))
+                    snapshots.emplace_back(entry.last_write_time(), entry.path());
+            }
+            std::sort(snapshots.begin(), snapshots.end(), std::greater<>());
+            return snapshots;
+        }
+
+        bool matchesNewestMcSnapshot(const fs::path &root, const McTree &tree, const std::vector<McSnapshot> &snapshots)
+        {
+            for (const auto &[time, path] : snapshots)
+            {
+                const auto snapshot = mcTree(path);
+                if (snapshot.files.empty())
+                    continue;
+                return tree.directories == snapshot.directories && tree.files == snapshot.files &&
+                       std::all_of(tree.files.begin(), tree.files.end(), [&](const fs::path &file) {
+                           return sameMcBytes(root / file, path / file);
+                       });
+            }
+            return false;
+        }
+
+        bool writeMcSnapshot(const fs::path &root, const McTree &tree, const fs::path &dir)
+        {
+            const std::time_t now = std::time(nullptr);
+            std::tm local{};
+            char stamp[32]{};
+            if (!localtimeSafeMc(&now, &local) || !std::strftime(stamp, sizeof(stamp), "mc_%Y-%m-%d_%H-%M-%S", &local))
+                return false;
+            fs::path target, temp;
+            for (uint64_t ordinal = 1; ; ++ordinal)
+            {
+                target = dir / stamp;
+                if (ordinal > 1)
+                    target += "_" + std::to_string(ordinal);
+                temp = target;
+                temp += ".tmp";
+                if (!fs::exists(target) && !fs::exists(temp) && fs::create_directory(temp))
+                    break;
+            }
+
+            // [Fixer] Only the final rename publishes this tree. Clean up just the directory we reserved.
+            struct PartialSnapshot
+            {
+                const fs::path &path;
+                bool published = false;
+                ~PartialSnapshot()
+                {
+                    if (!published)
+                    {
+                        std::error_code ignored;
+                        fs::remove_all(path, ignored);
+                    }
+                }
+            } partial{temp};
+            for (const auto &subdir : tree.directories)
+                fs::create_directory(temp / subdir);
+            for (const auto &file : tree.files)
+            {
+                McFilePtr out(ps2host::openFile(temp / file, "wb"), std::fclose);
+                if (!out || !copyMcBytes(root / file, out.get()) || !ps2host::flushFileToDisk(out.get()) ||
+                    std::fclose(out.release()) != 0)
+                    return false;
+            }
+            fs::last_write_time(temp, fs::file_time_type::clock::now());
+            std::string why;
+            partial.published = ps2host::renameDirectoryAtomic(temp, target, &why);
+            if (!partial.published)
+                std::fprintf(stderr, "[mc] could not publish backup directory: %s\n", why.c_str());
+            return partial.published;
+        }
+
+        int64_t mcBackupInterval()
+        {
+            const char *value = std::getenv("PS2_MC_BACKUP_INTERVAL_SEC");
+            if (value)
+            {
+                int64_t seconds = 0;
+                const char *end = value + std::strlen(value);
+                const auto parsed = std::from_chars(value, end, seconds);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && seconds >= 0)
+                    return seconds;
+            }
+            return kDefaultBackupIntervalSec;
+        }
+
+        void maybeBackupMcPortLocked(int32_t port)
+        {
+            if (mcOptionDisabled("PS2_MC_BACKUP"))
+                return;
+            auto &state = g_mcPorts[port];
+            const auto now = std::chrono::steady_clock::now();
+            if (state.backedUp && std::chrono::duration_cast<std::chrono::seconds>(now - state.backupTime).count() < mcBackupInterval())
+                return;
+            try
+            {
+                const auto root = getMcRootPath(port);
+                if (!fs::is_directory(root))
+                    return;
+                const auto tree = mcTree(root);
+                if (tree.files.empty())
+                    return;
+                fs::path dir = root;
+                dir += ".backups";
+                fs::create_directories(dir);
+                auto snapshots = mcSnapshots(dir);
+                if (!matchesNewestMcSnapshot(root, tree, snapshots))
+                {
+                    if (!writeMcSnapshot(root, tree, dir))
+                    {
+                        std::fprintf(stderr, "[mc] could not write backup for port %d\n", port);
+                        return;
+                    }
+                    snapshots = mcSnapshots(dir);
+                }
+                for (size_t i = kKeepBackups; i < snapshots.size(); ++i)
+                    fs::remove_all(snapshots[i].second);
+                state.backedUp = true;
+                state.backupTime = now;
+            }
+            catch (const fs::filesystem_error &error)
+            {
+                std::fprintf(stderr, "[mc] backup for port %d failed: %s\n", port, error.code().message().c_str());
+            }
+        }
+
+        int32_t flushMcFileLocked(McOpenFile &openFile)
+        {
+            if (!openFile.staged)
+                return kMcResultSucceed; // [Fixer] Read-only handle: FlushFileBuffers fails on read-only handles on Windows.
+            if (!openFile.dirty)
+                return ps2host::flushFileToDisk(openFile.file) ? kMcResultSucceed : kMcResultDeniedPermit;
+            if (openFile.writeFailed || !mcPortWritableLocked(openFile.port))
+                return kMcResultDeniedPermit;
+            maybeBackupMcPortLocked(openFile.port);
+            if (!ps2host::flushFileToDisk(openFile.file))
+                return kMcResultDeniedPermit;
+            // [Fixer] An independent reader preserves append mode and the guest's seek position.
+            std::vector<unsigned char> bytes;
+            try
+            {
+                if (!readMcChunks(openFile.stagePath, [&](const unsigned char *data, size_t count) {
+                    bytes.insert(bytes.end(), data, data + count);
+                    return true;
+                }))
+                    return kMcResultDeniedPermit;
+            }
+            catch (const std::bad_alloc &)
+            {
+                return kMcResultDeniedPermit;
+            }
+            std::string why;
+            if (!ps2host::replaceFileAtomic(openFile.hostPath, bytes.data(), bytes.size(), &why))
+                return kMcResultDeniedPermit;
+            openFile.dirty = false;
+            return kMcResultSucceed;
+        }
+
+        int32_t closeMcFileLocked(McOpenFile &openFile, bool commitDirty)
+        {
+            const bool commit = openFile.staged && openFile.dirty && commitDirty;
+            bool ok = true;
+            if (commit)
+            {
+                ok = !openFile.writeFailed && mcPortWritableLocked(openFile.port);
+                if (ok)
+                {
+                    maybeBackupMcPortLocked(openFile.port);
+                    ok = ps2host::flushFileToDisk(openFile.file);
+                }
+            }
+            if (openFile.file)
+                ok = std::fclose(openFile.file) == 0 && ok;
+            openFile.file = nullptr;
+            if (commit && ok)
+            {
+                std::string why;
+                if (ps2host::commitStagedFile(openFile.stagePath, openFile.hostPath, &why))
+                    return kMcResultSucceed;
+                ok = false;
+            }
+            if (openFile.staged)
+            {
+                std::error_code ignored;
+                fs::remove(openFile.stagePath, ignored);
+            }
+            return ok ? kMcResultSucceed : kMcResultDeniedPermit;
+        }
+
+        void closeMcFilesLocked(bool commitDirty)
         {
             for (auto &[fd, openFile] : g_mcFiles)
             {
-                if (openFile.file)
-                {
-                    std::fclose(openFile.file);
-                    openFile.file = nullptr;
-                }
+                if (closeMcFileLocked(openFile, commitDirty) < 0)
+                    std::fprintf(stderr, "[mc] failed to close file on port %d\n", openFile.port);
             }
             g_mcFiles.clear();
         }
 
-        void closeMcFilesForPortLocked(int32_t port)
+        void closeMcFilesForPortLocked(int32_t port, bool commitDirty)
         {
             for (auto it = g_mcFiles.begin(); it != g_mcFiles.end();)
             {
                 if (it->second.port == port)
                 {
-                    if (it->second.file)
-                    {
-                        std::fclose(it->second.file);
-                    }
+                    closeMcFileLocked(it->second, commitDirty);
                     it = g_mcFiles.erase(it);
                 }
                 else
@@ -441,73 +793,83 @@ namespace ps2_stubs
             return kMcResultUpLimitHandle;
         }
 
-        int32_t allocateMcFdLocked(FILE *file, int32_t port, const std::filesystem::path &hostPath)
+        void finishMcSessionLocked()
         {
-            if (!file)
+            closeMcFilesLocked(true);
+            g_mcLastCmd = 0;
+            g_mcLastResult = 0;
+            g_mcCommandPending = false;
+            for (auto &state : g_mcPorts)
             {
-                return kMcResultDeniedPermit;
+                releaseMcPortLockLocked(state);
+                state.lockedRootPath.clear();
+                state.backedUp = false;
+                state.backupTime = {};
+                state.currentDir = "/";
             }
-            const int32_t fd = nextAvailableMcFdLocked();
-            if (fd < 0)
-            {
-                return fd;
-            }
-            g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
-            return fd;
         }
 
-        FILE *openMcHostFile(const std::filesystem::path &hostPath, uint32_t flags)
+        bool openMcHostFile(McOpenFile &out, uint32_t flags, bool exists)
         {
-            // MCMAN mcman_open2 makes sceMcFileCreateFile (0x0200) writable
-            // even when no access bits were supplied. libmc callers use this
-            // create-only mode before sceMcWrite; selecting "rb" loses it.
-            if ((flags & PS2_FIO_O_CREAT) != 0u)
+            const bool create = (flags & PS2_FIO_O_CREAT) != 0;
+            const bool truncate = (flags & PS2_FIO_O_TRUNC) != 0;
+            const bool append = (flags & PS2_FIO_O_APPEND) != 0;
+            const bool read = (flags & PS2_FIO_O_RDONLY) != 0;
+            // [Fixer] MCMAN makes create-only opens writable.
+            if (!(flags & PS2_FIO_O_WRONLY) && !create && !truncate)
             {
-                flags |= PS2_FIO_O_WRONLY;
+                out.file = ps2host::openFile(out.hostPath, "rb");
+                return out.file != nullptr;
             }
-            const uint32_t access = flags & PS2_FIO_O_RDWR;
-            const bool read = (access == PS2_FIO_O_RDONLY) || (access == PS2_FIO_O_RDWR);
-            const bool write = (access == PS2_FIO_O_WRONLY) || (access == PS2_FIO_O_RDWR);
-            const bool append = (flags & PS2_FIO_O_APPEND) != 0u;
-            const bool create = (flags & PS2_FIO_O_CREAT) != 0u;
-            const bool truncate = (flags & PS2_FIO_O_TRUNC) != 0u;
 
+            McFilePtr seed(nullptr, std::fclose);
+            do
+            {
+                out.stagePath = out.hostPath;
+                out.stagePath += ".ps2mc_tmp." + std::to_string(++g_mcStageSeq);
+                seed.reset(ps2host::openFile(out.stagePath, "wbx"));
+            } while (!seed && errno == EEXIST);
+            if (!seed)
+                return false;
+
+            bool ok = !exists || truncate || copyMcBytes(out.hostPath, seed.get());
+            ok = std::fclose(seed.release()) == 0 && ok;
+            if (ok)
+            {
+                const char *mode = "r+b";
+                if (append)
+                    mode = read ? "a+b" : "ab";
+                else if (!exists || truncate)
+                    mode = read ? "w+b" : "wb";
+                out.file = ps2host::openFile(out.stagePath, mode);
+            }
+            if (!out.file)
+            {
+                std::error_code ignored;
+                fs::remove(out.stagePath, ignored);
+                return false;
+            }
+            out.staged = true;
+            out.dirty = truncate || (create && !exists);
+            return true;
+        }
+
+        int32_t formatMcPortLocked(int32_t port, bool formatted)
+        {
+            if (!mcPortWritableLocked(port))
+                return kMcResultDeniedPermit;
+            maybeBackupMcPortLocked(port);
+            closeMcFilesForPortLocked(port, false);
+            const auto root = getMcRootPath(port);
             std::error_code ec;
-            const bool exists = std::filesystem::exists(hostPath, ec) && !ec;
-
-            const char *mode = "rb";
-            if (read && write)
-            {
-                if (append)
-                {
-                    mode = exists ? "a+b" : "w+b";
-                }
-                else if (truncate || (create && !exists))
-                {
-                    mode = "w+b";
-                }
-                else
-                {
-                    mode = "r+b";
-                }
-            }
-            else if (write)
-            {
-                if (append)
-                {
-                    mode = exists ? "ab" : "wb";
-                }
-                else if (truncate || (create && !exists))
-                {
-                    mode = "wb";
-                }
-                else
-                {
-                    mode = "r+b";
-                }
-            }
-
-            return std::fopen(hostPath.string().c_str(), mode);
+            fs::remove_all(root, ec);
+            if (!ec)
+                fs::create_directories(root, ec);
+            if (ec)
+                return kMcResultDeniedPermit;
+            g_mcPorts[port].currentDir = "/";
+            g_mcPorts[port].formatted = formatted;
+            return kMcResultSucceed;
         }
     }
 
@@ -603,10 +965,7 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end())
             {
-                if (!it->second.file || std::fclose(it->second.file) == 0)
-                {
-                    result = kMcResultSucceed;
-                }
+                result = closeMcFileLocked(it->second, true);
                 g_mcFiles.erase(it);
             }
             setMcCommandResultLocked(kMcCmdClose, result);
@@ -626,7 +985,11 @@ namespace ps2_stubs
             if (isValidMcPortSlot(port, slot))
             {
                 McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                if (!state.formatted)
+                if (!mcPortWritableLocked(port))
+                {
+                    result = kMcResultDeniedPermit;
+                }
+                else if (!state.formatted)
                 {
                     result = kMcResultNoFormat;
                 }
@@ -644,13 +1007,10 @@ namespace ps2_stubs
                             {
                                 result = kMcResultNotEmpty;
                             }
-                            else if (std::filesystem::remove(hostPath, ec) && !ec)
-                            {
-                                result = kMcResultSucceed;
-                            }
                             else
                             {
-                                result = kMcResultDeniedPermit;
+                                maybeBackupMcPortLocked(port);
+                                result = fs::remove(hostPath, ec) && !ec ? kMcResultSucceed : kMcResultDeniedPermit;
                             }
                         }
                     }
@@ -662,21 +1022,30 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    void releaseMemoryCardLocks()
+    {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
+        finishMcSessionLocked();
+    }
+
+    void setMemoryCardRootPath(std::filesystem::path root)
+    {
+        root = root.lexically_normal();
+        if (!root.has_filename() && root.has_relative_path())
+            root = root.parent_path();
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
+        if (mcRootLocked() == root)
+            return;
+        // [Fixer] Commit old descriptors and switch both ports in the same critical section.
+        finishMcSessionLocked();
+        mcRootLocked() = std::move(root);
+        for (auto &state : g_mcPorts)
+            state.formatted = true;
+    }
+
     void sceMcEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        {
-            std::lock_guard<std::mutex> lock(g_mcStateMutex);
-            closeMcFilesLocked();
-            g_mcLastCmd = 0;
-            g_mcLastResult = 0;
-            g_mcCommandPending = false;
-            for (McPortState &state : g_mcPorts)
-            {
-                state.currentDir = "/";
-            }
-        }
-
-        // libmc teardown is just a local state reset in this immediate runtime model.
+        releaseMemoryCardLocks();
         setReturnS32(ctx, 0);
     }
 
@@ -689,7 +1058,7 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end() && it->second.file)
             {
-                result = (std::fflush(it->second.file) == 0) ? kMcResultSucceed : kMcResultDeniedPermit;
+                result = flushMcFileLocked(it->second);
             }
             setMcCommandResultLocked(kMcCmdFlush, result);
         }
@@ -706,19 +1075,7 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             if (isValidMcPortSlot(port, slot))
             {
-                closeMcFilesForPortLocked(port);
-                const std::filesystem::path root = getMcRootPath(port);
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-                ec.clear();
-                std::filesystem::create_directories(root, ec);
-                if (!ec)
-                {
-                    McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                    state.currentDir = "/";
-                    state.formatted = true;
-                    result = kMcResultSucceed;
-                }
+                result = formatMcPortLocked(port, true);
             }
 
             setMcCommandResultLocked(kMcCmdFormat, result);
@@ -754,14 +1111,14 @@ namespace ps2_stubs
                         guestQuery.find('*') != std::string::npos || guestQuery.find('?') != std::string::npos;
 
                     const std::filesystem::path queryRel =
-                        (guestQuery.size() > 1u) ? std::filesystem::path(guestQuery.substr(1)) : std::filesystem::path{};
+                        (guestQuery.size() > 1u) ? mcGuestRelativePath(guestQuery.substr(1)) : std::filesystem::path{};
 
                     std::filesystem::path parentRel;
                     std::string pattern;
                     if (hasWildcard)
                     {
                         parentRel = queryRel.parent_path();
-                        pattern = queryRel.filename().string();
+                        pattern = mcPathUtf8(queryRel.filename());
                     }
                     else
                     {
@@ -776,7 +1133,7 @@ namespace ps2_stubs
                         else
                         {
                             parentRel = queryRel.parent_path();
-                            pattern = queryRel.filename().string();
+                            pattern = mcPathUtf8(queryRel.filename());
                         }
                     }
 
@@ -819,20 +1176,22 @@ namespace ps2_stubs
                             {
                                 break;
                             }
-                            dirEntries.push_back(entry);
+                            const auto name = mcPathUtf8(entry.path().filename());
+                            if (!mcStageName(name) && !name.ends_with(".tmp"))
+                                dirEntries.push_back(entry);
                         }
 
                         std::sort(dirEntries.begin(), dirEntries.end(),
                                   [](const std::filesystem::directory_entry &lhs,
                                      const std::filesystem::directory_entry &rhs)
                                   {
-                                      return toLowerAscii(lhs.path().filename().string()) <
-                                             toLowerAscii(rhs.path().filename().string());
+                                      return toLowerAscii(mcPathUtf8(lhs.path().filename())) <
+                                             toLowerAscii(mcPathUtf8(rhs.path().filename()));
                                   });
 
                         for (const auto &entry : dirEntries)
                         {
-                            const std::string name = entry.path().filename().string();
+                            const std::string name = mcPathUtf8(entry.path().filename());
                             if (!wildcardMatch(pattern, name))
                             {
                                 continue;
@@ -952,7 +1311,7 @@ namespace ps2_stubs
     {
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
-            closeMcFilesLocked();
+            closeMcFilesLocked(true);
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;
@@ -961,9 +1320,9 @@ namespace ps2_stubs
                 state.currentDir = "/";
                 state.formatted = true;
             }
+            ensureMcRootExists(0);
+            ensureMcRootExists(1);
         }
-        ensureMcRootExists(0);
-        ensureMcRootExists(1);
         setReturnS32(ctx, 0);
     }
 
@@ -979,7 +1338,11 @@ namespace ps2_stubs
             if (isValidMcPortSlot(port, slot))
             {
                 McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                if (!state.formatted)
+                if (!mcPortWritableLocked(port))
+                {
+                    result = kMcResultDeniedPermit;
+                }
+                else if (!state.formatted)
                 {
                     result = kMcResultNoFormat;
                 }
@@ -993,15 +1356,14 @@ namespace ps2_stubs
                     {
                         result = std::filesystem::is_directory(hostPath, ec) ? kMcResultSucceed : kMcResultDeniedPermit;
                     }
-                    else if (std::filesystem::create_directory(hostPath, ec) && !ec)
-                    {
-                        result = kMcResultSucceed;
-                    }
                     else
                     {
-                        result = std::filesystem::exists(hostPath.parent_path(), ec) && !ec
-                                     ? kMcResultDeniedPermit
-                                     : kMcResultNoEntry;
+                        maybeBackupMcPortLocked(port);
+                        if (std::filesystem::create_directory(hostPath, ec))
+                            result = kMcResultSucceed;
+                        else
+                            result = std::filesystem::exists(hostPath.parent_path(), ec) && !ec
+                                         ? kMcResultDeniedPermit : kMcResultNoEntry;
                     }
                 }
             }
@@ -1028,7 +1390,12 @@ namespace ps2_stubs
             if (isValidMcPortSlot(port, slot))
             {
                 McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                if (!state.formatted)
+                if ((flags & (PS2_FIO_O_WRONLY | PS2_FIO_O_CREAT | PS2_FIO_O_TRUNC)) && !mcPortWritableLocked(port))
+                {
+                    result = kMcResultDeniedPermit;
+                    reason = "port-locked";
+                }
+                else if (!state.formatted)
                 {
                     result = kMcResultNoFormat;
                     reason = "unformatted";
@@ -1063,20 +1430,23 @@ namespace ps2_stubs
                     }
                     else
                     {
-                        FILE *file = openMcHostFile(hostPath, flags);
-                        if (!file)
+                        result = nextAvailableMcFdLocked();
+                        reason = "fd-allocation-failed";
+                        if (result >= 0)
                         {
-                            result = exists ? kMcResultDeniedPermit : kMcResultNoEntry;
-                            reason = "fopen-failed";
-                            hostError = errno;
-                        }
-                        else
-                        {
-                            result = allocateMcFdLocked(file, port, hostPath);
-                            reason = result < 0 ? "fd-allocation-failed" : "success";
-                            if (result < 0)
+                            McOpenFile file;
+                            file.port = port;
+                            file.hostPath = hostPath;
+                            if (openMcHostFile(file, flags, exists))
                             {
-                                std::fclose(file);
+                                g_mcFiles.emplace(result, std::move(file));
+                                reason = "success";
+                            }
+                            else
+                            {
+                                result = exists ? kMcResultDeniedPermit : kMcResultNoEntry;
+                                reason = "fopen-failed";
+                                hostError = errno;
                             }
                         }
                     }
@@ -1139,7 +1509,11 @@ namespace ps2_stubs
             if (isValidMcPortSlot(port, slot))
             {
                 McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                if (!state.formatted)
+                if (!mcPortWritableLocked(port))
+                {
+                    result = kMcResultDeniedPermit;
+                }
+                else if (!state.formatted)
                 {
                     result = kMcResultNoFormat;
                 }
@@ -1153,8 +1527,14 @@ namespace ps2_stubs
                     if (std::filesystem::exists(oldHostPath, ec) && !ec &&
                         std::filesystem::exists(newHostPath.parent_path(), ec) && !ec)
                     {
-                        std::filesystem::rename(oldHostPath, newHostPath, ec);
-                        result = ec ? kMcResultDeniedPermit : kMcResultSucceed;
+                        maybeBackupMcPortLocked(port);
+                        if (fs::is_regular_file(oldHostPath, ec))
+                            result = ps2host::moveFileReplacing(oldHostPath, newHostPath) ? kMcResultSucceed : kMcResultDeniedPermit;
+                        else
+                        {
+                            fs::rename(oldHostPath, newHostPath, ec);
+                            result = ec ? kMcResultDeniedPermit : kMcResultSucceed;
+                        }
                     }
                 }
             }
@@ -1289,19 +1669,7 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             if (isValidMcPortSlot(port, slot))
             {
-                closeMcFilesForPortLocked(port);
-                const std::filesystem::path root = getMcRootPath(port);
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-                ec.clear();
-                std::filesystem::create_directories(root, ec);
-                if (!ec)
-                {
-                    McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                    state.currentDir = "/";
-                    state.formatted = false;
-                    result = kMcResultSucceed;
-                }
+                result = formatMcPortLocked(port, false);
             }
 
             setMcCommandResultLocked(kMcCmdUnformat, result);
@@ -1328,21 +1696,23 @@ namespace ps2_stubs
             {
                 result = kMcResultNoEntry;
             }
-            else if (!src)
+            else if (!src || !it->second.staged || !mcPortWritableLocked(it->second.port))
             {
                 result = kMcResultDeniedPermit;
             }
             else
             {
-                const size_t bytesWritten = std::fwrite(src, 1u, static_cast<size_t>(size), it->second.file);
-                result = std::ferror(it->second.file) ? kMcResultDeniedPermit : static_cast<int32_t>(bytesWritten);
-                if (!std::ferror(it->second.file))
+                auto &file = it->second;
+                const size_t count = static_cast<size_t>(size);
+                file.dirty = true;
+                if (file.writeFailed || std::fwrite(src, 1, count, file.file) != count || std::fflush(file.file) != 0)
                 {
-                    std::fflush(it->second.file);
+                    file.writeFailed = true;
+                    result = kMcResultDeniedPermit;
                 }
                 else
                 {
-                    std::clearerr(it->second.file);
+                    result = size;
                 }
             }
 

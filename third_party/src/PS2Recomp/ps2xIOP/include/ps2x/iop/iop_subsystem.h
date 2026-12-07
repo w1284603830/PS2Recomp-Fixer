@@ -3,6 +3,7 @@
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/iop_types.h"
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -26,6 +27,12 @@ namespace ps2x::iop
         IopSubsystem &operator=(IopSubsystem &&) noexcept;
 
         void reset();
+        bool configureMemoryCard(int slot, const std::filesystem::path &path);
+        bool clearMemoryCard(int slot);
+        void flushMemoryCards(bool hurry = false);
+        void saveMemoryCardsAfterCrash();
+        void tickMemoryCardFlush();
+        void shutdown();
 
         [[nodiscard]] ModuleLoadResult loadModule(std::string_view path, const void *arguments = nullptr, uint32_t argumentSize = 0);
         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);

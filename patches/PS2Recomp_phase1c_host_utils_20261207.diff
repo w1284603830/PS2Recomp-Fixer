@@ -1,0 +1,1061 @@
+diff --git a/ps2xRuntime/include/ps2_hide_home.h b/ps2xRuntime/include/ps2_hide_home.h
+new file mode 100644
+index 0000000..73c25b8
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_hide_home.h
+@@ -0,0 +1,143 @@
++#pragma once
++// Adapted from exoteric33/ps2-native-recomp at f6d3068 (MIT).
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace ps2host {
++
++struct HomeNames {
++    static constexpr int kMax = 4;  // the folder, its 8.3 short form, its Git Bash form (/c/Users/...)
++    char prefix[kMax][520] = {};    // as matched: on Windows lower case with \ for /; no closing separator
++    std::size_t length[kMax] = {};
++    int count = 0;
++    bool windows = false;
++};
++
++namespace hide_detail {
++
++inline bool separator(char c, bool windows) { return c == '/' || (windows && c == '\\'); }
++
++inline char fold(char c, bool windows) {
++    if (!windows) return c;
++    if (c == '/') return '\\';
++    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
++}
++
++// part of a file or folder name, or of a path: what may not stand right before or right after a home folder
++inline bool name_char(char c) {
++    const unsigned char u = static_cast<unsigned char>(c);
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '~' ||
++           c == '$' || u >= 0x80;
++}
++
++}  // namespace hide_detail
++
++// Adds `home` (UTF-8) to the folders replaced; false when it is too short to replace safely, already there, or there is no room.
++inline bool addHome(HomeNames &h, std::string_view home, bool windows) {
++    using namespace hide_detail;
++    h.windows = windows;
++    while (!home.empty() && separator(home.back(), windows)) home.remove_suffix(1);
++    if (home.size() < 3 || home.size() >= sizeof h.prefix[0]) return false;
++    if (windows && home.size() == 2 && home[1] == ':') return false;
++    bool has_separator = false;
++    for (char c : home) has_separator = has_separator || separator(c, windows);
++    if (!has_separator || h.count >= HomeNames::kMax) return false;
++    char folded[sizeof h.prefix[0]];
++    for (std::size_t i = 0; i < home.size(); ++i) folded[i] = fold(home[i], windows);
++    for (int i = 0; i < h.count; ++i)
++        if (h.length[i] == home.size() && std::char_traits<char>::compare(h.prefix[i], folded, home.size()) == 0) return false;
++    std::char_traits<char>::copy(h.prefix[h.count], folded, home.size());
++    h.length[h.count++] = home.size();
++    return true;
++}
++
++// The result of hideHome: text[0, out) is the text with the home folders replaced; text[used, size) was not looked at yet,
++// because more text is needed to decide (only when `final` is false: a stream that goes on, retain the suffix for the next chunk).
++struct Hidden {
++    std::size_t out = 0, used = 0;
++};
++
++// Replaces every home folder in text[0, size) by "~", in place (the result is never longer). `prev` is the character before the
++// text (0 at the start of a stream) and is updated to the last character used. When `final` is false the text may go on in a later
++// call: a place where a home folder may start but the text ends too early to tell stops the work there (Hidden::used).
++inline Hidden hideHome(char *text, std::size_t size, const HomeNames &h, bool final, char &prev) {
++    using namespace hide_detail;
++    Hidden r;
++    if (h.count == 0) {
++        if (size) prev = text[size - 1];
++        r.out = r.used = size;
++        return r;
++    }
++    const bool win = h.windows;
++    std::size_t w = 0, i = 0;
++    while (i < size) {
++        const char c = text[i];
++        bool replaced = false;
++        if (!name_char(prev) && !separator(prev, true)) {
++            for (int k = 0; k < h.count && !replaced; ++k) {
++                const char *p = h.prefix[k];
++                const std::size_t n = h.length[k];
++                if (fold(c, win) != p[0]) continue;
++                std::size_t m = 1;
++                while (m < n && i + m < size && fold(text[i + m], win) == p[m]) ++m;
++                if (m < n) {
++                    if (i + m == size && !final) {  // the text ends inside what may be a home folder
++                        r.out = w;
++                        r.used = i;
++                        return r;
++                    }
++                    continue;
++                }
++                // the whole folder matched: does the name end here?
++                const std::size_t e = i + n;
++                bool ends;
++                if (e == size) {
++                    if (!final) { r.out = w; r.used = i; return r; }
++                    ends = true;
++                } else if (text[e] == '.') {
++                    if (e + 1 == size) {
++                        if (!final) { r.out = w; r.used = i; return r; }
++                        ends = true;
++                    } else {
++                        ends = !name_char(text[e + 1]) && !separator(text[e + 1], true);
++                    }
++                } else {
++                    ends = separator(text[e], win) || (!name_char(text[e]) && text[e] != '\\');  // elsewhere \ is part of a name
++                }
++                if (!ends) continue;
++                text[w++] = '~';
++                prev = text[e - 1];
++                i = e;
++                replaced = true;
++            }
++        }
++        if (replaced) continue;
++        text[w++] = c;
++        prev = c;
++        ++i;
++    }
++    r.out = w;
++    r.used = size;
++    return r;
++}
++
++// The same for a whole text that does not go on.
++inline std::string hideHome(std::string text, const HomeNames &h) {
++    char prev = 0;
++    const Hidden r = hideHome(text.data(), text.size(), h, true, prev);
++    text.resize(r.out);
++    return text;
++}
++
++// This process's home folders, from USERPROFILE on Windows (plus its 8.3 short form and its Git Bash form /c/Users/<name>) and from
++// HOME elsewhere; none when PS2_LOG_FULL_PATHS=1 (the paths stay as they are, for local debugging). Read once, on the first call:
++// the runner calls it early in main, so the crash handler finds it ready. Defined in ps2_host_os.cpp.
++const HomeNames &homeNames();
++
++// hideHome with this process's home folders.
++inline std::string hideHome(std::string text) { return hideHome(std::move(text), homeNames()); }
++
++}  // namespace ps2host
+diff --git a/ps2xRuntime/include/ps2_host_os.h b/ps2xRuntime/include/ps2_host_os.h
+index ba6b017..0366a8f 100644
+--- a/ps2xRuntime/include/ps2_host_os.h
++++ b/ps2xRuntime/include/ps2_host_os.h
+@@ -27,0 +28 @@ namespace ps2host
++    bool renameDirectoryAtomic(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why = nullptr);
+diff --git a/ps2xRuntime/include/ps2_picture_pace.h b/ps2xRuntime/include/ps2_picture_pace.h
+new file mode 100644
+index 0000000..f87e2c8
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_picture_pace.h
+@@ -0,0 +1,108 @@
++#pragma once
++// Adapted from exoteric33/ps2-native-recomp at f6d3068 (MIT).
++
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++#include <utility>
++
++namespace ps2pace {
++
++enum class Sign { Flip, Copy };
++
++struct Setting {
++    int every = 0;  // refreshes per picture (1 = off), 0 when the text is not a setting
++    Sign sign = Sign::Flip;
++};
++
++// Reads a setting's value: "30", "30 flip", "30 copy", "20", "15", "60", "off".
++inline Setting parseSetting(std::string text) {
++    Setting out;
++    std::string word;
++    for (char c : text) word += c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
++    while (!word.empty() && (word.back() == ' ' || word.back() == '\t' || word.back() == '\r')) word.pop_back();
++    while (!word.empty() && (word.front() == ' ' || word.front() == '\t')) word.erase(word.begin());
++    if (const std::size_t space = word.find_first_of(" \t"); space != std::string::npos) {
++        std::string method = word.substr(space);
++        while (!method.empty() && (method.front() == ' ' || method.front() == '\t')) method.erase(method.begin());
++        if (method == "copy") out.sign = Sign::Copy;
++        else if (method != "flip") return {};
++        word.resize(space);
++    }
++    if (word == "off" || word == "no" || word == "none" || word == "0" || word == "60" || word == "50") out.every = 1;
++    else if (word == "30" || word == "25") out.every = 2;
++    else if (word == "20") out.every = 3;
++    else if (word == "15") out.every = 4;
++    else return {};
++    return out;
++}
++
++// The refreshes per picture of a setting (1 = off), or 0 when the text is not a setting.
++inline int parse(std::string text) { return parseSetting(std::move(text)).every; }
++
++inline Setting readSettingFromEnv() {
++    const char *value = std::getenv("PS2_PACE");
++    if (!value || !*value) value = std::getenv("DOD_PACE");
++    const Setting setting = value ? parseSetting(value) : Setting{};
++    return setting.every ? setting : Setting{1, Sign::Flip};
++}
++
++// FRAME and DISPFB both encode the buffer base in bits 0..8, in units of 2048 words.
++inline bool intoShown(std::uint64_t frame, std::uint64_t pmode, std::uint64_t dispfb1, std::uint64_t dispfb2) {
++    const std::uint64_t fbp = frame & 0x1FFu;
++    return ((pmode & 1u) && (dispfb1 & 0x1FFu) == fbp) || ((pmode & 2u) && (dispfb2 & 0x1FFu) == fbp);
++}
++
++// Bypass holds while the IPU is decoding and for the short gap between film pictures.
++inline constexpr std::uint64_t kFilmRefreshes = 4;
++
++// The rule of the hold, fed with the refresh count (vertical blanks since power-on) at every new picture.
++struct Hold {
++    int every = 1;              // refreshes per picture the game is held to; 1 = off
++    bool have_last = false;
++    std::uint64_t last = 0;     // the refresh the last picture counts for: when it was shown, or when a hold ended
++    std::uint64_t film_until = 0;  // no hold before this refresh: the decoder was busy at or after film_until - kFilmRefreshes
++
++    // The video decoder was given work in refresh `frame` (noted once a refresh, from the kernel's vertical blank).
++    void decoder(std::uint64_t frame) { film_until = frame + kFilmRefreshes; }
++
++    // A new picture at refresh `frame`. Returns the refresh until which the game is held (it runs again at that vertical
++    // blank), or 0 when it is not held. A second change in the same refresh (DISPFB1 and DISPFB2, or a write while a hold still
++    // runs) belongs to the same picture.
++    std::uint64_t picture(std::uint64_t frame) {
++        if (have_last && frame <= last) return 0;
++        if (every > 1 && have_last && frame >= film_until && frame < last + static_cast<std::uint64_t>(every)) {
++            last += static_cast<std::uint64_t>(every);
++            return last;
++        }
++        have_last = true;
++        last = frame;
++        return 0;
++    }
++
++    // The copy sign (intoShown) in refresh `frame`: the game is copying a finished picture into the shown buffer, which the TV shows
++    // from the next vertical blank on, where a swapping game would have changed DISPFB. So it counts for frame + 1. Fed with `frame`
++    // itself, a game held until vertical blank V copies its next picture in refresh V, which the rule above would take for the picture
++    // the hold already counted at V: never held again, and still a picture every refresh (tests/pace_copy.cpp).
++    std::uint64_t copied(std::uint64_t frame) { return picture(frame + 1); }
++};
++
++// Counters for the end-of-run line of every game (cheap: touched only when the shown buffer changes and once a refresh).
++struct Count {
++    std::uint64_t refreshes = 0;   // vertical blanks of this run
++    std::uint64_t pictures = 0;    // refreshes in which the shown buffer changed
++    std::uint64_t holds = 0;
++    std::uint64_t gaps[4] = {};    // refreshes between two pictures: 1, 2, 3, 4 or more
++    bool have_seen = false;
++    std::uint64_t seen = 0;        // the refresh of the last picture counted
++
++    void picture(std::uint64_t frame) {
++        if (have_seen && frame == seen) return;
++        if (have_seen && frame > seen) ++gaps[frame - seen >= 4 ? 3 : frame - seen - 1];
++        have_seen = true;
++        seen = frame;
++        ++pictures;
++    }
++};
++
++}  // namespace ps2pace
+diff --git a/ps2xRuntime/include/ps2_stick_map.h b/ps2xRuntime/include/ps2_stick_map.h
+new file mode 100644
+index 0000000..22a065b
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_stick_map.h
+@@ -0,0 +1,44 @@
++#pragma once
++// Adapted from exoteric33/ps2-native-recomp at f6d3068 (MIT).
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++
++namespace ps2stick {
++
++// Stretch a circular gate along the input direction, keeping the original axis endpoints.
++inline void toBytes(int vx, int vy, std::uint8_t &x, std::uint8_t &y) {
++    const int m = std::max(std::abs(vx), std::abs(vy));
++    const double scale = m ? std::min(std::hypot(static_cast<double>(vx), static_cast<double>(vy)), 32768.0) / m : 1.0;
++    const auto byte = [scale](int v) {
++        const long s = std::clamp(std::lround(v * scale), -32768L, 32767L);
++        return static_cast<std::uint8_t>((s + 32768) >> 8);
++    };
++    x = byte(vx);
++    y = byte(vy);
++}
++
++inline void toBytesLinear(int vx, int vy, std::uint8_t &x, std::uint8_t &y) {
++    x = static_cast<std::uint8_t>((std::clamp(vx, -32768, 32767) + 32768) >> 8);
++    y = static_cast<std::uint8_t>((std::clamp(vy, -32768, 32767) + 32768) >> 8);
++}
++
++inline bool squareMappingEnabled() {
++    const char *value = std::getenv("PS2_STICK_SQUARE");
++    if (!value || !*value) value = std::getenv("DOD_STICK_SQUARE");
++    return !(value && value[0] == '0' && value[1] == '\0');
++}
++
++inline void mapPair(int vx, int vy, std::uint8_t &x, std::uint8_t &y, bool square) {
++    if (square) toBytes(vx, vy, x, y);
++    else toBytesLinear(vx, vy, x, y);
++}
++
++inline int floatAxisToS16(float v) {
++    v = std::clamp(v, -1.0f, 1.0f);
++    return static_cast<int>(std::lround(v * (v < 0 ? 32768.0f : 32767.0f)));
++}
++
++}  // namespace ps2stick
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index 46e712e..553f5e0 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -4,0 +5 @@
++#include "ps2_picture_pace.h"
+@@ -44,0 +46 @@ enum class EeWaitReason : uint8_t
++    Pace,
+@@ -282,0 +285,6 @@ public:
++    void configurePicturePace(ps2pace::Setting setting);
++    void notePictureDispfbChange();
++    void notePictureCopyIntoShown();
++    void noteIpuDecoderWork() { m_ipuWorkThisRefresh = true; }
++    [[nodiscard]] ps2pace::Count picturePaceCounters() const;
++
+@@ -382,0 +391,2 @@ private:
++    void latchPicturePace(uint64_t until);
++    void applyPicturePace(GuestThread &running);
+@@ -457,0 +468,7 @@ private:
++    ps2pace::Setting m_paceSetting{1, ps2pace::Sign::Flip};
++    ps2pace::Hold m_paceHold{};
++    ps2pace::Count m_paceFlipCount{}, m_paceCopyCount{};
++    uint64_t m_paceHoldCount = 0;
++    uint64_t m_pendingPaceUntil = 0;
++    int m_pendingPaceThreadId = -1;
++    bool m_ipuWorkThisRefresh = false;
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index 4e15f07..fa6593d 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -339,0 +340,3 @@ public:
++    // Installed at session setup on the EE executor. An empty callback disables the watch.
++    void setPicturePaceCallbacks(std::function<void()> picture, bool copyWatch, std::function<void()> decoder);
++
+@@ -423,0 +427,13 @@ public:
++    struct PaceGifTag
++    {
++        uint64_t regs = 0;
++        uint32_t remaining = 0; // payload quadwords still owed by this GIF path
++        unsigned nreg = 0;     // zero for REGLIST/IMAGE payload
++        unsigned reg = 0;
++    };
++    std::array<PaceGifTag, 3> m_paceGifTags{};
++    std::function<void()> m_pacePicture, m_paceDecoder;
++    bool m_paceCopyWatch = false;
++    void scanPictureCopy(GifPathId path, const uint8_t *data, uint32_t size);
++    void writeGsDisplayRegister(uint32_t offset, uint64_t &reg, uint64_t value);
++
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 31446cf..62a795d 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -523,0 +524 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
++    configurePicturePace(ps2pace::readSettingFromEnv());
+@@ -579,0 +581 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
++    configurePicturePace(ps2pace::readSettingFromEnv());
+@@ -606,0 +609,77 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
++void EeScheduler::configurePicturePace(ps2pace::Setting setting)
++{
++    // A port may reconfigure a stopped session between ELFs.
++    for (auto &[id, item] : m_threads)
++        if (item.wait.reason == EeWaitReason::Pace)
++            makeReady(item, 0, false);
++    m_paceSetting = setting;
++    m_paceHold = {};
++    m_paceHold.every = setting.every;
++    m_paceFlipCount = {};
++    m_paceCopyCount = {};
++    m_paceHoldCount = 0;
++    m_pendingPaceUntil = 0;
++    m_pendingPaceThreadId = -1;
++    m_ipuWorkThisRefresh = false;
++
++    std::function<void()> picture, decoder;
++    const bool copy = setting.every > 1 && setting.sign == ps2pace::Sign::Copy;
++    if (setting.every > 1)
++    {
++        if (copy) picture = [this] { notePictureCopyIntoShown(); };
++        else picture = [this] { notePictureDispfbChange(); };
++        decoder = [this] { noteIpuDecoderWork(); };
++    }
++    m_runtime.memory().setPicturePaceCallbacks(std::move(picture), copy, std::move(decoder));
++}
++
++void EeScheduler::notePictureDispfbChange()
++{
++    if (m_paceSetting.every <= 1 || m_paceSetting.sign != ps2pace::Sign::Flip) return;
++    m_paceFlipCount.picture(m_vsyncTick);
++    latchPicturePace(m_paceHold.picture(m_vsyncTick));
++}
++
++void EeScheduler::notePictureCopyIntoShown()
++{
++    if (m_paceSetting.every <= 1 || m_paceSetting.sign != ps2pace::Sign::Copy) return;
++    m_paceCopyCount.picture(m_vsyncTick);
++    latchPicturePace(m_paceHold.copied(m_vsyncTick));
++}
++
++void EeScheduler::latchPicturePace(uint64_t until)
++{
++    if (until <= m_vsyncTick) return;
++    const GuestThread *owner = currentThread();
++    m_pendingPaceThreadId = owner && owner->id > 0 && owner->invocations.empty() &&
++                            !m_insideInterrupt && !m_syncInterruptDepth ? owner->id : -1;
++    m_pendingPaceUntil = until;
++    // Let generated code unwind at its next normal checkpoint; never throw from a device write.
++    m_checkpointPending.store(true, std::memory_order_release);
++}
++
++void EeScheduler::applyPicturePace(GuestThread &running)
++{
++    if (m_pendingPaceUntil <= m_vsyncTick)
++    {
++        m_pendingPaceUntil = 0;
++        return;
++    }
++    if (!running.invocations.empty() || running.id <= 0 ||
++        (m_pendingPaceThreadId != -1 && m_pendingPaceThreadId != running.id))
++        return;
++    const uint64_t until = m_pendingPaceUntil;
++    m_pendingPaceUntil = 0;
++    ++m_paceHoldCount;
++    // EeVSyncWait.afterTick is exclusive. Resume on the target VBlank.
++    blockCurrent(EeWaitState{EeWaitReason::Pace, EeVSyncWait{until - 1}});
++}
++
++ps2pace::Count EeScheduler::picturePaceCounters() const
++{
++    auto result = m_paceSetting.sign == ps2pace::Sign::Copy ? m_paceCopyCount : m_paceFlipCount;
++    result.refreshes = m_vsyncTick;
++    result.holds = m_paceHoldCount;
++    return result;
++}
++
+@@ -793,0 +873,2 @@ void EeScheduler::run()
++            if (m_pendingPaceUntil)
++                applyPicturePace(*running);
+@@ -1410 +1491,2 @@ int EeScheduler::releaseWait(int id, bool interruptSafe)
+-    if (target->status != EeThreadStatus::Waiting && target->status != EeThreadStatus::WaitingSuspended)
++    if (target->wait.reason == EeWaitReason::Pace ||
++        (target->status != EeThreadStatus::Waiting && target->status != EeThreadStatus::WaitingSuspended))
+@@ -2140 +2222 @@ void EeScheduler::completeVSync(uint64_t tick)
+-            candidate.wait.reason == EeWaitReason::VSync &&
++            (candidate.wait.reason == EeWaitReason::VSync || candidate.wait.reason == EeWaitReason::Pace) &&
+@@ -2447,0 +2530,2 @@ void EeScheduler::makeDormant(GuestThread &item)
++    if (m_pendingPaceThreadId == item.id)
++        m_pendingPaceUntil = 0;
+@@ -2504,0 +2589,3 @@ void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)
++    // Pace stops guest execution between instructions, with no syscall result to deliver.
++    if (item.wait.reason != EeWaitReason::Pace)
++        setReturnS32(&item.activeContext(), result);
+@@ -2506 +2592,0 @@ void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)
+-    setReturnS32(&item.activeContext(), result);
+@@ -2756,0 +2843,5 @@ void EeScheduler::processEvent(const EeEvent &event)
++        if (m_ipuWorkThisRefresh)
++        {
++            m_paceHold.decoder(m_vsyncTick);
++            m_ipuWorkThisRefresh = false;
++        }
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index c5c9229..0d0cd88 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -632,4 +632,4 @@ namespace ps2_stubs
+-            // [Fixer] target does not exist; renaming a directory without MOVEFILE_REPLACE_EXISTING works on NTFS, FAT32, exFAT and POSIX.
+-            std::error_code renameEc;
+-            fs::rename(temp, target, renameEc);
+-            partial.published = !renameEc;
++            std::string why;
++            partial.published = ps2host::renameDirectoryAtomic(temp, target, &why);
++            if (!partial.published)
++                std::fprintf(stderr, "[mc] could not publish backup directory: %s\n", why.c_str());
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+index 7a7ec71..9794996 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+@@ -40 +40 @@ namespace ps2_syscalls
+-        int rawThreadStatus(EeThreadStatus status)
++        int rawThreadStatus(const GuestThread &thread)
+@@ -42 +42,3 @@ namespace ps2_syscalls
+-            switch (status)
++            if (thread.wait.reason == EeWaitReason::Pace)
++                return thread.status == EeThreadStatus::WaitingSuspended ? THS_SUSPEND : THS_READY;
++            switch (thread.status)
+@@ -74,0 +77 @@ namespace ps2_syscalls
++            case EeWaitReason::Pace:
+@@ -387 +390 @@ namespace ps2_syscalls
+-        status->status = rawThreadStatus(thread->status);
++        status->status = rawThreadStatus(*thread);
+diff --git a/ps2xRuntime/src/lib/dod_gamepad.cpp b/ps2xRuntime/src/lib/dod_gamepad.cpp
+index 12c2d71..74d180a 100644
+--- a/ps2xRuntime/src/lib/dod_gamepad.cpp
++++ b/ps2xRuntime/src/lib/dod_gamepad.cpp
+@@ -1,0 +2 @@
++#include "ps2_stick_map.h"
+@@ -31,0 +33 @@ bool failureLogged = false;
++bool squareStick = true;
+@@ -41,0 +44 @@ bool initialize() {
++    squareStick = ps2stick::squareMappingEnabled();
+@@ -165,6 +168,6 @@ bool dodPollGamepad(uint8_t *data, bool focused) {
+-    const SDL_GameControllerAxis axes[] = {SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY,
+-                                          SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY};
+-    for (int i = 0; i < 4; ++i) {
+-        const int value = api.GameControllerGetAxis(pad, axes[i]);
+-        data[4+i] = static_cast<uint8_t>((value + 32768) >> 8);
+-    }
++    const int rx = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
++    const int ry = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
++    const int lx = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
++    const int ly = api.GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
++    ps2stick::mapPair(rx, ry, data[4], data[5], squareStick);
++    ps2stick::mapPair(lx, ly, data[6], data[7], squareStick);
+diff --git a/ps2xRuntime/src/lib/ps2_env.cpp b/ps2xRuntime/src/lib/ps2_env.cpp
+index 9bea8e1..29cbdcc 100644
+--- a/ps2xRuntime/src/lib/ps2_env.cpp
++++ b/ps2xRuntime/src/lib/ps2_env.cpp
+@@ -33,0 +34,5 @@ void ps2EnvAliasesInstall()
++        // These switches resolve their own aliases at use/configuration time. Mirroring would
++        // erase the original fallback when a launcher later clears PS2_PACE for a new ELF.
++        const std::string name(entry, eq);
++        if (name == "PS2_PACE" || name == "PS2_STICK_SQUARE" || name == "PS2_LOG_FULL_PATHS")
++            return;
+diff --git a/ps2xRuntime/src/lib/ps2_host_os.cpp b/ps2xRuntime/src/lib/ps2_host_os.cpp
+index fc4d336..368062f 100644
+--- a/ps2xRuntime/src/lib/ps2_host_os.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_os.cpp
+@@ -2,0 +3 @@
++#include "ps2_hide_home.h"
+@@ -126 +127 @@ namespace
+-        char line[512];
++        char line[4 * (MAX_PATH + 64) + 64];
+@@ -176 +177,6 @@ namespace
+-            std::snprintf(line, sizeof(line), "[crash] minidump: %ls\n", path);
++            char utf8Path[4 * (MAX_PATH + 64)]{};
++            const int converted = WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8Path, sizeof(utf8Path), nullptr, nullptr);
++            std::snprintf(line, sizeof(line), "[crash] minidump: %s\n", converted ? utf8Path : "(path unavailable)");
++            char prev = 0;
++            const auto hidden = ps2host::hideHome(line, std::strlen(line), ps2host::homeNames(), true, prev);
++            line[hidden.out] = '\0';
+@@ -204,0 +211,29 @@ namespace ps2host
++    const HomeNames &homeNames()
++    {
++        static const HomeNames names = [] {
++            HomeNames home;
++            const char *full = std::getenv("PS2_LOG_FULL_PATHS");
++            if (!full || !*full) full = std::getenv("DOD_LOG_FULL_PATHS");
++            if (full && std::strcmp(full, "1") == 0) return home;
++#ifdef _WIN32
++            const wchar_t *profile = _wgetenv(L"USERPROFILE");
++            if (!profile || !*profile) return home;
++            const auto utf8 = [](const wchar_t *path) {
++                const auto bytes = std::filesystem::path(path).u8string();
++                return std::string(bytes.begin(), bytes.end());
++            };
++            const std::string path = utf8(profile);
++            if (!addHome(home, path, true)) return home;
++            wchar_t shortName[520];
++            const DWORD count = GetShortPathNameW(profile, shortName, 520);
++            if (count && count < 520) addHome(home, utf8(shortName), true);
++            if (path.size() > 2 && path[1] == ':')
++                addHome(home, "/" + path.substr(0, 1) + path.substr(2), true);
++#else
++            if (const char *path = std::getenv("HOME")) addHome(home, path, false);
++#endif
++            return home;
++        }();
++        return names;
++    }
++
+@@ -226 +261,2 @@ namespace ps2host
+-    bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
++    static bool publishRename(const std::filesystem::path &from, const std::filesystem::path &to,
++                              [[maybe_unused]] bool replace, std::string *why)
+@@ -227,0 +264 @@ namespace ps2host
++        if (why) why->clear();
+@@ -231 +268 @@ namespace ps2host
+-            if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
++            if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
+@@ -262,0 +300,10 @@ namespace ps2host
++    bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
++    {
++        return publishRename(from, to, true, why);
++    }
++
++    bool renameDirectoryAtomic(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why)
++    {
++        return publishRename(from, to, false, why);
++    }
++
+@@ -349,0 +397 @@ namespace ps2host
++        (void)homeNames();
+@@ -408,0 +457 @@ namespace ps2host
++        (void)homeNames();
+diff --git a/ps2xRuntime/src/lib/ps2_host_report.cpp b/ps2xRuntime/src/lib/ps2_host_report.cpp
+index d3ec523..a4d6629 100644
+--- a/ps2xRuntime/src/lib/ps2_host_report.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_report.cpp
+@@ -6,0 +7 @@
++#include "ps2_hide_home.h"
+@@ -73 +74 @@ namespace ps2_host_report
+-        std::string readFile(const fs::path &path, size_t limit = static_cast<size_t>(-1));
++        std::string readFile(const fs::path &path, size_t limit = static_cast<size_t>(-1), bool redact = false);
+@@ -123 +124 @@ namespace ps2_host_report
+-        std::string readFile(const fs::path &path, size_t limit)
++        std::string readFile(const fs::path &path, size_t limit, bool redact)
+@@ -128,0 +130,3 @@ namespace ps2_host_report
++            // Match the complete home name even when it straddles the retained log tail.
++            if (redact)
++                data = ps2host::hideHome(std::move(data));
+@@ -188 +192 @@ namespace ps2_host_report
+-            std::string text = readFile(dir / "logs" / "gpu.txt", 2048);
++            std::string text = readFile(dir / "logs" / "gpu.txt", 2048, true);
+@@ -355 +359 @@ namespace ps2_host_report
+-            files.emplace_back("summary.txt", summary);
++            files.emplace_back("summary.txt", ps2host::hideHome(std::move(summary)));
+@@ -357 +361 @@ namespace ps2_host_report
+-            const auto add = [&](const fs::path &path, const std::string &name, size_t limit) {
++            const auto addText = [&](const fs::path &path, const std::string &name, size_t limit) {
+@@ -361 +365 @@ namespace ps2_host_report
+-                std::string data = readFile(path, limit);
++                std::string data = readFile(path, limit, true);
+@@ -365,2 +369,2 @@ namespace ps2_host_report
+-            add(logs / "last-run.log", "logs/last-run.log", 16u << 20);
+-            add(logs / "gpu.txt", "logs/gpu.txt", 1u << 20);
++            addText(logs / "last-run.log", "logs/last-run.log", 16u << 20);
++            addText(logs / "gpu.txt", "logs/gpu.txt", 1u << 20);
+@@ -368 +372 @@ namespace ps2_host_report
+-                add(dir / settingsFile, settingsFile, 1u << 20);
++                addText(dir / settingsFile, fs::path(settingsFile).filename().string(), 1u << 20);
+@@ -378 +382,8 @@ namespace ps2_host_report
+-                add(dumps[i], "logs/" + dumps[i].filename().string(), 256u << 20);
++            {
++                // A truncated minidump is unusable. Include only complete dumps within the package limit.
++                const auto bytes = fs::file_size(dumps[i], ec);
++                if (ec || !bytes || bytes > (256u << 20)) continue;
++                std::string data = readFile(dumps[i]);
++                if (data.size() == bytes)
++                    files.emplace_back("logs/" + dumps[i].filename().string(), std::move(data));
++            }
+diff --git a/ps2xRuntime/src/lib/ps2_ipu.cpp b/ps2xRuntime/src/lib/ps2_ipu.cpp
+index e8ff747..e6dcd7b 100644
+--- a/ps2xRuntime/src/lib/ps2_ipu.cpp
++++ b/ps2xRuntime/src/lib/ps2_ipu.cpp
+@@ -841,0 +842,7 @@ namespace ps2_ipu
++    void noteDecoderCommand(uint32_t value, const std::function<void()> &onDecode)
++    {
++        const auto cmd = value >> 28;
++        if (cmd == IDEC || cmd == BDEC || cmd == VDEC || cmd == CSC)
++            onDecode();
++    }
++
+diff --git a/ps2xRuntime/src/lib/ps2_ipu.h b/ps2xRuntime/src/lib/ps2_ipu.h
+index 8c2cc70..f2cbfa4 100644
+--- a/ps2xRuntime/src/lib/ps2_ipu.h
++++ b/ps2xRuntime/src/lib/ps2_ipu.h
+@@ -12,0 +13 @@
++#include <functional>
+@@ -17,0 +19,2 @@ namespace ps2_ipu
++    // Shared by the two IPU register backends. Called on a new IPU_CMD write.
++    void noteDecoderCommand(uint32_t value, const std::function<void()> &onDecode);
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 39583e4..966ea87 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -15,0 +16 @@
++#include "ps2_picture_pace.h"
+@@ -972,0 +974 @@ bool PS2Memory::initialize(size_t ramSize)
++    m_paceGifTags = {};
+@@ -1663,0 +1666,7 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
++void PS2Memory::writeGsDisplayRegister(uint32_t offset, uint64_t &reg, uint64_t value)
++{
++    const bool flip = m_pacePicture && !m_paceCopyWatch && (offset == 0x70u || offset == 0x90u) && reg != value;
++    reg = value;
++    if (flip) m_pacePicture();
++}
++
+@@ -1686 +1695 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+-            *reg = newVal;
++            writeGsDisplayRegister(regOff, *reg, newVal);
+@@ -1783 +1792 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+-            *reg = value;
++            writeGsDisplayRegister(regOff, *reg, value);
+@@ -1951,0 +1961,2 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
++    {
++        m_paceGifTags = {};
+@@ -1952,0 +1964 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
++    }
+@@ -2004 +2016 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+-            *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
++            writeGsDisplayRegister(regOff, *reg, (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u)));
+@@ -2010,7 +2021,0 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+-    if (address >= 0x10002000 && address < 0x10002040 && dodac5ipu::enabled())
+-    {
+-        ++g_dodIpuRegisterWrites;
+-        dodac5ipu::attach(*this);
+-        ps2_ipu_write32(address, value);
+-        return true;
+-    }
+@@ -2019 +2023,0 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+-        // [DoD] IPU registers (ps2_ipu.cpp)
+@@ -2020,0 +2025,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
++        if (m_paceDecoder && address == 0x10002000)
++            ps2_ipu::noteDecoderCommand(value, m_paceDecoder);
++        if (dodac5ipu::enabled())
++        {
++            dodac5ipu::attach(*this);
++            ps2_ipu_write32(address, value);
++            return true;
++        }
+@@ -3269,0 +3282,54 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
++void PS2Memory::setPicturePaceCallbacks(std::function<void()> picture, bool copyWatch, std::function<void()> decoder)
++{
++    m_pacePicture = std::move(picture);
++    m_paceCopyWatch = copyWatch && static_cast<bool>(m_pacePicture);
++    m_paceDecoder = std::move(decoder);
++    m_paceGifTags = {};
++}
++
++void PS2Memory::scanPictureCopy(GifPathId path, const uint8_t *data, uint32_t size)
++{
++    // A DMA or FIFO submission may end between a tag and any of its payload quadwords.
++    auto &tag = m_paceGifTags[static_cast<unsigned>(path) - 1];
++    while (size >= 16)
++    {
++        if (!tag.remaining)
++        {
++            uint64_t lo;
++            std::memcpy(&lo, data, 8);
++            std::memcpy(&tag.regs, data + 8, 8);
++            const unsigned loops = lo & 0x7fff;
++            const unsigned format = (lo >> 58) & 3u;
++            unsigned regs = static_cast<unsigned>(lo >> 60);
++            if (!regs) regs = 16;
++            tag.reg = 0;
++            tag.nreg = format == 0 ? regs : 0;
++            if (format == 0) tag.remaining = loops * regs;
++            else if (format == 1) tag.remaining = (loops * regs + 1) / 2;
++            else tag.remaining = loops;
++            data += 16;
++            size -= 16;
++            continue;
++        }
++        if (!tag.nreg)
++        {
++            const uint32_t skip = std::min(tag.remaining, size / 16);
++            data += skip * 16;
++            size -= skip * 16;
++            tag.remaining -= skip;
++            continue;
++        }
++        if (((tag.regs >> (4 * tag.reg)) & 15u) == 0xEu && (data[8] == 0x4C || data[8] == 0x4D))
++        {
++            uint64_t frame;
++            std::memcpy(&frame, data, 8);
++            if (ps2pace::intoShown(frame, gs_regs.pmode, gs_regs.dispfb1, gs_regs.dispfb2))
++                m_pacePicture();
++        }
++        if (++tag.reg == tag.nreg) tag.reg = 0;
++        --tag.remaining;
++        data += 16;
++        size -= 16;
++    }
++}
++
+@@ -3286,0 +3353,2 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
++            if (m_paceCopyWatch)
++                scanPictureCopy(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()));
+@@ -3323,0 +3392 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
++        if (m_paceCopyWatch) scanPictureCopy(pathId, data, sizeBytes);
+@@ -3358,0 +3428,6 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
++        if (m_paceCopyWatch)
++        {
++            // VIF1 wraps a split IMAGE payload in a synthetic tag for the rasterizer.
++            const unsigned skip = dodpcsx2::rawSuppressed() ? 16u : 0u;
++            scanPictureCopy(pathId, data + skip, sizeBytes - skip);
++        }
+@@ -3401,2 +3476,5 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+-    else if (m_gifPacketCallback && data && sizeBytes >= 16)
+-        m_gifPacketCallback(data, sizeBytes);
++    else if (data && sizeBytes >= 16)
++    {
++        if (m_paceCopyWatch) scanPictureCopy(GifPathId::Path3, data, sizeBytes);
++        if (m_gifPacketCallback) m_gifPacketCallback(data, sizeBytes);
++    }
+@@ -3411,2 +3489,2 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
+-    if (dodpcsx2::active())
+-        return false; // [DoD] the shortcut skips submitGifPacket, where PCSX2's GS takes the stream
++    if (m_paceCopyWatch || dodpcsx2::active())
++        return false; // The copy watch and the hardware renderer consume the GIF stream in submitGifPacket.
+@@ -3606,2 +3684,2 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
+-    if (dodpcsx2::active())
+-        return false; // [DoD] the shortcut skips submitGifPacket, where PCSX2's GS takes the stream
++    if (m_paceCopyWatch || dodpcsx2::active())
++        return false; // The copy watch and the hardware renderer consume the GIF stream in submitGifPacket.
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 09e6265..978fc33 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -4,0 +5 @@
++#include "ps2_stick_map.h"
+@@ -160,8 +161,10 @@ void dodPollHostPadInput()
+-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
+-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
+-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
+-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+-        data[6] = static_cast<uint8_t>(128 + lx * 127);
+-        data[7] = static_cast<uint8_t>(128 + ly * 127);
+-        data[4] = static_cast<uint8_t>(128 + rx * 127);
+-        data[5] = static_cast<uint8_t>(128 + ry * 127);
++        // The window thread owns this fallback and its configuration.
++        static bool s_squareChecked = false, s_squareStick = true;
++        if (!s_squareChecked)
++        {
++            s_squareStick = ps2stick::squareMappingEnabled();
++            s_squareChecked = true;
++        }
++        const auto axis = [kGamepad](int id) { return ps2stick::floatAxisToS16(GetGamepadAxisMovement(kGamepad, id)); };
++        ps2stick::mapPair(axis(GAMEPAD_AXIS_RIGHT_X), axis(GAMEPAD_AXIS_RIGHT_Y), data[4], data[5], s_squareStick);
++        ps2stick::mapPair(axis(GAMEPAD_AXIS_LEFT_X), axis(GAMEPAD_AXIS_LEFT_Y), data[6], data[7], s_squareStick);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index ef6d391..2846e5c 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1009,0 +1010 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
++    m_eeScheduler->configurePicturePace(ps2pace::readSettingFromEnv());
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index d0fd112..223ec13 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -5,0 +6 @@
++#include "runtime/ee_scheduler.h"
+@@ -176 +177 @@ namespace
+-    struct ScopedMcEnv
++    struct ScopedTestEnv
+@@ -180 +181 @@ namespace
+-        ScopedMcEnv(const char *key, const char *value) : name(key)
++        ScopedTestEnv(const char *key, const char *value) : name(key)
+@@ -197 +198 @@ namespace
+-        ~ScopedMcEnv() { set(before ? before->c_str() : nullptr); }
++        ~ScopedTestEnv() { set(before ? before->c_str() : nullptr); }
+@@ -210,2 +211,2 @@ namespace
+-        ScopedMcEnv locking{"PS2_MC_LOCK", "1"};
+-        ScopedMcEnv cut{"PS2_TEST_CUT_BEFORE_RENAME", "0"};
++        ScopedTestEnv locking{"PS2_MC_LOCK", "1"};
++        ScopedTestEnv cut{"PS2_TEST_CUT_BEFORE_RENAME", "0"};
+@@ -259,0 +261,186 @@ namespace
++
++    constexpr uint32_t kDraw = 0x100000, kAfterDraw = kDraw + 4, kClock = kDraw + 8, kInterruptDraw = kDraw + 12;
++    constexpr uint32_t kDisplay1 = 0x12000070, kDisplay2 = 0x12000090;
++    enum class PaceGame { Flip, Copy, Film, Interrupt, Off };
++    struct PaceTrace
++    {
++        PaceGame mode{};
++        std::vector<uint64_t> pictures, heldAt;
++        bool registersPreserved = true, statusHidden = true, workFiltered = true;
++    };
++    PaceTrace paceTrace;
++
++    void flipDisplay(PS2Memory &memory)
++    {
++        // Alternate between 64-bit writes to DISPFB1 and high-dword writes to DISPFB2.
++        if (paceTrace.pictures.size() % 2)
++            memory.write64(kDisplay1, memory.read64(kDisplay1) ^ 0x40u);
++        else
++            memory.write32(kDisplay2 + 4, memory.read32(kDisplay2 + 4) ^ 1u);
++    }
++
++    void submitCopy(PS2Runtime &runtime)
++    {
++        auto &memory = runtime.memory();
++        auto &ee = runtime.eeScheduler();
++        const auto before = ee.picturePaceCounters().pictures;
++        const auto send = [&](GifPathId path, const uint64_t *words, uint32_t bytes) {
++            memory.submitGifPacket(path, reinterpret_cast<const uint8_t *>(words), bytes);
++        };
++        const uint64_t ad = 1ull << 60 | 1ull << 15 | 1;
++        const uint64_t work[] = {ad, 0xE, 0x70, 0x4C};
++        // IMAGE pixels and REGLIST values deliberately look like a FRAME write.
++        const uint64_t image[] = {2ull << 58 | 2, 0, ad, 0xE, 0x46, 0x4C};
++        const uint64_t reglist[] = {ad | 1ull << 58, 0xE, 0x46, 0x4D};
++        send(GifPathId::Path3, image, 16);
++        send(GifPathId::Path3, image + 2, 32);
++        send(GifPathId::Path1, reglist, sizeof(reglist));
++        send(GifPathId::Path2, work, sizeof(work));
++        // Zero NREG encodes 16. Only the second of these PACKED descriptors is A+D.
++        uint64_t mixed[34] = {1ull << 15 | 1, 0xE0, 0x46, 0x4C, 0x46, 0x4D};
++        send(GifPathId::Path2, mixed, 32);
++        send(GifPathId::Path1, work, sizeof(work));
++        paceTrace.workFiltered &= before == ee.picturePaceCounters().pictures;
++        send(GifPathId::Path2, mixed + 4, sizeof(mixed) - 32);
++        const uint64_t front[] = {ad, 0xE, 0x46, 0x4C};
++        send(GifPathId::Path3, front, sizeof(front));
++    }
++
++    void paceDraw(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        auto &ee = runtime->eeScheduler();
++        auto &memory = runtime->memory();
++        paceTrace.pictures.push_back(ee.currentVSyncTick());
++        setRegU32(*ctx, 2, 0x23456789u); // a pacing hold has no guest syscall return value
++        ctx->pc = kAfterDraw;
++        if (paceTrace.mode == PaceGame::Interrupt)
++        {
++            GuestInvocation irq;
++            irq.context.pc = kInterruptDraw;
++            ee.invokeCurrent(std::move(irq));
++        }
++        const auto count = ee.picturePaceCounters().pictures;
++        memory.write64(kDisplay1, memory.read64(kDisplay1));
++        memory.write32(kDisplay2 + 4, memory.read32(kDisplay2 + 4));
++        paceTrace.workFiltered &= ee.picturePaceCounters().pictures == count;
++        if (paceTrace.mode == PaceGame::Copy)
++            submitCopy(*runtime);
++        else
++            flipDisplay(memory);
++    }
++
++    void afterPaceDraw(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        auto &ee = runtime->eeScheduler();
++        const uint64_t tick = ee.currentVSyncTick();
++        paceTrace.registersPreserved &= ::getRegU32(ctx, 2) == 0x23456789u;
++        if (paceTrace.mode == PaceGame::Film)
++        {
++            if (tick == 4) ee.noteIpuDecoderWork();
++            // Refresh the film window via actual IPU_CMD MMIO before it expires.
++            if (tick == 7 || tick == 10 || tick == 13 || tick == 16)
++            {
++                const uint32_t commands[] = {7, 3, 2, 1}; // CSC, VDEC, BDEC, IDEC
++                runtime->memory().write32(0x10002000u, commands[(tick - 7) / 3] << 28);
++            }
++        }
++        if (paceTrace.pictures.size() >= 26) { ee.requestStop(); return; }
++        ctx->pc = kDraw;
++        // A flip happens at VBlank. A copy finishes in the preceding refresh.
++        if (paceTrace.mode != PaceGame::Copy || tick == paceTrace.pictures.back())
++            ee.waitVSync(tick);
++    }
++
++    void paceClock(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        auto &ee = runtime->eeScheduler();
++        const GuestThread *main = ee.thread(EeScheduler::kMainThreadId);
++        if (main->wait.reason == EeWaitReason::Pace)
++        {
++            paceTrace.heldAt.push_back(ee.currentVSyncTick());
++            const auto visibleAs = [&](int status) {
++                setRegU32(*ctx, 4, main->id);
++                setRegU32(*ctx, 5, GUEST_BUFFER_AREA_START);
++                return dispatchNumericSyscall(0x30, rdram, ctx, runtime) && getRegS32(ctx, 2) == 0 &&
++                       readGuestS32(rdram, GUEST_BUFFER_AREA_START) == status &&
++                       readGuestU32(rdram, GUEST_BUFFER_AREA_START + 0x24) == 0 &&
++                       readGuestU32(rdram, GUEST_BUFFER_AREA_START + 0x28) == 0;
++            };
++            paceTrace.statusHidden &= main->invocations.empty() && visibleAs(0x02);
++            ee.suspendThread(main->id, true);
++            paceTrace.statusHidden &= visibleAs(0x08);
++            ee.resumeThread(main->id, true);
++        }
++        if (main->status == EeThreadStatus::Waiting)
++            ee.postEvent({EeEventType::VBlankStart});
++        ee.transferIfRequested(false);
++    }
++
++    void runPaceGame(TestCase &test, PaceGame mode)
++    {
++        ScopedTestEnv fallback("DOD_PACE", nullptr);
++        ScopedTestEnv setting("PS2_PACE", mode == PaceGame::Off ? nullptr : mode == PaceGame::Copy ? "30 copy" : "30");
++        PS2Runtime runtime;
++        auto &memory = runtime.memory();
++        test.IsTrue(memory.initialize(), "allocate EE memory");
++        auto &ee = runtime.eeScheduler();
++        R5900Context ctx{};
++        ctx.pc = kDraw;
++        ee.configurePicturePace({1, ps2pace::Sign::Flip});
++        memory.write64(0x12000000u, 1);
++        memory.write64(kDisplay1, 0x46);
++        memory.write64(kDisplay2, 0x70);
++        // The normal session reset reads the environment and starts counting guest draws.
++        ee.reset(memory.getRDRAM(), ctx);
++        runtime.registerFunction(kDraw, paceDraw);
++        runtime.registerFunction(kAfterDraw, afterPaceDraw);
++        runtime.registerFunction(kInterruptDraw, [](uint8_t *, R5900Context *irq, PS2Runtime *rt) {
++            flipDisplay(rt->memory());
++            irq->pc = 0;
++        });
++        runtime.registerFunction(kClock, paceClock);
++        const int clock = ee.createThread(EeThreadCreateParams{0, kClock, 0x20000, 0x400, 0, 50, 0});
++        test.Equals(ee.startThread(clock, 0, ctx, true), 0, "start VBlank driver");
++        paceTrace = {};
++        paceTrace.mode = mode;
++        ee.run();
++        const auto counts = ee.picturePaceCounters();
++        test.IsTrue(paceTrace.registersPreserved && paceTrace.statusHidden, "guest registers and ReferThreadStatus ABI");
++        test.IsTrue(paceTrace.workFiltered, "unchanged DISPFB, work buffers, other GIF formats and descriptors are ignored");
++        test.Equals(paceTrace.pictures.size(), size_t{26}, "guest completed every picture");
++        if (mode == PaceGame::Off)
++        {
++            test.Equals(counts.holds, uint64_t{0}, "unset pace never holds");
++            test.Equals(counts.pictures, uint64_t{0}, "off installs no watchers");
++        }
++        else
++        {
++            test.Equals(counts.pictures, uint64_t{26}, "one sign counted per guest picture");
++            test.IsTrue(counts.holds > 0 && !paceTrace.heldAt.empty(), "observed a real pending scheduler wait");
++        }
++        bool recovered = false;
++        for (size_t i = 2; i < paceTrace.pictures.size(); ++i)
++        {
++            const uint64_t tick = paceTrace.pictures[i];
++            const uint64_t gap = tick - paceTrace.pictures[i - 1];
++            if (mode == PaceGame::Film && tick >= 5 && tick <= 21)
++            {
++                if (tick > 5) test.Equals(gap, uint64_t{1}, "IPU film advances on consecutive fields");
++            }
++            else
++            {
++                test.Equals(gap, uint64_t{mode == PaceGame::Off ? 1u : 2u}, "guest picture cadence in VBlanks");
++                recovered |= tick > 21;
++            }
++        }
++        if (mode == PaceGame::Film)
++        {
++            for (auto tick : paceTrace.heldAt)
++                test.IsTrue(tick < 5 || tick >= 21, "no hold inside the decoder window");
++            test.IsTrue(recovered, "holds resume after decoder stops");
++        }
++        setting.set(nullptr);
++        ee.reset(memory.getRDRAM(), ctx);
++        flipDisplay(memory);
++        test.Equals(ee.picturePaceCounters().pictures, uint64_t{0}, "reset clears counters and rereads environment");
++    }
+@@ -265,0 +453,6 @@ void register_ps2_runtime_io_tests()
++        tc.Run("picture pace flip cadence and guest-ready status", [](TestCase &t) { runPaceGame(t, PaceGame::Flip); });
++        tc.Run("picture pace PACKED copies into shown buffer", [](TestCase &t) { runPaceGame(t, PaceGame::Copy); });
++        tc.Run("picture pace IPU film bypass and recovery", [](TestCase &t) { runPaceGame(t, PaceGame::Film); });
++        tc.Run("picture pace defers interrupt-originated holds", [](TestCase &t) { runPaceGame(t, PaceGame::Interrupt); });
++        tc.Run("picture pace defaults off", [](TestCase &t) { runPaceGame(t, PaceGame::Off); });
++
+@@ -754 +947 @@ void register_ps2_runtime_io_tests()
+-            ScopedMcEnv backup("PS2_MC_BACKUP", "1"), interval("PS2_MC_BACKUP_INTERVAL_SEC", "0");
++            ScopedTestEnv backup("PS2_MC_BACKUP", "1"), interval("PS2_MC_BACKUP_INTERVAL_SEC", "0");

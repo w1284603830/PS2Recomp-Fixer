@@ -8,6 +8,7 @@
 //   --disc_mode dual|merged   two images (disc_a / disc_b) or one DVD9 image with both discs (disc_merged)
 //   --window WxH      window size, --fullscreen 0|1
 #include "ps2_runtime.h"
+#include "runtime/ps2_pad.h"
 #include "dod_host_pacer.h"
 #include <ps2_recompiled_functions.h> // [DoD] dodPreferParentEntries
 #include "runtime/ee_scheduler.h"
@@ -88,8 +89,6 @@ namespace ps2x::iop
 }
 void dodConfigureGamepad(bool enabled);
 void dodRequestPadRumble(int port, uint8_t large, uint8_t small);
-bool dodReadHostPadInputForPoll(uint8_t *data, size_t size); // ps2_pad.cpp, no public header dependency
-bool dodPeekHostPadInput(uint8_t *data, size_t size);
 extern uint64_t g_dodVif1OpcodeCounts[128]; // ps2_vif1_interpreter.cpp, [DoD] diagnostics
 extern uint64_t g_dodXgkickPackets;         // vu/ps2_vu1_core.cpp
 extern uint64_t g_dodXgkickBytes;
@@ -1013,7 +1012,7 @@ int main(int argc, char *argv[])
         // in port 1 driven by the keyboard / host gamepad mapping of PSPadBackend.
         ps2x::iop::g_dodPadStateProvider = [](int port, uint8_t *data32)
         {
-            return port == 0 && dodPeekHostPadInput(data32, 32u);
+            return dodPeekHostPadInput(port, data32, 32u);
         };
         // [DoD] Area / room tests: log each change of the current scene (0x7E1344) and area (0x7E1348), checked on
         // every pad poll (once a field).
@@ -1057,7 +1056,7 @@ int main(int argc, char *argv[])
                     std::fprintf(stderr, "[dod-test] scene now 0x%03X area %u\n", scene, s_testRdram[0x007E1348u]);
                 }
             }
-            return port == 0 && dodReadHostPadInputForPoll(data32, 32u);
+            return dodReadHostPadInputForPoll(port, data32, 32u);
         };
 
         // Disc change. 0x2AC760 (the disc check before an area loads) takes the area's discs from the area table

@@ -406,6 +406,7 @@ add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
     src/lib/ps2_audio.cpp
+    src/lib/ps2_audio_stretch.cpp
     src/lib/ps2_audio_vag.cpp
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
@@ -563,9 +564,11 @@ endif()
 # 10k files would make every link a whole-program build. Generated code drops /GS (no buffer-overrun cookies in
 # translated guest code); main.cpp keeps it.
 option(PS2X_RUNTIME_LTCG "Link-time code generation for ps2_runtime (MSVC Release)" ON)
+if(PS2X_RUNTIME_LTCG AND (MSVC OR (IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")))
+    set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 if(MSVC)
     if(PS2X_RUNTIME_LTCG)
-        set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
         target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:Release>:/LTCG>)
     endif()
     target_compile_options(ps2EntryRunner PRIVATE /GS-)
@@ -659,10 +662,10 @@ if(PS2X_IS_VITA)
     endif()
 endif()
 
-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-    EnableFastReleaseMode(ps2_runtime)
-    EnableFastReleaseMode(ps2EntryRunner)
+EnableFastReleaseMode(ps2_runtime NO_IPO)
+EnableFastReleaseMode(ps2EntryRunner NO_IPO)
 
+if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
         if(MSVC)
             target_link_options(ps2EntryRunner PRIVATE

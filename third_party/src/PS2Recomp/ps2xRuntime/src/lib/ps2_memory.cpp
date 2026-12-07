@@ -1,4 +1,5 @@
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_vu_backend.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
@@ -7,12 +8,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
 #include <vector>
 
 #include "ps2_ipu.h"
+#include "ps2_picture_pace.h"
 #include "gs/dod_pcsx2_gs.h"
 #include "ipu/ps2_ipu_compat.h"
 #include "dod_to_ipu_dma.h"
@@ -904,25 +907,15 @@ PS2Memory::~PS2Memory()
         m_gsVRAM = nullptr;
     }
 
-    if (m_vu1Code)
-    {
-        delete[] m_vu1Code;
-        m_vu1Code = nullptr;
-    }
-    if (m_vu1Data)
-    {
-        delete[] m_vu1Data;
-        m_vu1Data = nullptr;
-    }
-    if (m_vu0Code)
+    if (m_ownsVu0Memory)
     {
         delete[] m_vu0Code;
-        m_vu0Code = nullptr;
-    }
-    if (m_vu0Data)
-    {
         delete[] m_vu0Data;
-        m_vu0Data = nullptr;
+    }
+    if (m_ownsVu1Memory)
+    {
+        delete[] m_vu1Code;
+        delete[] m_vu1Data;
     }
 
     if (iop_ram)
@@ -932,18 +925,95 @@ PS2Memory::~PS2Memory()
     }
 }
 
+namespace
+{
+    void attachVuMemory(uint8_t *&current, uint8_t *external, size_t size, bool owned)
+    {
+        if (current == external)
+            return;
+        if (current)
+            std::memcpy(external, current, size);
+        if (owned)
+            delete[] current;
+        current = external;
+    }
+
+    void detachVuMemory(uint8_t *&code, size_t codeSize, uint8_t *&data, size_t dataSize)
+    {
+        // Stage both allocations before publishing either pointer.
+        auto newCode = std::make_unique<uint8_t[]>(codeSize);
+        auto newData = std::make_unique<uint8_t[]>(dataSize);
+        if (code)
+            std::memcpy(newCode.get(), code, codeSize);
+        if (data)
+            std::memcpy(newData.get(), data, dataSize);
+        code = newCode.release();
+        data = newData.release();
+    }
+}
+
+void PS2Memory::attachExternalVu0Memory(uint8_t *code, uint8_t *data)
+{
+    if (!code || !data)
+        throw std::invalid_argument("VU0 requires both external code and data buffers");
+    if (code == data || code == m_vu0Data || data == m_vu0Code)
+        throw std::invalid_argument("VU0 code and data buffers must be separate");
+    attachVuMemory(m_vu0Code, code, PS2_VU0_CODE_SIZE, m_ownsVu0Memory);
+    attachVuMemory(m_vu0Data, data, PS2_VU0_DATA_SIZE, m_ownsVu0Memory);
+    m_ownsVu0Memory = false;
+    markVU0CodeModified();
+}
+
+void PS2Memory::detachExternalVu0Memory()
+{
+    if (m_ownsVu0Memory)
+        return;
+    detachVuMemory(m_vu0Code, PS2_VU0_CODE_SIZE, m_vu0Data, PS2_VU0_DATA_SIZE);
+    m_ownsVu0Memory = true;
+    markVU0CodeModified();
+}
+
+void PS2Memory::attachExternalVu1Memory(uint8_t *code, uint8_t *data)
+{
+    if (!code || !data)
+        throw std::invalid_argument("VU1 requires both external code and data buffers");
+    if (code == data || code == m_vu1Data || data == m_vu1Code)
+        throw std::invalid_argument("VU1 code and data buffers must be separate");
+    attachVuMemory(m_vu1Code, code, PS2_VU1_CODE_SIZE, m_ownsVu1Memory);
+    attachVuMemory(m_vu1Data, data, PS2_VU1_DATA_SIZE, m_ownsVu1Memory);
+    m_ownsVu1Memory = false;
+    markVU1CodeModified();
+}
+
+void PS2Memory::detachExternalVu1Memory()
+{
+    if (m_ownsVu1Memory)
+        return;
+    detachVuMemory(m_vu1Code, PS2_VU1_CODE_SIZE, m_vu1Data, PS2_VU1_DATA_SIZE);
+    m_ownsVu1Memory = true;
+    markVU1CodeModified();
+}
+
 bool PS2Memory::initialize(size_t ramSize)
 {
+    dodkzvu::releaseForMemoryReset(*this);
     auto cleanup = [this]()
     {
         delete[] m_rdram;
         delete[] m_scratchpad;
         delete[] iop_ram;
         delete[] m_gsVRAM;
-        delete[] m_vu0Code;
-        delete[] m_vu0Data;
-        delete[] m_vu1Code;
-        delete[] m_vu1Data;
+        if (m_ownsVu0Memory)
+        {
+            delete[] m_vu0Code;
+            delete[] m_vu0Data;
+        }
+        if (m_ownsVu1Memory)
+        {
+            delete[] m_vu1Code;
+            delete[] m_vu1Data;
+        }
+        m_ownsVu0Memory = m_ownsVu1Memory = true;
         m_rdram = nullptr;
         m_scratchpad = nullptr;
         ps2SetScratchpadHostPtr(nullptr);
@@ -956,6 +1026,7 @@ bool PS2Memory::initialize(size_t ramSize)
     };
 
     cleanup();
+    m_vif0MpgRemaining = 0;
     m_seenGifCopy = false;
     m_dmaStartCount.store(0, std::memory_order_relaxed);
     m_gifCopyCount.store(0, std::memory_order_relaxed);
@@ -970,6 +1041,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_path3MaskedFifo.clear();
     m_vif1PendingPath2ImageQwc = 0u;
     m_vif1PendingPath2DirectHl = false;
+    m_paceGifTags = {};
     g_dodPath3PendingImageQwc = 0u; // [DoD] process-wide, reset with the GIF (see GIF_CTRL.RST in writeIORegister)
     resetEeTimers();
 
@@ -1661,6 +1733,13 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
     }
 }
 
+void PS2Memory::writeGsDisplayRegister(uint32_t offset, uint64_t &reg, uint64_t value)
+{
+    const bool flip = m_pacePicture && !m_paceCopyWatch && (offset == 0x70u || offset == 0x90u) && reg != value;
+    reg = value;
+    if (flip) m_pacePicture();
+}
+
 void PS2Memory::write32(uint32_t address, uint32_t value)
 {
     if (address & 3)
@@ -1683,7 +1762,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         {
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
-            *reg = newVal;
+            writeGsDisplayRegister(regOff, *reg, newVal);
 #if defined(DOD_FUNCTION_RING)
             if ((regOff == 0x70u || regOff == 0x90u || regOff == 0xE0u) && (value & 0xFFF00000u) != 0u)
             {
@@ -1780,7 +1859,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
-            *reg = value;
+            writeGsDisplayRegister(regOff, *reg, value);
         }
         return;
     }
@@ -1949,7 +2028,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     // [DoD] GIF_CTRL.RST resets the GIF's path state (PCSX2 Gif_Unit::Reset): forget an IMAGE still owed by the
     // last PATH3 tag, or the next PATH3 transfer would start as its pixels.
     if (address == 0x10003000u && (value & 1u) != 0u)
+    {
+        m_paceGifTags = {};
         g_dodPath3PendingImageQwc = 0u;
+    }
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -2001,23 +2083,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
             const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
-            *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            writeGsDisplayRegister(regOff, *reg, (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u)));
         }
         m_gsWriteCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
-    if (address >= 0x10002000 && address < 0x10002040 && dodac5ipu::enabled())
-    {
-        ++g_dodIpuRegisterWrites;
-        dodac5ipu::attach(*this);
-        ps2_ipu_write32(address, value);
-        return true;
-    }
     if (address >= 0x10002000 && address < 0x10002040)
     {
-        // [DoD] IPU registers (ps2_ipu.cpp)
         ++g_dodIpuRegisterWrites;
+        if (m_paceDecoder && address == 0x10002000)
+            ps2_ipu::noteDecoderCommand(value, m_paceDecoder);
+        if (dodac5ipu::enabled())
+        {
+            dodac5ipu::attach(*this);
+            ps2_ipu_write32(address, value);
+            return true;
+        }
         ps2_ipu::write32(address - 0x10002000u, value);
         if (dodServiceIpuFrom(m_ioRegisters, m_rdram, m_scratchpad))
             completeDmacChannel(0x1000B000u, 3u);
@@ -2061,6 +2143,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     // register (upstream PS2Recomp issue #257).
     if (address == 0x1000F590u)
         m_ioRegisters[0x1000F520u] = value;
+
+    if (address == 0x10003810u && (value & 1u)) // VIF0_FBRST.RST abandons an incomplete MPG.
+        m_vif0MpgRemaining = 0;
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
@@ -3267,6 +3352,60 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     return causes;
 }
 
+void PS2Memory::setPicturePaceCallbacks(std::function<void()> picture, bool copyWatch, std::function<void()> decoder)
+{
+    m_pacePicture = std::move(picture);
+    m_paceCopyWatch = copyWatch && static_cast<bool>(m_pacePicture);
+    m_paceDecoder = std::move(decoder);
+    m_paceGifTags = {};
+}
+
+void PS2Memory::scanPictureCopy(GifPathId path, const uint8_t *data, uint32_t size)
+{
+    // A DMA or FIFO submission may end between a tag and any of its payload quadwords.
+    auto &tag = m_paceGifTags[static_cast<unsigned>(path) - 1];
+    while (size >= 16)
+    {
+        if (!tag.remaining)
+        {
+            uint64_t lo;
+            std::memcpy(&lo, data, 8);
+            std::memcpy(&tag.regs, data + 8, 8);
+            const unsigned loops = lo & 0x7fff;
+            const unsigned format = (lo >> 58) & 3u;
+            unsigned regs = static_cast<unsigned>(lo >> 60);
+            if (!regs) regs = 16;
+            tag.reg = 0;
+            tag.nreg = format == 0 ? regs : 0;
+            if (format == 0) tag.remaining = loops * regs;
+            else if (format == 1) tag.remaining = (loops * regs + 1) / 2;
+            else tag.remaining = loops;
+            data += 16;
+            size -= 16;
+            continue;
+        }
+        if (!tag.nreg)
+        {
+            const uint32_t skip = std::min(tag.remaining, size / 16);
+            data += skip * 16;
+            size -= skip * 16;
+            tag.remaining -= skip;
+            continue;
+        }
+        if (((tag.regs >> (4 * tag.reg)) & 15u) == 0xEu && (data[8] == 0x4C || data[8] == 0x4D))
+        {
+            uint64_t frame;
+            std::memcpy(&frame, data, 8);
+            if (ps2pace::intoShown(frame, gs_regs.pmode, gs_regs.dispfb1, gs_regs.dispfb2))
+                m_pacePicture();
+        }
+        if (++tag.reg == tag.nreg) tag.reg = 0;
+        --tag.remaining;
+        data += 16;
+        size -= 16;
+    }
+}
+
 void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
 {
     if (m_path3Masked || m_path3MaskedFifo.empty())
@@ -3284,6 +3423,8 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
     {
         if (packet.size() >= 16u)
         {
+            if (m_paceCopyWatch)
+                scanPictureCopy(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()));
             dodpcsx2::gif(3, packet.data(), static_cast<uint32_t>(packet.size())); // [DoD] PCSX2's GS gets the raw stream
             emit(packet.data(), static_cast<uint32_t>(packet.size()));
         }
@@ -3321,6 +3462,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
             return;
         }
         flushMaskedPath3Packets(false);
+        if (m_paceCopyWatch) scanPictureCopy(pathId, data, sizeBytes);
         // [DoD] PCSX2's GS keeps each path's tag state itself: it gets the transfer as it is (before the synthetic
         // continuation tag below, which only the runtime's own GIF parser needs).
         dodpcsx2::gif(3, data, sizeBytes);
@@ -3356,6 +3498,12 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     }
     else
     {
+        if (m_paceCopyWatch)
+        {
+            // VIF1 wraps a split IMAGE payload in a synthetic tag for the rasterizer.
+            const unsigned skip = dodpcsx2::rawSuppressed() ? 16u : 0u;
+            scanPictureCopy(pathId, data + skip, sizeBytes - skip);
+        }
         dodpcsx2::gif(static_cast<int>(pathId), data, sizeBytes); // [DoD] PATH1 / PATH2, raw
     }
 
@@ -3398,8 +3546,11 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     if (m_gifArbiter)
         submitGifPacket(GifPathId::Path3, data, sizeBytes);
-    else if (m_gifPacketCallback && data && sizeBytes >= 16)
-        m_gifPacketCallback(data, sizeBytes);
+    else if (data && sizeBytes >= 16)
+    {
+        if (m_paceCopyWatch) scanPictureCopy(GifPathId::Path3, data, sizeBytes);
+        if (m_gifPacketCallback) m_gifPacketCallback(data, sizeBytes);
+    }
 }
 
 bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
@@ -3408,8 +3559,8 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (dodpcsx2::active())
-        return false; // [DoD] the shortcut skips submitGifPacket, where PCSX2's GS takes the stream
+    if (m_paceCopyWatch || dodpcsx2::active())
+        return false; // The copy watch and the hardware renderer consume the GIF stream in submitGifPacket.
 
     if (!m_rdram || !m_gsVRAM || m_path3Masked)
         return false;
@@ -3603,8 +3754,8 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (dodpcsx2::active())
-        return false; // [DoD] the shortcut skips submitGifPacket, where PCSX2's GS takes the stream
+    if (m_paceCopyWatch || dodpcsx2::active())
+        return false; // The copy watch and the hardware renderer consume the GIF stream in submitGifPacket.
 
     if (!m_rdram || !m_gsVRAM || m_path3Masked)
         return false;

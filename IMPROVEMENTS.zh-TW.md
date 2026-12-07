@@ -196,3 +196,213 @@ IOP 推進、chain 緩衝池、getenv 快取（77）；計時器（118）；GS �
 |---|---|---|
 | `ps2xRuntime` `ps2_iop_lead.h`、`ps2_runtime.cpp`（EE 停滯監看） | `DOD_EE_STALL_WATCHDOG=capped`：EE 執行緒被卡住時，IOP 最多只能比 EE 領先一個 NTSC 場（4,920,115 個 EE 週期），不再無上限跟著真實時間線跑。**預設關閉**；`0` 仍是停用監看，預設行為不變 | 預設情況下被卡住的 EE（讀碟、編譯著色器）不會讓聲音佇列斷糧，但停滯期間 IOP 會遠遠跑在 EE 前面，把語音或音樂綁在 EE 畫面上的遊戲可能漂移（有個移植看到長時間載入之後語音比事件動畫早）。上限是用「停滯超過聲音佇列時可能出現的聲音空檔」換掉這個漂移。哪種取捨正確是個別遊戲的發現，所以做成開關。`host_timing_tests` 的 `iop-lead` 案例涵蓋上限、接近 `UINT64_MAX` 時不繞回的運算，以及自訂上限 |
 | `ps2xRuntime` `ps2_memory.cpp`、`ps2_vif1_interpreter.cpp` | `dodVif1Ensure` 回傳尚未複製的第一個區段在鏈中的偏移（或 `UINT32_MAX`）；`processVIF1Data` 記住它，低於它的位元組不再重複詢問 | 直譯器每個指令都會詢問；那個移植在一段遊玩擷取中量到詢問次數從 1,200,719 降到 164,538。區段仍然只在第一次需要資料時才複製，所以「標籤之間的 GS 中斷看得到新資料」這個不變量不變。新測試 `VIF1 chain data is read when its tag is reached, not when the chain starts`（第一個封包之後由回呼改寫第二個 DIRECT 封包的來源 RAM）：這次改動前後都通過，用 `DOD_NOLAZY=1` 則失敗，所以確實守住延遲複製。詢問次數沒有在這裡重新量測 |
+
+## 二十、Phase 0 建置預設值與 IOP 測試（2026-12-07）
+
+- MSVC Release 的 runtime 與 runner 採用 SSE4.1 基線。`ReleaseMode.cmake` 只在明確指定
+  `-DPS2X_ENABLE_AVX2=ON` 時加入靜態 `/arch:AVX2`，預設為 OFF。`tests/CMakeLists.txt` 的獨立邊界測試也採用相同基線。
+- `PS2X_RUNTIME_LTCG` 控制 `ps2_runtime` 的 Release IPO 與 runner 連結時的 `/LTCG`。在 Ninja 和 Visual Studio 中，
+  runner 的產生碼編譯單元均不帶 `/GL`。
+- `ps2xIOP/CMakeLists.txt` 將 `ps2_iop_sif_dma_intr_tests` 納入 CTest，也讓既有的 `build_all.ps1` 自動執行它。
+  十個案例涵蓋 DMA 回傳值、回呼順序、呼叫端狀態保存及無效傳輸的拒絕行為。
+
+以 MSVC 19.44 和 Windows SDK 10.0.26100.0 建置，AVX／AVX2 原始命中數為 `vfs_boundary` 18／14、
+`overlay_registry` 7／6、`ps2_iop_sif_dma_intr_tests` 48／41、`ps2EntryRunner` 154／117。逐位址核對後，
+405 筆都有守衛，涵蓋 STL 演算法、SDK 的寬字元記憶體函式，以及編譯器在 IOP CDVD 和 raylib Vorbis 解碼器產生的 AVX2 分支。
+四個 EXE 的 FMA 命中皆為零。
+
+隨附原始碼的變更收錄於 [PS2Recomp_phase0_isa_ioptest_20261207.diff](patches/PS2Recomp_phase0_isa_ioptest_20261207.diff)。
+
+## 二十一、Phase 1A 記憶卡存檔耐久性（2026-12-07）
+
+libmc HLE 沿用 `mc0/`、`mc1/` 目錄。可寫的檔案描述符會先修改同目錄的暫存檔。
+`sceMcFlush` 將完整內容寫入磁碟並原子替換存檔，保留描述符的讀寫位置。
+關閉仍有修改的檔案時會同步並重新命名暫存檔。在替換前中斷程序，仍可讀取原存檔。
+主機路徑支援 Unicode，遊戲列舉目錄時看不到暫存檔。
+
+每個連接埠會在首次修改時取得卡片目錄旁的作業系統鎖。其他程序可以讀取卡片，寫入則收到
+`sceMcResDeniedPermit`，直到持有者釋放鎖。更換卡片根目錄或結束 libmc 時會提交待寫資料並釋放舊鎖。
+`PS2_MC_LOCK=0` 可停用寫入互斥。
+
+修改既有資料前，非空的卡片會備份到 `mc0.backups/mc_YYYY-MM-DD_HH-MM-SS/`，第二埠採用相同配置。
+執行階段會比對相對路徑與檔案內容，略過與最新快照相同的狀態，保留最近十份備份。預設間隔為 900 秒。
+`PS2_MC_BACKUP_INTERVAL_SEC=0` 會在每次修改時檢查，`PS2_MC_BACKUP=0` 可停用備份。
+主機端 CTest 涵蓋 Unicode 路徑、替換受阻、子程序在重新命名前中斷及跨程序鎖。執行階段測試涵蓋 libmc 呼叫流程。
+
+原始碼變更收錄於 [PS2Recomp_phase1a_mc_durability_20261207.diff](patches/PS2Recomp_phase1a_mc_durability_20261207.diff)。
+
+## 二十二、Phase 1B WSOLA 音訊時間伸縮（2026-12-07）
+
+模擬持續降速時，主機端的 SPU2 輸出會延展 48 kHz 立體聲音訊。WSOLA 最低可在五分之一原速維持音高。
+回到原速時，管線會逐位元複製重採樣後的樣本。當佇列至少有 40 ms 音訊、播放速率至少為 0.995 時，
+64 抽頭加窗 sinc 濾波器可補償 ±0.5% 的時鐘漂移。IOP 執行緒同時提交樣本與計時資料，音效裝置的回呼可直接讀取管線。
+
+開啟串流前設定 `PS2_AUDIO_STRETCH=0` 或 `DOD_AUDIO_STRETCH=0`，即可使用原有環形佇列、100 ms 預存及緩衝耗盡時的淡出。
+`DOD_AUDIO_LINEAR=1` 可切換為線性插值。WAV 錄製、靜音與音訊追蹤沿用原有取樣位置。伸縮期間，每五秒的統計與音訊追蹤
+會顯示播放速率、佇列深度、緩衝耗盡次數及丟棄的輸入幀數。
+
+三組離線 CTest 涵蓋 DSP 逐樣本一致性與音高、虛擬時間下的停頓與速度控制，以及正式 sinc 到 WSOLA 路徑上的時鐘漂移、
+半速播放和恢復原速。原始碼變更收錄於 [PS2Recomp_phase1b_wsola_audio_20261207.diff](patches/PS2Recomp_phase1b_wsola_audio_20261207.diff)。
+
+## 二十三、Phase 1C 主機端工具（2026-12-07）
+
+SDL 與 raylib 將每支搖桿的圓形行程映射到 PS2 類比輸入範圍，斜向推到底時兩軸均能抵達端點。
+設定 `PS2_STICK_SQUARE=0` 可採用線性映射。
+
+診斷 ZIP 的文字與崩潰訊息中的傾印路徑會將使用者家目錄縮寫為 `~`。Windows 支援 UTF-8 使用者名稱、
+8.3 短路徑及 Git Bash 路徑。二進位傾印保留原始位元組，超過單檔上限 256 MiB 時略過。啟動前設定 `PS2_LOG_FULL_PATHS=1` 可顯示完整路徑。
+
+畫面節奏預設關閉。每次載入時，`PS2_PACE=30`、`20`、`15` 分別指定每張畫面間隔兩、三、四次垂直空白。
+預設依 DISPFB1/2 變更辨識畫面，附加 `copy` 則偵測以 PACKED A+D 的 FRAME 寫入目前顯示的緩衝區。
+EE 在安全切換點延後執行，保留暫存器。遊戲查詢該執行緒時會看到就緒或暫停。IPU 解碼工作的四次刷新寬限期
+可維持影片播放節奏。設定值無效或缺省時關閉節奏控制。上述三項設定在 `PS2_` 值缺省或為空時均採用相應的 `DOD_` 值。
+
+記憶卡備份目錄在 Windows 遇到分享衝突或拒絕存取時，會以 50 毫秒間隔嘗試，最多 20 次。
+POSIX 重新命名後會同步父目錄。原始碼變更收錄於
+[PS2Recomp_phase1c_host_utils_20261207.diff](patches/PS2Recomp_phase1c_host_utils_20261207.diff).
+
+## 二十四、Phase 2A 離線光碟與 CHD 工具（2026-12-07）
+
+`python -I tools/new_port.py --disc image.chd --out <移植目錄>` 與原有的 `--iso` 均可讀取 ISO、2048 或 2352 位元組的 BIN、CUE、CISO v1/v2 和 CHD v5。
+工具直接讀取映像內的開機 ELF，在 `port.json` 記錄 `disc_format` 與原始路徑，並將原始路徑寫入 `game.ini`。執行階段的容器支援屬於 Phase 2B。
+
+`python -I tools/iso_extract.py <光碟> <目錄> <位元組上限> [路徑前綴 ...]` 可擷取 DVD9 的兩層檔案。
+兩層出現同名路徑時，第 0 層保留原路徑，第 1 層的副本放在 `layer1/`。若光碟已有這個目錄名，工具會加上底線避開衝突。
+路徑前綴比對原始 ISO 路徑。`python -I tools/ps2_disc_toolkit/cli.py --help` 列出檢視、擷取與驗證指令。
+PS2PACK 封裝功能使用明確指定的相容執行器與已擷取的光碟目錄。
+
+以 `cmake -S tools/chdunpack -B build/chdunpack` 和 `cmake --build build/chdunpack --config Release` 可單獨建置 C++20 解包器。
+Visual Studio x64 的邊界測試建置也會產生 `build/boundaries/chdunpack/Release/chdunpack.exe`。
+`chdunpack [--jobs N] input.chd output.iso` 可匯出 DVD 或 CD 的第一條資料軌。
+兩個讀取器皆支援未壓縮、zlib、LZMA、Huffman、FLAC、Zstandard、cdzl、cdlz、cdzs、cdfl。
+Python 隨附純 Python Zstandard 解碼器。讀取壓縮映像時會驗證區塊索引和所讀區塊的 CRC，原生 DVD 匯出還會核對映像內提供的原始 SHA-1。
+使用父映像的 CHD 須先轉為獨立映像。
+
+CTest 涵蓋原始 deflate、Zstandard 與 CLI 錯誤處理。Python 測試使用已建置的解包器，逐位元組核對各種 DVD 編碼，
+以及兩種 CD 資料模式與尾端音軌的合成樣本。
+
+## 二十五、Phase 2B 執行階段共享光碟讀取（G4b，2026-12-07）
+
+EE 與獨立執行緒上的 IOP 共用 `cdImage` 掛載的 `Ps2DiscImage`。ISO、2352 位元組 BIN、CUE、採用未壓縮或
+原始 deflate 區塊的 CISO v1/v2，以及獨立 CHD v5，均以 2048 位元組邏輯扇區讀取。CUE 與 CD CHD 掛載第一條資料軌。
+CISO v2 若含 LZ4 壓縮區塊，掛載會回報錯誤。CHD 支援未壓縮、zlib、LZMA、Huffman、FLAC、Zstandard 及四種 CD 編碼。
+讀取時同步解碼所需區塊，檢查壓縮索引與區塊 CRC。共享 LRU 快取預設為 8 MiB，單一區塊超過上限時可保留該區塊。
+換片或退片會關閉舊映像並清除舊檔案登錄。
+
+DVD9 的兩層各有目錄索引。搜尋優先使用指定層，單層獨有的路徑也能從另一層找到。EE 與 IOP 均回傳絕對 LBN，
+並可查詢第 1 層起點。未掛載映像時可從 `cdRoot` 讀取散裝檔案。六項 `disc-*` 邊界測試涵蓋扇區內容、損壞資料、
+Unicode 路徑，以及跨過 4 GiB 的稀疏 DVD9。EE 與 IOP 整合測試另涵蓋客體 CDVD 呼叫與換片。
+
+## 二十六、Phase 2C 新移植專案的離線 PNACH 修補（G5，2026-12-07）
+
+`python -I tools/pnach.py crc <光碟或 ELF>` 會計算 PCSX2 使用的八位十六進位 ELF CRC。ISO、BIN、CUE、CSO 和 CHD
+均依 SYSTEM.CNF 的 BOOT2 讀取開機程式。`sections patch.pnach <光碟或 ELF> --json` 可列出區段資訊、支援行數、
+略過原因、寫入位置及檔名 CRC 不符警告。
+
+```text
+python -I tools/new_port.py --disc disc.chd --out ../port --pnach local.pnach --pnach-section "Option"
+python -I tools/pnach.py apply boot.elf patched.elf --runtime-list writes.txt --section "Option" local.pnach
+python -I tools/pnach.py export-cheats local.pnach --elf boot.elf --out cheats.ini
+```
+
+頂層修補一律套用，可重複指定本機檔案與具名區段。工具會修改 ELF 內的載入區段、將可執行 BSS 寫入檔案，並為原載入範圍外的
+程式碼建立可執行區段。16 位元 E 碼可依修補檔本身設定的常數判斷條件。若同一變數控制兩個指令字，工具會寫入預設指令，
+使用 `--runtime-list` 時另產生同目錄的 `toggles.txt`。切換另一個指令字需要執行階段支援。其餘無法判定的條件會略過並回報。
+
+`new_port.py` 將原始 ELF 保存在 `game/<elf>.orig`，分析器與重編譯器使用修補版。`port.json` 記錄原始 CRC、兩份 ELF 的
+SHA-1、本機修補檔路徑、選取的區段與寫入筆數。BSS 擴充與新增程式碼欄位以區段數計算。含資料寫入或不可執行 BSS 時會自動
+產生 `cheats.ini`，加上 `--pnach-cheats` 可匯出所有選取的寫入。以 `-DPS2X_ENABLE_CHEAT_MENU=ON` 建置後，
+在 F2 選單勾選所需項目。每筆 64 位元資料拆成兩筆小端序 u32。每項最多 64 筆，超過時會拆成多個勾選項。標題也計入
+512 項的總上限。詳見 [F2 選單格式](docs/CHEATS.md)。
+
+獨立使用 `export-cheats` 會涵蓋全部區段，也可用 `--section` 篩選。提供 `--elf` 時會匯出 RAM 與資料寫入，
+並提示需要 `apply` 的程式碼。省略 `--elf` 或加上 `--all` 可匯出所有可用寫入。
+只有 `fetch <光碟或 ELF> [--out DIR] [--json]` 會使用 HTTP。從倉庫外執行時，預設寫入目前目錄下的 `pnach_patches`。
+`PS2_PNACH_REPO` 可指定鏡像站，`PS2_PNACH_TREE_URL` 可另指定檔案索引。結束碼 0 為成功，1 為查無修補檔，
+2 為輸入或網路錯誤。
+
+## 27. 第 3A 階段 VU0 微程式後端（Y1，2026-12-07）
+
+啟動器選用任一 PCSX2 VU1 後端時，VCALLMS 與 VCALLMSR 預設交由 microVU0 執行。VU1 選用 builtin 時，
+VU0 也預設為 builtin。可用 `PS2_VU0_BACKEND` 獨立選擇 `microvu`、`interp`（PCSX2）或 `builtin`（PS2Recomp）。
+每次安裝後端都會重新讀取環境變數，無效值會在 stderr 顯示警告與採用的預設值。
+`PS2_VU0_CLAMP` 和 `PS2_VU1_CLAMP` 各自接受 0 到 3，兩者的預設值均為 1。
+
+兩個 kzvu VU0 後端都同步執行 VCALLMS，越過 M-bit 暫停，直到執行 E-bit 延遲槽、遇到 FBRST 啟用的 D/T 停止條件，
+或用完 2²⁴ 週期預算。每次呼叫從當前 EE 執行緒讀取 COP2 暫存器和 VIF0 ITOP，結束時將 R 寫回四個分量，
+供排程器切換執行緒。兩個 VU 都使用 kzvu 時，VU0 暫存器視窗可直接存取 VU1 暫存器。
+VIF0 MPG 支援分段 FIFO／DMA 上傳，跨越 4 KiB 時從位址零繼續。MPG 或 EE 改寫微程式後，下次呼叫會重新驗證已編譯程式碼。
+
+掛接或卸除外部 VU 緩衝區會保留內容。`dodKzvuUninstall` 讓兩個 VU 回到執行期管理的記憶體與內建後端。
+VU1 微程式快取雜湊依 CPUID leaf 1 ECX 第 25 位元選擇 AES；缺少 AES-NI 的 SSE4.1 CPU 使用 128 位元整數雜湊。
+microVU 只在 CPU 與作業系統皆支援時使用 AVX。硬體行為依據固定版本 `646df006a4` 的 PCSX2 VU 與 VIF 原始碼。
+
+## 28. 第 3B 階段 SIO2 記憶卡與雙手把（Y2，2026-12-07）
+
+將 `PS2_SIO2_MC0` 或 `PS2_SIO2_MC1` 設為映像檔路徑即可掛載對應卡槽。兩槽預設皆為空，HLE 記憶卡服務繼續使用原有資料夾。
+SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備用區，檔案大小為 8,650,752 位元組。
+新卡在記憶體中以擦除狀態啟動，首次存檔時建立檔案。唯讀的 `ps2x::iop::mcfs::Card` 亦可讀取移除備用區的已格式化映像，
+並在尋找檔案時檢查 FAT 鏈及目錄範圍。
+
+每張卡都以同目錄的鎖檔獨占使用。最後一次寫入經過 50 次 VBlank、IOP 重設或關閉時會原子寫入。
+如有有效備份，會保存損壞的原檔並還原最新的有效備份；大小正確的損壞映像仍可供客端讀取完整頁面。
+其他無法使用的映像改用同目錄的 `<stem>.fresh.ps2`。鎖檔忙碌或替代映像亦損壞時，卡槽保持空白。
+崩潰存檔 API 將資料寫入 `<stem>.crash.ps2`。例行備份保存在 `<stem>.backups/`，保留最近十份、與最新一份去重，
+預設間隔 900 秒。`PS2_MC_BACKUP_INTERVAL_SEC` 可調整間隔，`PS2_MC_BACKUP=0` 可關閉例行備份。
+當待寫映像的 ECC 或格式異常時，仍會先保全上一份有效檔案。
+
+一號手把保留鍵盤操作。第二支 SDL 或 raylib 手把具有獨立的按鍵、搖桿、模式及震動輸出。
+無視窗測試可設 `PS2_PAD2_CONNECTED=1` 模擬接上中立狀態的二號手把。`PS2_PAD_LOG=1` 可依埠記錄命令及按鍵、模式變化。
+
+## 29. Phase 4A SIF 完整性、CDVD/CDVDFSV/ROMVER/ROMDIR 與 VU MAX/MIN 修正（Y3，2026-12-07）
+
+- **SIF 完整性與 Scratchpad 邊界安全**：`PS2IopHostAdapter::guestRange` 與 EE `SifCallRpc` 接受合法的 EE Scratchpad 位址範圍
+  （`[0x70000000, 0x70004000)` 與 `0xF0000000` 別名），並嚴格拒絕跨過 16 KiB 邊界的區間。實作 IOP `sifcmd` #16
+  （`sceSifCallRpc`）經 `IopHost::callEeRpcServer` 呼叫 EE 端已註冊之 RPC 伺服器（同步模式於 EE 執行緒直接執行，多執行緒
+  IOP 模式透過 posted-work 佇列與條件變數安全轉交 EE 執行緒，並在關閉時安全喚醒），回寫回覆資料並排程 `endFunc(endParam)`。
+  未綁定時 `sceSifBindRpc` 會清除過期的 `buff`/`cbuff`/`server`；EE `SifCallRpc` 改以每客戶端 NOWAIT token 與重疊深度計數，
+  避免重疊呼叫彼此誤清狀態。
+- **CDVD / CDVDFSV / ROMVER / IOPRP ROMDIR**：新增共用純函式 `ps2x::iop::formatPs2ClockJst`（完整 UTC+9 日本時間跨日、
+  月底、閏年與跨年進位），統一套用於 EE `sceCdReadClock`、IOP `cdvdman` #24/#51 與 `CDVDFSV`。補齊 IOP `cdvdman`
+  串流（`56..61`）、`sceCdTrayReq`、`sceCdStop`、`sceCdRI`、`sceCdRM`、`sceCdPause`、`sceCdBreak`、`sceCdGetReadPos`、
+  `sceCdPowerOff`、`sceCdPOffCallback` 與遺漏之 `sceCdSC` 控制碼，以及 EE `sceCdRM`／`sceCdRI`。新增選用 HLE `CDVDFSV`
+  服務（`0x80000592..59C`，僅於載入 `CDVDFSV` 且未由實體 IRX 接手時生效），具分塊記憶體上限保護、DVD9 雙層搜尋與
+  `(banks - 1) * (buf / banks)` 之 `sceCdStStat`。`PS2RomDevice` 依標準 Sony 區碼前綴（若 ELF 無前綴則退回光碟 `SYSTEM.CNF`
+  之 `BOOT2`）決定預設 `rom0:ROMVER` 區域位元，且顯式 ROM profile 仍優先覆寫。新增 `ps2x::iop::romdir` 診斷解析器，
+  於 `sceSifRebootIop`／`sceSifResetIop` 記錄 `IOPRP` 模組清單與 `IOPBTCONF`。
+- **VU1 直譯器 `MAX`／`MINI` 整數符號大小比較**：六個 `VU1Interpreter` 指令（`MAXbc`、`MINIbc`、`MAXi`、`MINIi`、
+  `MAX`、`MINI`）改以未正規化的原始 32 位元符號大小整數順序比較，與硬體及 `ps2_vu_max_ps`／`ps2_vu_min_ps` 一致，正確處理
+  exponent=255、次正規數、`+0.0`/`-0.0` 與雙負數比較。
+
+## 30. Phase 4B 遺漏 PC 收集、離線探索工具與多 ELF `LoadExecPS2`／`ExecPS2`（Y4，2026-12-07）
+
+- **去重遺漏 PC 記錄（`PS2_MISSES_FILE`／`--misses`）**：`PS2Runtime` 於建構時讀取一次 `PS2_MISSES_FILE`（未啟用時對熱路徑
+  零 `getenv` 與零 I/O 開銷），並提供 `setMissesFile`、`missesFile` 與 `flushMissesFile`；`examples/generic_runner` 新增
+  `--misses <path>` 與 `game.ini` 的 `misses` 鍵。命中未重編譯目標 PC 時立即附加寫入首次紀錄（`0x<pc> caller=0x<ra>
+  source=0x<src> module=<overlay|-> hits=1`），確保逾時或當機探索仍保留已發現 PC，最多去重記錄 16,384 筆 `(module, pc)`，
+  並在結束或 flush 時輸出排序與完整命中次數表。
+- **中立 `PS2_RAM_DUMP*` 別名與離線工具 `tools/explore_capture.py`**：支援 `PS2_RAM_DUMP`、`PS2_RAM_DUMP_CALL`、
+  `PS2_RAM_DUMP_RANGE` 作為舊有 `DOD_RAM_DUMP*` 的中立別名。新增純標準庫工具 `tools/explore_capture.py`，提供 `run`
+  （限時啟動 runner 並收集日誌、`PS2_MISSES_FILE`、選用 `PS2_PAD_BOOT_SEQUENCE` 與 RAM 傾印）、`merge-misses`（跨次執行
+  合併並輸出 text／JSON／TOML `entry_points`）與 `inspect-ram`（計算 SHA-256、挑選非零簽章區段、選用 MIPS `addiu $sp`
+  函式序言掃描並輸出 `[overlay]` TOML 範本）。
+- **多 ELF 系統呼叫 `LoadExecPS2`（`0x06`）與 `ExecPS2`（`0x07`）**：新增 `PS2Runtime::execPs2Elf`、`PS2Runtime::execPs2Entry`
+  與 `EeScheduler::resetForExec`（保留單調遞增的 `eeCycle`／`vsyncTick`，清除舊執行緒／同步物件／處理常式，並以 exec 世代計數器
+  保護 `catch (const EeDispatcherTransfer &)`，避免 VU0 儲存寫入已釋放之舊執行緒狀態）。`LoadExecPS2` 先從共用光碟映像或 VFS
+  完整驗證 ELF32 MIPS 標頭與所有 `PT_LOAD` 邊界、拒絕 `rom0:` 且驗證失敗時不覆寫既有 EE RAM；驗證通過後清除使用者 RAM
+  `[0x00080000, PS2_RAM_SIZE)`、載入區段與歸零 `.bss`、重設客端堆積、將 `argc`/`argv` 封送至核心保留區 `0x00002000..0x00004000`，
+  並保留已註冊的 `ps2_overlays` 讓重編譯後的次要 ELF 無縫分派。兩個系統呼叫均已接入 `Dispatcher.cpp` 與 `PS2_SYSCALL_LIST`。
+
+## 31. Phase 4C CI 強化與離線優先 `ps2autotests` 測試框架（Y5，2026-12-07）
+
+- **離線優先 `tools/run_ps2autotests.py` 測試框架**：新增純標準庫、完全遊戲中立的 `unknownbrackets/ps2autotests`
+  測試驅動器（ISC，鎖定版本 `97469ffbed8631277b94e28d01dabd702aa97ef3`）。支援本地探索（相容上游 `tests/**/*.elf`
+  與扁平 `<name>/TEST.ELF` 目錄結構）、顯式 `--fetch` 下載選項（預設零網路連線）、彈性 `--runner`／`--runner-arg`／
+  `--runner-cmd` 執行樣板、擷取 `-- TEST BEGIN` 至 `-- TEST END` 並過濾執行期診斷訊息、對照 `.expected` 產生
+  unified diff 與 `PASS`／`DIFF`／`HANG`／`FAIL` 分類，以及 `--known-diff`、`--reclassify`、`--summary`（輸出
+  `summary.md`、`result.json`、`test.diff`）與 `--no-fail`，並由 `tests/test_ps2autotests.py` 離線驗證。
+- **CI 工作流程擴充（`.github/workflows/neutral-base.yml`）**：保留既有 `headless`、`windows-gs`、`windows-boundaries`，
+  在 `windows-boundaries` 補上 Windows 離線 Python 工具與上游補丁一致性驗證（`test_upstream_patch`、`test_disc_tools`、
+  `test_pnach`、`test_explore_capture`、`test_ps2autotests`、`test_build_test_gate`、`test_new_port`），並新增
+  獨立 `windows-iop` 工作建置與執行全部 9 套獨立 `ps2xIOP` CTest（零外部下載）。同時於 `ps2xIOP/CMakeLists.txt`
+  （補丁 #23）為 MSVC 加上 `PUBLIC /utf-8`，確保獨立 IOP 建置在各種 Windows 字碼頁皆能正確通過 Unicode 檔名測試。

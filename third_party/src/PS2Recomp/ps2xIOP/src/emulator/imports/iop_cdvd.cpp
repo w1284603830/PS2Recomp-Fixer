@@ -4,6 +4,8 @@
 #include "../core/iop_kernel.h"
 #include "../core/iop_memory.h"
 #include "ps2x/iop/iop_host.h"
+#include "ps2x/iop/ps2_cdvd.h"
+#include "ps2x/iop/ps2_disc_image.h"
 #include "ps2x/iop/ps2_path.h"
 
 #include <algorithm>
@@ -11,6 +13,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -18,6 +21,32 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace ps2x::iop
+{
+    bool formatPs2ClockJst(int64_t unixSeconds, uint8_t out8[8])
+    {
+        constexpr int64_t offset = 9 * 3600;
+        if (!out8 || unixSeconds > std::numeric_limits<int64_t>::max() - offset)
+            return false;
+        const int64_t jst = unixSeconds + offset;
+        if (!std::in_range<std::time_t>(jst))
+            return false;
+        const auto seconds = static_cast<std::time_t>(jst);
+        std::tm tm{};
+#ifdef _WIN32
+        if (gmtime_s(&tm, &seconds) != 0)
+#else
+        if (!gmtime_r(&seconds, &tm))
+#endif
+            return false;
+        const auto bcd = [](int n) { return static_cast<uint8_t>((n / 10) * 16 + n % 10); };
+        const uint8_t clock[] = {0, bcd(tm.tm_sec), bcd(tm.tm_min), bcd(tm.tm_hour),
+                                 0, bcd(tm.tm_mday), bcd(tm.tm_mon + 1), bcd((tm.tm_year % 100 + 100) % 100)};
+        std::memcpy(out8, clock, sizeof(clock));
+        return true;
+    }
+}
 
 namespace ps2x::iop::detail
 {
@@ -189,6 +218,8 @@ namespace ps2x::iop::detail
         void reset()
         {
             closeFiles();
+            stream = {};
+            spinControl = eeCall = 0;
             callback = {};
             initialized = false;
             mediaMode = 0u;
@@ -208,6 +239,7 @@ namespace ps2x::iop::detail
         void changeMedia()
         {
             closeFiles();
+            stream = {};
             nodes.clear();
             metadataSectors.clear();
             virtualIsoBuilt = false;
@@ -277,7 +309,7 @@ namespace ps2x::iop::detail
                 return true;
 
             case 10: // sceCdSearchFile
-                cpu.gpr[2] = searchFile(a0, a1) ? 1u : 0u;
+                cpu.gpr[2] = searchFile(a0, a1, 0) ? 1u : 0u;
                 return true;
 
             case 11: // sceCdSync
@@ -285,12 +317,48 @@ namespace ps2x::iop::detail
                 return true;
 
             case 12: // sceCdGetDiskType
-                cpu.gpr[2] = kCdvdTypePs2Dvd;
+            {
+                const auto disc = activeDisc();
+                cpu.gpr[2] = disc ? static_cast<uint32_t>(disc->mediaType()) : kCdvdTypePs2Dvd;
                 return true;
+            }
 
             case 13: // sceCdDiskReady
                 cpu.gpr[2] = kCdvdReadyComplete;
                 return true;
+
+            case 14: // sceCdTrayReq
+                cpu.gpr[2] = !a1 || writeWord(a1, 0u);
+                return true;
+            case 15: // sceCdStop
+            case 38: // sceCdPause
+            case 39: // sceCdBreak
+            case 74: // sceCdPowerOff
+                cpu.gpr[2] = 1u;
+                return true;
+            case 44: // sceCdGetReadPos: synchronous reads have already completed.
+            case 78: // sceCdPOffCallback: no power-off event source.
+                cpu.gpr[2] = 0u;
+                return true;
+            case 22: // sceCdRI
+            case 64: // sceCdRM
+            {
+                const bool model = ordinal == 64;
+                const void *data = model ? static_cast<const void *>(kCdModel) : kCdConsoleId.data();
+                const size_t size = model ? sizeof(kCdModel) : kCdConsoleId.size();
+                cpu.gpr[2] = a0 && memory.ownsRamRange(a0, size) &&
+                             (!a1 || memory.ownsRamRange(a1, 4)) &&
+                             memory.writeRam(a0, data, size) && (!a1 || writeWord(a1, 0));
+                return true;
+            }
+            case 24: // sceCdReadClock
+            case 51: // sceCdRC
+            {
+                uint8_t clock[8];
+                cpu.gpr[2] = a0 && memory.ownsRamRange(a0, sizeof(clock)) &&
+                             formatPs2ClockJst(std::time(nullptr), clock) && memory.writeRam(a0, clock, sizeof(clock));
+                return true;
+            }
 
             case 28: // sceCdStatus
                 cpu.gpr[2] = kCdvdStatusPause;
@@ -309,9 +377,32 @@ namespace ps2x::iop::detail
                 const int32_t code = static_cast<int32_t>(a0);
                 switch (code)
                 {
+                case -3: // busy
+                case -4: // disc key
+                    cpu.gpr[2] = 0;
+                    return true;
+                case -8: // spindle control
+                    if (a1 && memory.ownsRamRange(a1, 4)) spinControl = memory.read32(a1);
+                    cpu.gpr[2] = 1;
+                    return true;
+                case -10: // current EE N-command
+                    if (a1 && memory.ownsRamRange(a1, 4)) eeCall = memory.read32(a1);
+                    cpu.gpr[2] = a1 ? eeCall : 0;
+                    return true;
+                case -12: // media mode
+                case -13: // boot mode
+                    cpu.gpr[2] = 1;
+                    return true;
+                case -26: // power-off callback argument
+                    if (a1) writeWord(a1, 0);
+                    cpu.gpr[2] = 0;
+                    return true;
                 case -23: // Translate a logical sector for a dual-layer disc.
                     // The host image exposes one continuous LSN space, so no layer offset is required.
                     cpu.gpr[2] = a1 != 0u ? memory.read32(a1) : 0u;
+                    return true;
+                case -22: // Layer information is available.
+                    cpu.gpr[2] = 1u;
                     return true;
                 case -18:
                     lastReadTimeout = a1 != 0u ? memory.read32(a1) : 0u;
@@ -350,9 +441,57 @@ namespace ps2x::iop::detail
                 }
             }
 
+            case 56: // sceCdStInit
+                stream = {a0, 0, false};
+                cpu.gpr[2] = 1;
+                return true;
+            case 57: // sceCdStRead(sectors, destination, mode, error)
+            {
+                const uint32_t count = std::min(a0, IopMemory::RamSize / kSectorSize);
+                const uint32_t error = cpu.gpr[7];
+                cpu.gpr[2] = 0;
+                if (error && !memory.ownsRamRange(error, 4))
+                    return true;
+                const bool ok = stream.active && a1 && count && count <= UINT32_MAX - stream.position &&
+                                readSectors(stream.position, count, a1);
+                if (ok)
+                {
+                    stream.position += count;
+                    cpu.gpr[2] = count;
+                }
+                if (error) writeWord(error, ok || !stream.active || !count ? 0u : kCdvdErrorRead);
+                return true;
+            }
+            case 58: // sceCdStSeek
+            case 59: // sceCdStStart
+                stream.position = a0;
+                if (ordinal == 59) stream.active = true;
+                cpu.gpr[2] = 1;
+                return true;
+            case 60: // sceCdStStat
+                cpu.gpr[2] = stream.active ? stream.capacity : 0u;
+                return true;
+            case 61: // sceCdStStop
+                stream.active = false;
+                cpu.gpr[2] = 1;
+                return true;
+
             case 75: // sceCdMmode
                 mediaMode = a0;
                 cpu.gpr[2] = 1u;
+                return true;
+
+            case 83: // sceCdReadDvdDualInfo
+            {
+                const auto disc = activeDisc();
+                const uint32_t start = disc ? disc->layer1Start() : 0u;
+                if (a0) memory.write32(a0, start != 0 ? 1u : 0u);
+                if (a1) memory.write32(a1, start);
+                cpu.gpr[2] = 1u;
+                return true;
+            }
+            case 84: // sceCdLayerSearchFile
+                cpu.gpr[2] = searchFile(a0, a1, static_cast<int>(a2)) ? 1u : 0u;
                 return true;
 
             default:
@@ -368,6 +507,11 @@ namespace ps2x::iop::detail
         }
 
     private:
+        bool writeWord(uint32_t address, uint32_t value)
+        {
+            return memory.ownsRamRange(address, sizeof(value)) && memory.writeRam(address, &value, sizeof(value));
+        }
+
         int ensureInterruptEventFlag()
         {
             if (interruptEventFlagId == 0)
@@ -384,11 +528,48 @@ namespace ps2x::iop::detail
                 (void)kernel.setInternalEventFlag(interruptEventFlagId, kCdvdInterruptReadyBits);
         }
 
-        void closeFiles()
+        void closeLocalImage()
         {
+            localImage.reset();
+            localPath.clear();
+            allowHostImage = false;
             if (imageHandle != 0u)
                 host.closeHostFile(imageHandle);
             imageHandle = 0u;
+        }
+
+        std::shared_ptr<Ps2DiscImage> activeDisc()
+        {
+            if (auto shared = host.sharedDiscImage(); shared && shared->isOpen())
+            {
+                if (!localPath.empty()) closeLocalImage();
+                return shared;
+            }
+            const auto path = host.hostPath(HostPathKind::CdImage);
+            if (path != localPath)
+            {
+                closeLocalImage();
+                localPath = path;
+                if (!path.empty())
+                {
+                    const std::filesystem::path file(std::u8string(path.begin(), path.end()));
+                    auto image = std::make_shared<Ps2DiscImage>();
+                    if (image->open(file))
+                        localImage = std::move(image);
+                    else
+                    {
+                        // A host may supply a synthetic byte stream with no filesystem path.
+                        std::error_code ec;
+                        allowHostImage = !std::filesystem::exists(file, ec) && !ec;
+                    }
+                }
+            }
+            return localImage;
+        }
+
+        void closeFiles()
+        {
+            closeLocalImage();
             for (IsoNode &node : nodes)
             {
                 if (node.handle != 0u)
@@ -606,23 +787,36 @@ namespace ps2x::iop::detail
             return &nodes[current];
         }
 
-        bool searchFile(uint32_t resultAddress, uint32_t nameAddress)
+        bool searchFile(uint32_t resultAddress, uint32_t nameAddress, int layer)
         {
             if (resultAddress == 0u || nameAddress == 0u)
                 return false;
 
             const std::string guestPath = memory.readString(nameAddress, 1024u);
-            IsoNode *node = findVirtualIsoNode(guestPath);
-            if (!node)
-                return false;
+            DiscFileEntry entry;
+            std::string leaf;
+            if (const auto disc = activeDisc())
+            {
+                if (!disc->findFile(guestPath, entry, layer)) return false;
+                std::string_view name(guestPath);
+                name = name.substr(0, name.find_last_not_of(" \t\r\n") + 1);
+                name.remove_prefix(name.find_last_of("/\\:") + 1);
+                leaf = normalizedIsoComponent(name);
+            }
+            else
+            {
+                IsoNode *node = findVirtualIsoNode(guestPath);
+                if (!node) return false;
+                entry = {node->lsn, node->size, node->directory};
+                leaf = normalizedIsoComponent(node->identifier);
+            }
 
             // sceCdlFILE: lsn, size, name[16], date/flags[8].
             std::array<uint8_t, 32u> result{};
-            writeLe32(result.data(), node->lsn);
-            writeLe32(result.data() + 4u, node->size);
-            const std::string leaf = normalizedIsoComponent(node->identifier);
+            writeLe32(result.data(), entry.lbn);
+            writeLe32(result.data() + 4u, entry.size);
             std::memcpy(result.data() + 8u, leaf.data(), std::min<size_t>(16u, leaf.size()));
-            result[24u] = node->directory ? 2u : 0u;
+            result[24u] = entry.isDirectory ? 2u : 0u;
             return memory.writeRam(resultAddress, result.data(), result.size());
         }
 
@@ -687,11 +881,13 @@ namespace ps2x::iop::detail
             std::vector<uint8_t> bytes(byteCount, 0u);
 
             bool read = false;
-            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
-            if (!imagePath.empty())
+            const auto disc = activeDisc();
+            if (disc)
+                read = disc->readSectors(lsn, sectors, bytes.data());
+            else if (allowHostImage)
             {
                 if (imageHandle == 0u)
-                    imageHandle = host.openHostFile(imagePath);
+                    imageHandle = host.openHostFile(localPath);
                 if (imageHandle != 0u)
                 {
                     size_t bytesRead = 0u;
@@ -704,7 +900,7 @@ namespace ps2x::iop::detail
                 }
             }
 
-            if (!read && buildVirtualIso())
+            if (!disc && !imageHandle && !read && buildVirtualIso())
             {
                 read = true;
                 for (uint32_t sector = 0u; sector < sectors; ++sector)
@@ -735,9 +931,19 @@ namespace ps2x::iop::detail
         uint32_t mediaMode = 0u;
         uint32_t currentLsn = 0u;
         uint32_t lastError = kCdvdErrorNone;
+        struct Stream
+        {
+            uint32_t capacity = 0;
+            uint32_t position = 0;
+            bool active = false;
+        } stream;
+        uint32_t spinControl = 0, eeCall = 0;
         uint32_t streamFlag = 0u;
         uint32_t lastReadTimeout = 0u;
         int interruptEventFlagId = 0;
+        std::shared_ptr<Ps2DiscImage> localImage;
+        std::string localPath;
+        bool allowHostImage = false;
         uint64_t imageHandle = 0u;
         uint32_t readLogCount = 0u;
         bool virtualIsoBuilt = false;

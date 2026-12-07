@@ -1,0 +1,9 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index 3668c85..a46139d 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -58,0 +59,4 @@ endif()
++if(MSVC)
++    target_compile_options(ps2_iop PUBLIC /utf-8)
++endif()
++

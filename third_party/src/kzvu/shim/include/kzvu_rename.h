@@ -10,6 +10,10 @@
 // SPDX-License-Identifier: GPL-3.0+
 #pragma once
 
+// The host and PCSX2 can bundle different fmt releases with the same inline ABI namespace.
+// Keep the fmt compiled into kzvu private to this archive.
+#define fmt kzvu_fmt
+
 // ---- emulator state ---------------------------------------------------------------------------------------------------
 #define eeHw kzvu_eeHw
 #define _cpuRegistersPack kzvu_cpuRegistersPack

@@ -20,12 +20,14 @@
 //   ipu_iq       guest address of libipu's 80-byte IQ input (16-byte aligned) required for HLE sceIpuInit
 //   ipu_vq       guest address of libipu's 32-byte VQ input (16-byte aligned) required with ipu_iq
 //   ipu_d4_chcr  optional guest helper for D4_CHCR; 0 writes it directly     default: 0
+//   misses       optional output path for missing recompiled target PCs      default: off (or PS2_MISSES_FILE)
 //
 // Per-game GS settings (PCSX2's GameIndex.yaml fixes such as half_pixel_offset / native_scaling / blending) go in
 // gs_options; nothing is applied by default.
 #include "ps2_host_cpu.h"
 #include "ps2_host_os.h"
 #include "ps2_runtime.h"
+#include "runtime/ps2_pad.h"
 #include "runtime/ee_scheduler.h"
 #include "../lib/gs/dod_pcsx2_gs.h"
 #include "../lib/Kernel/Stubs/IPU.h"
@@ -49,10 +51,10 @@
 bool dodKzvuInstall(PS2Runtime &runtime, const char *mode); // lib/vu/dod_kzvu.cpp
 void dodConfigureGamepad(bool enabled);
 void dodRequestPadRumble(int port, uint8_t large, uint8_t small);
-bool dodPeekHostPadInput(uint8_t *data, size_t size); // lib/ps2_pad.cpp
 namespace ps2x::iop
 {
     extern void (*g_dodPadRumbleOutput)(int port, uint8_t large, uint8_t small);
+    extern bool (*g_dodPadPollStateProvider)(int port, uint8_t *data32);
     extern bool (*g_dodPadStateProvider)(int port, uint8_t *data32); // ps2xIOP iop_sio2.cpp
 }
 namespace ps2_stubs
@@ -132,7 +134,7 @@ int main(int argc, char *argv[])
         {
             const std::string key = argv[i];
             const char *known[] = {"elf", "iso", "title", "window", "fullscreen", "renderer", "gs_scale",
-                                   "gs_options", "vu1", "volume", "rumble", "gparam", "ipu_iq", "ipu_vq", "ipu_d4_chcr"};
+                                   "gs_options", "vu1", "volume", "rumble", "gparam", "ipu_iq", "ipu_vq", "ipu_d4_chcr", "misses"};
             if (key.rfind("--", 0) != 0 || std::find(std::begin(known), std::end(known), key.substr(2)) == std::end(known))
             {
                 std::cerr << "unknown argument: " << key << std::endl;
@@ -209,11 +211,12 @@ int main(int argc, char *argv[])
 
         dodConfigureGamepad(get("rumble", "1") != "0");
         ps2x::iop::g_dodPadRumbleOutput = dodRequestPadRumble;
-        // The game's own pad stack runs on the emulated IOP; its SIO2 sees a DualShock 2 in port 1 driven by the
-        // keyboard / host gamepad mapping.
-        ps2x::iop::g_dodPadStateProvider = [](int port, uint8_t *data32) { return port == 0 && dodPeekHostPadInput(data32, 32u); };
+        ps2x::iop::g_dodPadStateProvider = [](int port, uint8_t *data) { return dodPeekHostPadInput(port, data, 32); };
+        ps2x::iop::g_dodPadPollStateProvider = [](int port, uint8_t *data) { return dodReadHostPadInputForPoll(port, data, 32); };
 
         PS2Runtime runtime;
+        if (ini.count("misses") && !ini["misses"].empty())
+            runtime.setMissesFile(resolveFrom(exeDir, ini["misses"]));
         const std::string title = get("title", "PS2Recomp game");
         if (!runtime.initialize(title.c_str()))
         {

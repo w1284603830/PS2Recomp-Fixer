@@ -307,6 +307,12 @@ public:
     uint64_t getVU0CodeGeneration() const { return m_vu0CodeGeneration.load(std::memory_order_relaxed); }
     uint64_t getVU1CodeGeneration() const { return m_vu1CodeGeneration.load(std::memory_order_relaxed); }
 
+    // Both external arrays must stay alive until detached. Transfers preserve code and data.
+    void attachExternalVu0Memory(uint8_t *code, uint8_t *data);
+    void detachExternalVu0Memory();
+    void attachExternalVu1Memory(uint8_t *code, uint8_t *data);
+    void detachExternalVu1Memory();
+
     // Read/write memory
     uint8_t read8(uint32_t address);
     uint16_t read16(uint32_t address);
@@ -336,6 +342,9 @@ public:
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
+
+    // Installed at session setup on the EE executor. An empty callback disables the watch.
+    void setPicturePaceCallbacks(std::function<void()> picture, bool copyWatch, std::function<void()> decoder);
 
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
@@ -421,15 +430,34 @@ public:
 
     std::vector<TLBEntry> m_tlbEntries;
 
+    struct PaceGifTag
+    {
+        uint64_t regs = 0;
+        uint32_t remaining = 0; // payload quadwords still owed by this GIF path
+        unsigned nreg = 0;     // zero for REGLIST/IMAGE payload
+        unsigned reg = 0;
+    };
+    std::array<PaceGifTag, 3> m_paceGifTags{};
+    std::function<void()> m_pacePicture, m_paceDecoder;
+    bool m_paceCopyWatch = false;
+    void scanPictureCopy(GifPathId path, const uint8_t *data, uint32_t size);
+    void writeGsDisplayRegister(uint32_t offset, uint64_t &reg, uint64_t value);
+
     GifPacketCallback m_gifPacketCallback;
     GifArbiter *m_gifArbiter = nullptr;
     Vu1MscalCallback m_vu1MscalCallback;
     Vu1MscntCallback m_vu1MscntCallback;
+    Vu1MscalCallback m_builtinVu1Mscal;
+    Vu1MscntCallback m_builtinVu1Mscnt;
 
+    bool m_ownsVu0Memory = true;
+    bool m_ownsVu1Memory = true;
     uint8_t *m_vu0Code = nullptr;
     uint8_t *m_vu0Data = nullptr;
     uint8_t *m_vu1Code = nullptr;
     uint8_t *m_vu1Data = nullptr;
+    uint32_t m_vif0MpgOffset = 0;
+    uint32_t m_vif0MpgRemaining = 0;
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     bool m_vif1PendingPath2DirectHl = false;

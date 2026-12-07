@@ -13,11 +13,37 @@
 // Crash reports: an unhandled exception writes logs\crash-<time>.dmp (a minidump: threads, stacks, modules) and one
 // "[crash]" line with the exception code and module+offset, so "it closes on my PC" reports carry evidence.
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <string>
 
 namespace ps2host
 {
+    // [Fixer] Host-native paths and durable sibling replacement for save data.
+    std::FILE *openFile(const std::filesystem::path &path, const char *mode);
+    bool flushFileToDisk(std::FILE *file);
+    bool moveFileReplacing(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why = nullptr);
+    bool renameDirectoryAtomic(const std::filesystem::path &from, const std::filesystem::path &to, std::string *why = nullptr);
+    bool commitStagedFile(const std::filesystem::path &stagedPath, const std::filesystem::path &targetPath, std::string *why = nullptr);
+    bool replaceFileAtomic(const std::filesystem::path &target, const void *data, std::size_t size, std::string *why = nullptr);
+
+    class FileLock
+    {
+    public:
+        FileLock() = default;
+        FileLock(const FileLock &) = delete;
+        FileLock &operator=(const FileLock &) = delete;
+        ~FileLock() { release(); }
+        bool take(const std::filesystem::path &file, bool &busy, std::string &why);
+        void release();
+        bool held() const { return m_handle != -1; }
+
+    private:
+        std::intptr_t m_handle = -1;
+    };
+
     enum class ThreadRole
     {
         Game, // the EE thread (generated code, scheduler)

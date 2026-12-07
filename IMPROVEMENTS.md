@@ -262,3 +262,246 @@ The two items of section 18's "not taken" list that were taken afterwards. Patch
 |---|---|---|
 | `ps2xRuntime` `ps2_iop_lead.h`, `ps2_runtime.cpp` (EE stall watchdog) | `DOD_EE_STALL_WATCHDOG=capped`: while the EE thread is blocked, the IOP may run at most one NTSC field (4,920,115 EE cycles) ahead of the EE instead of following the real-time line without limit. **Off by default**; `0` still disables the watchdog and the default is unchanged | By default a blocked EE (a disc read, shader compilation) does not starve the sound queue, but the IOP then runs far ahead of the EE for the length of the stall, and a game that ties speech or music to what the EE shows can drift (one port saw speech run ahead of the event animation after a long load). Capping trades that drift for a possible audio gap on stalls longer than the sound queue. Which trade-off is right is a per-game finding, so it is a switch. `host_timing_tests` case `iop-lead` covers the bound, the no-wrap arithmetic near `UINT64_MAX` and a custom bound |
 | `ps2xRuntime` `ps2_memory.cpp`, `ps2_vif1_interpreter.cpp` | `dodVif1Ensure` returns the chain offset of the first segment not yet copied (or `UINT32_MAX`); `processVIF1Data` remembers it and does not ask again for bytes below it | The interpreter asked for every command; the port measured 1,200,719 queries fall to 164,538 in a gameplay capture. A segment is still copied only when its data is first needed, so the invariant that a GS interrupt between tags is seen is unchanged. New test `VIF1 chain data is read when its tag is reached, not when the chain starts` (a callback rewrites the second DIRECT payload's source RAM after the first packet): it passes before and after this change and fails with `DOD_NOLAZY=1`, so it does guard the lazy copy. The count of queries was not re-measured here |
+
+## 20. Phase 0 build defaults and IOP test coverage (2026-12-07)
+
+- MSVC Release builds of the runtime and runner use the SSE4.1 baseline. `ReleaseMode.cmake` enables static
+  `/arch:AVX2` only with `-DPS2X_ENABLE_AVX2=ON` (default OFF). The standalone boundary tests in
+  `tests/CMakeLists.txt` also use the baseline.
+- `PS2X_RUNTIME_LTCG` controls Release IPO on `ps2_runtime` and the runner's link-only `/LTCG`. On both Ninja and
+  Visual Studio, the runner's generated translation units compile without `/GL`.
+- `ps2xIOP/CMakeLists.txt` registers `ps2_iop_sif_dma_intr_tests` with CTest and the existing `build_all.ps1`
+  discovery. Its ten cases cover DMA results, callback ordering and caller state, and rejection of invalid transfers.
+
+With MSVC 19.44 and Windows SDK 10.0.26100.0, the raw AVX/AVX2 counts were 18/14 in `vfs_boundary`, 7/6 in
+`overlay_registry`, 48/41 in `ps2_iop_sif_dma_intr_tests` and 154/117 in `ps2EntryRunner`. All 405 sites were
+guarded in the linked code. They include STL algorithms, the SDK's wide-memory functions, and compiler-generated
+AVX2 branches in IOP CDVD and raylib's Vorbis decoder. None of the four images contained an FMA hit.
+
+The vendored changes are in [PS2Recomp_phase0_isa_ioptest_20261207.diff](patches/PS2Recomp_phase0_isa_ioptest_20261207.diff).
+
+## 21. Phase 1A memory card durability (2026-12-07)
+
+The libmc HLE keeps the existing `mc0/` and `mc1/` directories. Writable handles edit private sibling files.
+`sceMcFlush` publishes a durable copy and preserves the handle's position. Closing a dirty handle flushes and
+renames its stage over the save. A cut before either rename leaves the previous save intact. Host paths support
+Unicode, and directory listings hide staging files.
+
+Each port takes a sibling OS lock on its first mutation. A second process can read the card and receives
+`sceMcResDeniedPermit` for writes until the owner releases it. Changing the card root or ending libmc commits
+pending writes and releases the old locks. `PS2_MC_LOCK=0` disables writer exclusion.
+
+Before changing committed data, the runtime snapshots a nonempty card into `mc0.backups/mc_YYYY-MM-DD_HH-MM-SS/`
+(likewise for port 1). It compares relative paths and file contents with the latest snapshot, skips duplicates
+and retains the ten newest copies. The default interval is 900 seconds. `PS2_MC_BACKUP_INTERVAL_SEC=0` checks
+every mutation and `PS2_MC_BACKUP=0` disables backups. The host CTests cover Unicode paths, blocked replacement,
+a child process interrupted before rename and lock contention. The runtime tests exercise the libmc call sequence.
+
+The vendored changes are in [PS2Recomp_phase1a_mc_durability_20261207.diff](patches/PS2Recomp_phase1a_mc_durability_20261207.diff).
+
+## 22. Phase 1B WSOLA audio time-stretcher (2026-12-07)
+
+The host SPU2 output now stretches 48 kHz stereo audio during sustained slow emulation. WSOLA preserves pitch
+down to one fifth of normal speed. At unity tempo the pipe copies the resampler output bit for bit. The 64-tap
+windowed sinc filter corrects up to ±0.5% clock drift while the queue holds at least 40 ms and tempo is at least
+0.995. The IOP thread supplies both samples and timing measurements. The device callback renders from the pipe
+without taking the producer's mutex.
+
+Set `PS2_AUDIO_STRETCH=0` or `DOD_AUDIO_STRETCH=0` before opening the stream to use the original ring buffer,
+100 ms priming and underrun fades. `DOD_AUDIO_LINEAR=1` selects linear interpolation. WAV capture, mute and
+the audio trace keep their original signal points. While stretching, the five-second statistics and audio trace
+report playback tempo, queue depth, underruns and dropped input frames.
+
+Three offline CTests cover DSP identity and pitch, virtual-time pauses and pacing, and the production sinc-to-WSOLA
+path under clock drift, half-speed emulation and recovery. The vendored changes are in
+[PS2Recomp_phase1b_wsola_audio_20261207.diff](patches/PS2Recomp_phase1b_wsola_audio_20261207.diff).
+
+## 23. Phase 1C host micro-utilities (2026-12-07)
+
+SDL and raylib map each analog stick from a circular gate to the full PS2 byte range. A full diagonal reaches
+both corners of the corresponding axes. Set `PS2_STICK_SQUARE=0` to select linear mapping.
+
+Diagnostics ZIP text and the crash handler's minidump path abbreviate the home directory as `~`.
+Windows recognizes UTF-8 profile names, short paths and Git Bash paths. Binary dump entries retain their
+original bytes. Dumps larger than the 256 MiB per-entry limit are omitted. Set `PS2_LOG_FULL_PATHS=1` before startup for full paths.
+
+Picture pacing is opt-in for each session. `PS2_PACE=30`, `20` or `15` selects two, three or four VBlanks
+per picture. The default sign is a change to DISPFB1/2. Append `copy` to detect PACKED A+D FRAME writes into
+an enabled display buffer. The EE dispatcher holds the originating thread at a safe checkpoint, preserves
+its registers and reports it to the guest as ready or suspended. IPU decoding bypasses holds for four refreshes.
+An absent or invalid value disables pacing. Each switch accepts the corresponding `DOD_` alias when the
+`PS2_` value is empty or absent.
+
+Memory card backup publication retries Windows sharing or access errors up to 20 attempts, 50 ms apart.
+The POSIX path syncs the parent directory after rename. The vendored changes are in
+[PS2Recomp_phase1c_host_utils_20261207.diff](patches/PS2Recomp_phase1c_host_utils_20261207.diff).
+
+## 24. Phase 2A offline disc and CHD tools (2026-12-07)
+
+`python -I tools/new_port.py --disc image.chd --out <port-directory>` and the existing `--iso` option accept
+ISO, cooked or raw BIN, CUE, CISO v1/v2 and CHD v5. Port creation reads the boot ELF directly through the container
+and records `disc_format` alongside the original image path in `port.json`. The generated `game.ini` keeps that
+path. Runtime support for these containers belongs to Phase 2B.
+
+`python -I tools/iso_extract.py <disc> <directory> <max_bytes> [path_prefix ...]` reads both DVD9 layers.
+Layer 0 keeps its original paths. A path also present on layer 1 is extracted under `layer1/`
+(with an added underscore if that directory name already exists on the disc). Prefixes match the original ISO path.
+The toolkit can inspect or extract a virtual disc with `python -I tools/ps2_disc_toolkit/cli.py --help`.
+The optional PS2PACK bundler takes an explicitly supplied compatible runner and an extracted disc directory.
+
+Build the standalone C++20 unpacker with `cmake -S tools/chdunpack -B build/chdunpack` and
+`cmake --build build/chdunpack --config Release`. The boundary build also produces
+`build/boundaries/chdunpack/Release/chdunpack.exe` on Visual Studio x64. Run
+`chdunpack [--jobs N] input.chd output.iso` to export a DVD or the first CD data track.
+Both readers handle uncompressed, zlib, LZMA, Huffman, FLAC, Zstandard, cdzl, cdlz, cdzs and cdfl.
+The Python reader includes a pure-Python Zstandard fallback. Compressed map and hunk CRCs are checked as read.
+Complete native DVD exports also verify the raw SHA-1 when present. Parent-dependent CHDs require a standalone image.
+
+CTest exercises raw deflate, Zstandard and CLI error handling. The Python suite requires a built unpacker and
+compares both readers against synthetic data for each DVD codec and both CD data modes, including trailing audio.
+
+## 25. Phase 2B shared runtime disc access (G4b, 2026-12-07)
+
+The EE and threaded IOP mount the same `Ps2DiscImage` from `cdImage`. ISO, 2352-byte BIN, CUE,
+CISO v1/v2 with stored or raw-deflate blocks, and standalone CHD v5 expose 2048-byte logical sectors.
+CUE and CD CHD mount the first data track. A CISO v2 image containing LZ4-compressed blocks reports an open error.
+CHD supports stored, zlib, LZMA, Huffman, FLAC, Zstandard and the four CD codecs. Reads decode the requested
+hunks synchronously and check compressed-map and hunk CRCs. The shared LRU stores 8 MiB by default and can retain
+one oversized block. Changing or ejecting the image closes its backing file and invalidates guest file registrations.
+
+Each DVD9 layer has its own directory index. A search prefers the requested layer and falls back to the other
+for a path present only there. Both processors return absolute LBNs and expose the layer break to the guest.
+Loose-file mounts remain available through `cdRoot` when the image is absent. The six `disc-*` boundary tests
+cover sector data, malformed metadata, Unicode paths and a sparse DVD9 crossing 4 GiB. EE/IOP integration tests
+exercise the guest CDVD calls and media swaps.
+
+## 26. Phase 2C offline PNACH patches for new ports (G5, 2026-12-07)
+
+Run `python -I tools/pnach.py crc <disc-or-elf>` for the eight-digit PCSX2 ELF CRC. ISO, BIN, CUE, CSO and CHD
+use the BOOT2 program named in SYSTEM.CNF. `sections patch.pnach <disc-or-elf> --json` reports section metadata,
+supported lines, skipped codes, write destinations and filename CRC mismatches.
+
+```text
+python -I tools/new_port.py --disc disc.chd --out ../port --pnach local.pnach --pnach-section "Option"
+python -I tools/pnach.py apply boot.elf patched.elf --runtime-list writes.txt --section "Option" local.pnach
+python -I tools/pnach.py export-cheats local.pnach --elf boot.elf --out cheats.ini
+```
+
+Top-level lines always apply. Repeat the file and section options to combine local selections. The patcher writes
+file-backed loads, materialises executable BSS and creates executable loads for code outside the original loads.
+It resolves 16-bit E-code tests on constants set by the patch. A supported two-word conditional produces a base
+word and a sibling `toggles.txt` when a runtime list is requested. Applying the alternate word requires a runtime
+consumer. Other unresolved conditions are skipped with a warning.
+
+`new_port.py` saves `game/<elf>.orig` and feeds the patched ELF to the analyzer and recompiler. `port.json` records
+the original CRC, both SHA-1 hashes, local patch paths, selected sections and write counts. The BSS and cave counts
+refer to segments. Data writes, including non-executable BSS, automatically produce `cheats.ini`. Use
+`--pnach-cheats` to include all selected writes. Build with `-DPS2X_ENABLE_CHEAT_MENU=ON` and enable the desired
+checkboxes in F2. Doublewords become two little-endian u32 writes. Large checkboxes split at the runtime's
+64-write limit and the 512-entry limit includes headings. See [the F2 menu format](docs/CHEATS.md).
+
+Standalone `export-cheats` includes all named sections unless filtered with `--section`. Supplying `--elf` selects
+RAM/data writes and reports code that needs `apply`. Omit `--elf` or pass `--all` for all usable writes.
+Only `fetch <disc-or-elf> [--out DIR] [--json]` accesses HTTP. Its default directory is `./pnach_patches` when
+running outside the checkout. `PS2_PNACH_REPO` selects a mirror and `PS2_PNACH_TREE_URL` can supply its tree.
+Exit codes are 0 for success, 1 for a missing patch and 2 for an input or network error.
+
+## 27. Phase 3A VU0 microprogram backends (Y1, 2026-12-07)
+
+VCALLMS and VCALLMSR use microVU0 by default when the runner selects either PCSX2 VU1 backend. With builtin VU1,
+VU0 defaults to builtin. Set `PS2_VU0_BACKEND` to `microvu`, `interp` (PCSX2), or `builtin` (PS2Recomp) to
+select VU0 independently. The installer reads the environment on each call and reports an invalid selection on
+stderr. `PS2_VU0_CLAMP` and `PS2_VU1_CLAMP` each accept 0 through 3 and independently default to 1.
+
+Both kzvu VU0 engines run synchronous VCALLMS through M-bit pauses, the E-bit delay slot or an enabled FBRST D/T
+stop, with a cycle budget of 2²⁴. The EE context supplies the COP2 registers and VIF0 ITOP on every call. R is
+broadcast back to all four lanes for the scheduler. Selecting kzvu for both units connects VU0's register window
+to the live VU1 registers. VIF0 MPG continues across FIFO/DMA fragments and wraps at 4 KiB. MPG and EE code stores
+invalidate compiled VU0 code on the next call.
+
+Attaching or detaching external VU buffers preserves their contents. `dodKzvuUninstall` returns both units to
+runtime-owned memory and builtin execution. The VU1 microcode memo selects its AES hash with CPUID leaf 1 ECX
+bit 25 and uses a 128-bit integer hash on SSE4.1 CPUs without AES-NI. microVU selects AVX only when the CPU and OS
+support it. The hardware behavior follows the pinned PCSX2 VU and VIF sources at revision `646df006a4`.
+
+## 28. Phase 3B SIO2 memory cards and two controllers (Y2, 2026-12-07)
+
+Set `PS2_SIO2_MC0` or `PS2_SIO2_MC1` to a card image path to attach it to the corresponding slot. Both slots
+start empty by default. The HLE memory card service continues to use its existing folders. The SIO2 device
+accepts an 8 MiB image with 16 spare bytes per 512-byte page (8,650,752 bytes on disk). A missing image starts
+erased and is created on the first save. The independent read-only `ps2x::iop::mcfs::Card` reader also accepts
+formatted images with the spare bytes removed and checks FAT and directory bounds while looking up files.
+
+Each mounted image holds an exclusive sibling lock. Writes publish atomically after 50 quiet VBlanks, at IOP
+reset, or at shutdown. Recovery preserves a damaged original beside the card and restores the newest verified
+backup when available. An exact-size damaged image can still expose intact pages. Other unusable images fall
+back to `<stem>.fresh.ps2`. A busy image or unusable fallback leaves the slot empty. The crash-save API writes
+`<stem>.crash.ps2`. Scheduled backups retain the ten newest distinct pre-write images in `<stem>.backups/`,
+with a default interval of 900 seconds. Set `PS2_MC_BACKUP_INTERVAL_SEC` to change the interval or
+`PS2_MC_BACKUP=0` to disable scheduled copies. A write with invalid ECC or geometry forces protection of the
+previous valid image even when scheduled backups are off.
+
+The first controller retains keyboard fallback. A second attached SDL or raylib gamepad supplies its own buttons,
+sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutral second pad for headless tests.
+`PS2_PAD_LOG=1` traces pad commands and mode or button changes by port.
+
+## 29. Phase 4A SIF completeness, CDVD/CDVDFSV/ROMVER/ROMDIR, and VU MAX/MIN (Y3, 2026-12-07)
+
+- **SIF completeness & Scratchpad safety**: `PS2IopHostAdapter::guestRange` and `SifCallRpc` now accept valid EE
+  Scratchpad spans (`[0x70000000, 0x70004000)` and its `0xF0000000` alias) while strictly rejecting cross-boundary
+  spans past 16 KiB. IOP `sifcmd` ordinal 16 (`sceSifCallRpc`) invokes registered EE RPC servers via
+  `IopHost::callEeRpcServer` (executing synchronously on the EE thread or marshalling safely through the posted-work
+  queue with shutdown-safe wakeup in threaded IOP mode), copies replies back into IOP RAM, and schedules `endFunc(endParam)`
+  completions. `sceSifBindRpc` clears stale `buff`/`cbuff`/`server` pointers when unbound, and EE `SifCallRpc` tracks
+  per-client NOWAIT tokens and active depth so overlapping calls cannot prematurely clear each other.
+- **CDVD / CDVDFSV / ROMVER / IOPRP ROMDIR**: Added `ps2x::iop::formatPs2ClockJst` (UTC+9 full date rollover across
+  day, month, leap-year, and year boundaries) shared across EE `sceCdReadClock`, IOP `cdvdman` ordinals 24/51, and
+  `CDVDFSV`. Implemented IOP `cdvdman` stream (`56..61`), `sceCdTrayReq`, `sceCdStop`, `sceCdRI`, `sceCdRM`,
+  `sceCdPause`, `sceCdBreak`, `sceCdGetReadPos`, `sceCdPowerOff`, `sceCdPOffCallback`, and missing `sceCdSC` controls,
+  plus EE `sceCdRM` / `sceCdRI`. Added optional HLE `CDVDFSV` service (`0x80000592..59C`, active only when `CDVDFSV`
+  is loaded without overriding guest-loaded IRXs) with chunked RAM-bounded sector reads, DVD9 layer search, and
+  `(banks - 1) * (buf / banks)` `sceCdStStat`. `PS2RomDevice` derives the base `rom0:ROMVER` region byte from standard
+  Sony boot prefixes (falling back to `SYSTEM.CNF` `BOOT2` when the ELF name has no prefix) before explicit profiles
+  override it. Added the `ps2x::iop::romdir` diagnostic parser to summarize `IOPRP` reboot images on `sceSifRebootIop`
+  / `sceSifResetIop`.
+- **VU1 interpreter `MAX` / `MINI` sign-magnitude bits**: All six `VU1Interpreter` `MAX`/`MINI` opcodes (`MAXbc`,
+  `MINIbc`, `MAXi`, `MINIi`, `MAX`, `MINI`) now compare raw unnormalized sign-magnitude integer bits, matching hardware
+  and `ps2_vu_max_ps`/`ps2_vu_min_ps` on exponent-255 values, denormals, signed zeros, and negative pairs.
+
+## 30. Phase 4B Missing-PC Capture, Headless Explore Helper, and Multi-ELF `LoadExecPS2` / `ExecPS2` (Y4, 2026-12-07)
+
+- **Deduplicated `PS2_MISSES_FILE` / `--misses` capture**: `PS2Runtime` now reads `PS2_MISSES_FILE` once at construction
+  (zero hot-path `getenv` or I/O overhead when unset) and exposes `setMissesFile`, `missesFile`, and `flushMissesFile`.
+  `examples/generic_runner` adds `--misses <path>` and the `misses` `game.ini` key. When a missing recompiled target PC
+  is hit, the runtime appends a first-seen line (`0x<pc> caller=0x<ra> source=0x<src> module=<overlay|-> hits=1`) immediately
+  so timed-out or crashed exploration runs keep every discovered PC, deduplicates up to 16,384 unique `(module, pc)`
+  entries, and writes a sorted summary with final hit counts on flush/shutdown.
+- **Neutral `PS2_RAM_DUMP*` aliases & offline `tools/explore_capture.py`**: `PS2_RAM_DUMP`, `PS2_RAM_DUMP_CALL`, and
+  `PS2_RAM_DUMP_RANGE` are accepted alongside legacy `DOD_RAM_DUMP*` env names. Added stdlib-only `tools/explore_capture.py`
+  with `run` (timeout-bounded runner launch with `PS2_MISSES_FILE`, optional `PS2_PAD_BOOT_SEQUENCE`, and RAM capture),
+  `merge-misses` (multi-run aggregation into text, JSON, or TOML `entry_points = [...]`), and `inspect-ram` (SHA-256,
+  non-zero signature slice selection, optional MIPS `addiu $sp` prologue scan, and `[overlay]` TOML skeleton output).
+- **Multi-ELF `LoadExecPS2` (`0x06`) and `ExecPS2` (`0x07`)**: Implemented `PS2Runtime::execPs2Elf`, `PS2Runtime::execPs2Entry`,
+  and `EeScheduler::resetForExec` (preserving monotonic `eeCycle`/`vsyncTick`, clearing stale threads/sync objects/handlers,
+  and guarding `catch (const EeDispatcherTransfer &)` with an exec-generation counter so VU0 save never touches destroyed
+  thread state). `LoadExecPS2` reads the target ELF from the shared disc image or VFS, validates ELF32 MIPS headers and
+  all `PT_LOAD` bounds before modifying EE RAM, rejects `rom0:` targets without clobbering RAM, clears user RAM
+  `[0x00080000, PS2_RAM_SIZE)`, loads segments and zeros `.bss`, resets the guest heap, marshals `argc`/`argv` into kernel
+  space `0x00002000..0x00004000`, preserves registered `ps2_overlays` so recompiled secondary ELFs dispatch seamlessly, and
+  transfers control to the new entry point. Both syscalls are wired in `Dispatcher.cpp` and `PS2_SYSCALL_LIST`.
+
+## 31. Phase 4C CI Wiring and Offline-First `ps2autotests` Harness (Y5, 2026-12-07)
+
+- **Offline-first `tools/run_ps2autotests.py` harness**: Added a stdlib-only, game-neutral test runner for the
+  `unknownbrackets/ps2autotests` suite (ISC, pinned commit `97469ffbed8631277b94e28d01dabd702aa97ef3`). Supports local
+  discovery (both upstream `tests/**/*.elf` and flat `<name>/TEST.ELF` layouts), explicit opt-in `--fetch` (zero
+  network activity unless requested), configurable `--runner` / `--runner-arg` / `--runner-cmd` templates, `-- TEST BEGIN`
+  to `-- TEST END` extraction that filters Fixer runtime diagnostic lines, unified diffs against `.expected`, `PASS` /
+  `DIFF` / `HANG` / `FAIL` classification, `--known-diff`, `--reclassify`, `--summary` (`summary.md` + per-test
+  `result.json` + `test.diff`), and `--no-fail`. Verified offline in `tests/test_ps2autotests.py`.
+- **CI expansion (`.github/workflows/neutral-base.yml`)**: Preserved `headless`, `windows-gs`, and `windows-boundaries`,
+  added Windows offline Python tooling & upstream patch parity verification (`test_upstream_patch`, `test_disc_tools`,
+  `test_pnach`, `test_explore_capture`, `test_ps2autotests`, `test_build_test_gate`, `test_new_port`) inside
+  `windows-boundaries`, and added a dedicated `windows-iop` job that configures, builds, and runs all 9 standalone
+  `ps2xIOP` CTest suites without external downloads. Added `PUBLIC /utf-8` on MSVC in `ps2xIOP/CMakeLists.txt` (patch #23)
+  so standalone IOP builds handle Unicode filename fixtures identically across all Windows locales.

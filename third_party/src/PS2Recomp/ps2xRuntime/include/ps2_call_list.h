@@ -135,7 +135,9 @@
     X(GetThreadTLS)            \
     X(Copy)                    \
     X(GetEntryAddress)         \
-    X(RegisterExitHandler)
+    X(RegisterExitHandler)     \
+    X(LoadExecPS2)             \
+    X(ExecPS2)
 
 // Stubs
 #define PS2_STUB_LIST(X)                      \
@@ -307,6 +309,8 @@
     X(sceCdReadClock)                         \
     X(sceCdReadIOPm)                          \
     X(sceCdSearchFile)                        \
+    X(sceCdLayerSearchFile)                   \
+    X(sceCdReadDvdDualInfo)                   \
     X(sceCdSeek)                              \
     X(sceCdStInit)                            \
     X(sceCdStPause)                           \

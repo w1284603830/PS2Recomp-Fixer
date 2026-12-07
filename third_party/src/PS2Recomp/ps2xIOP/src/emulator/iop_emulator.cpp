@@ -237,8 +237,9 @@ namespace ps2x::iop::detail
                 if (channel == 11u || channel == 12u)
                 {
                     const DmacRequest &request = dmacRequests[channel];
-                    const uint32_t blockBytes = request.blockWords * 4u;
-                    const uint32_t total = std::min<uint32_t>(blockBytes * request.blocks, 0x10000u);
+                    // Bound the allocation and multiplication independently of guest BCR values.
+                    const uint32_t blockBytes = std::min(request.blockWords, 0x4000u) * 4u;
+                    const size_t total = static_cast<size_t>(std::min<uint64_t>(uint64_t{blockBytes} * request.blocks, 0x10000u));
                     std::vector<uint8_t> buffer(total);
                     if (channel == 11u)
                     {
@@ -247,7 +248,7 @@ namespace ps2x::iop::detail
                     }
                     else
                     {
-                        memory.sio2().dmaOut(buffer.data(), buffer.size());
+                        memory.sio2().dmaOut(buffer.data(), buffer.size(), blockBytes);
                         (void)memory.writeRam(request.address, buffer.data(), buffer.size());
                     }
                 }
@@ -444,9 +445,14 @@ namespace ps2x::iop::detail
                 // [DoD] sceSifRpcLoop serves requests on the calling thread (see IopRpcBridge::serviceRpcLoop).
                 if (call.ordinal == 22u && rpc.serviceRpcLoop(cpu, kernel.currentThreadId()))
                     return ImportDisposition::JumpToGuest;
-                return rpc.dispatchSifCmdImport(call.ordinal, cpu, totalCycles)
-                           ? ImportDisposition::Handled
-                           : ImportDisposition::Missing;
+                if (!rpc.dispatchSifCmdImport(call.ordinal, cpu, totalCycles))
+                    return ImportDisposition::Missing;
+                if (const auto callback = rpc.takeCompletionCallback())
+                {
+                    pendingGuestCallbacks.emplace(totalCycles,
+                        ScheduledGuestCallback{callback->function, callback->gp, callback->argument});
+                }
+                return ImportDisposition::Handled;
             }
             if (iequals(call.library, "intrman") && call.ordinal == 23u) // QueryIntrContext
             {
@@ -1347,6 +1353,8 @@ namespace ps2x::iop::detail
     }
 
     IopEmulator::~IopEmulator() = default;
+
+    IopSio2 &IopEmulator::sio2() noexcept { return m_impl->memory.sio2(); }
 
     void IopEmulator::reset()
     {

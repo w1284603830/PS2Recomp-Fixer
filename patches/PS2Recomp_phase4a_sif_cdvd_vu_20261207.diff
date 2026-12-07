@@ -1,0 +1,3029 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index b3d58b4..3668c85 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -26,0 +27 @@ add_library(ps2_iop STATIC
++    src/emulator/services/ps2_romdir.cpp
+@@ -37,0 +39 @@ add_library(ps2_iop STATIC
++    src/modules/cdvdfsv.cpp
+@@ -97,0 +100,5 @@ if(PS2X_IOP_BUILD_TESTS)
++
++    add_executable(ps2_iop_sif_cdvd_romdir_tests tests/iop_sif_cdvd_romdir_tests.cpp)
++    target_link_libraries(ps2_iop_sif_cdvd_romdir_tests PRIVATE ps2_iop)
++    target_include_directories(ps2_iop_sif_cdvd_romdir_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
++    add_test(NAME ps2_iop_sif_cdvd_romdir_tests COMMAND ps2_iop_sif_cdvd_romdir_tests)
+diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+index d72d449..e50e46a 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h
+@@ -151,0 +152,20 @@ namespace ps2x::iop
++        // IOP client -> EE server RPC call (sceSifCallRpc, sifcmd ordinal 16).
++        // Default keeps hosts that do not emulate EE-side RPC servers source-compatible.
++        virtual bool callEeRpcServer(uint32_t serverAddr,
++                                     uint32_t rpcNum,
++                                     const void *sendData,
++                                     size_t sendSize,
++                                     void *recvData,
++                                     size_t recvSize,
++                                     size_t &replySize)
++        {
++            (void)serverAddr;
++            (void)rpcNum;
++            (void)sendData;
++            (void)sendSize;
++            (void)recvData;
++            (void)recvSize;
++            replySize = 0u;
++            return false;
++        }
++
+diff --git a/ps2xIOP/include/ps2x/iop/ps2_cdvd.h b/ps2xIOP/include/ps2x/iop/ps2_cdvd.h
+new file mode 100644
+index 0000000..6833674
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/iop/ps2_cdvd.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++namespace ps2x::iop
++{
++    // Retail drive identity replies, shared by the EE and IOP cdvd libraries.
++    inline constexpr char kCdModel[16] = "SCPH-39001";
++    inline constexpr std::array<uint8_t, 8> kCdConsoleId{};
++
++    bool formatPs2ClockJst(int64_t unixSeconds, uint8_t out8[8]);
++}
+diff --git a/ps2xIOP/include/ps2x/iop/ps2_romdir.h b/ps2xIOP/include/ps2x/iop/ps2_romdir.h
+new file mode 100644
+index 0000000..ba0f5c1
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/iop/ps2_romdir.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++// Diagnostic parser for PS2 IOP reboot images (IOPRP*.IMG / DNAS*.IMG):
++// inspects the ROMDIR file table and optional IOPBTCONF boot list without
++// executing any module inside the image.
++// Ported from exoteric33/ps2-native-recomp (MIT); ROMDIR format follows ps2sdk romimg (AFL-2.0).
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace ps2x::iop::romdir
++{
++    struct File
++    {
++        std::string name;
++        uint32_t offset = 0u;
++        uint32_t size = 0u;
++        bool module = false; // payload begins with "\x7fELF" (IRX module)
++    };
++
++    struct Image
++    {
++        bool ok = false;                // valid ROMDIR located and all file spans lie inside the image
++        std::string problem;            // concise diagnostic when !ok
++        std::vector<File> files;        // in ROMDIR order (including RESET, ROMDIR, EXTINFO)
++        bool hasBootList = false;       // true when IOPBTCONF is present
++        std::vector<std::string> boot;  // module names in boot order (directives/comments excluded)
++    };
++
++    [[nodiscard]] Image parse(const uint8_t *data, size_t size);
++
++    // True when a ROM module name corresponds to a Sony IOP system module
++    // provided natively by the runtime/IOP kernel.
++    [[nodiscard]] bool stoodIn(std::string_view name);
++
++    // Multi-line summary (each line prefixed with "[sif] " and ending with '\n')
++    // listing modules, sizes, native stand-in status, and IOPBTCONF entries.
++    [[nodiscard]] std::string describe(const Image &image, std::string_view path);
++}
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index e28a07a..424c884 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -6,0 +7 @@
++#include "ps2x/iop/ps2_cdvd.h"
+@@ -14,0 +16 @@
++#include <ctime>
+@@ -22,0 +25,26 @@
++namespace ps2x::iop
++{
++    bool formatPs2ClockJst(int64_t unixSeconds, uint8_t out8[8])
++    {
++        constexpr int64_t offset = 9 * 3600;
++        if (!out8 || unixSeconds > std::numeric_limits<int64_t>::max() - offset)
++            return false;
++        const int64_t jst = unixSeconds + offset;
++        if (!std::in_range<std::time_t>(jst))
++            return false;
++        const auto seconds = static_cast<std::time_t>(jst);
++        std::tm tm{};
++#ifdef _WIN32
++        if (gmtime_s(&tm, &seconds) != 0)
++#else
++        if (!gmtime_r(&seconds, &tm))
++#endif
++            return false;
++        const auto bcd = [](int n) { return static_cast<uint8_t>((n / 10) * 16 + n % 10); };
++        const uint8_t clock[] = {0, bcd(tm.tm_sec), bcd(tm.tm_min), bcd(tm.tm_hour),
++                                 0, bcd(tm.tm_mday), bcd(tm.tm_mon + 1), bcd((tm.tm_year % 100 + 100) % 100)};
++        std::memcpy(out8, clock, sizeof(clock));
++        return true;
++    }
++}
++
+@@ -192,0 +221,2 @@ namespace ps2x::iop::detail
++            stream = {};
++            spinControl = eeCall = 0;
+@@ -211,0 +242 @@ namespace ps2x::iop::detail
++            stream = {};
+@@ -298,0 +330,33 @@ namespace ps2x::iop::detail
++            case 14: // sceCdTrayReq
++                cpu.gpr[2] = !a1 || writeWord(a1, 0u);
++                return true;
++            case 15: // sceCdStop
++            case 38: // sceCdPause
++            case 39: // sceCdBreak
++            case 74: // sceCdPowerOff
++                cpu.gpr[2] = 1u;
++                return true;
++            case 44: // sceCdGetReadPos: synchronous reads have already completed.
++            case 78: // sceCdPOffCallback: no power-off event source.
++                cpu.gpr[2] = 0u;
++                return true;
++            case 22: // sceCdRI
++            case 64: // sceCdRM
++            {
++                const bool model = ordinal == 64;
++                const void *data = model ? static_cast<const void *>(kCdModel) : kCdConsoleId.data();
++                const size_t size = model ? sizeof(kCdModel) : kCdConsoleId.size();
++                cpu.gpr[2] = a0 && memory.ownsRamRange(a0, size) &&
++                             (!a1 || memory.ownsRamRange(a1, 4)) &&
++                             memory.writeRam(a0, data, size) && (!a1 || writeWord(a1, 0));
++                return true;
++            }
++            case 24: // sceCdReadClock
++            case 51: // sceCdRC
++            {
++                uint8_t clock[8];
++                cpu.gpr[2] = a0 && memory.ownsRamRange(a0, sizeof(clock)) &&
++                             formatPs2ClockJst(std::time(nullptr), clock) && memory.writeRam(a0, clock, sizeof(clock));
++                return true;
++            }
++
+@@ -315,0 +380,20 @@ namespace ps2x::iop::detail
++                case -3: // busy
++                case -4: // disc key
++                    cpu.gpr[2] = 0;
++                    return true;
++                case -8: // spindle control
++                    if (a1 && memory.ownsRamRange(a1, 4)) spinControl = memory.read32(a1);
++                    cpu.gpr[2] = 1;
++                    return true;
++                case -10: // current EE N-command
++                    if (a1 && memory.ownsRamRange(a1, 4)) eeCall = memory.read32(a1);
++                    cpu.gpr[2] = a1 ? eeCall : 0;
++                    return true;
++                case -12: // media mode
++                case -13: // boot mode
++                    cpu.gpr[2] = 1;
++                    return true;
++                case -26: // power-off callback argument
++                    if (a1) writeWord(a1, 0);
++                    cpu.gpr[2] = 0;
++                    return true;
+@@ -359,0 +444,35 @@ namespace ps2x::iop::detail
++            case 56: // sceCdStInit
++                stream = {a0, 0, false};
++                cpu.gpr[2] = 1;
++                return true;
++            case 57: // sceCdStRead(sectors, destination, mode, error)
++            {
++                const uint32_t count = std::min(a0, IopMemory::RamSize / kSectorSize);
++                const uint32_t error = cpu.gpr[7];
++                cpu.gpr[2] = 0;
++                if (error && !memory.ownsRamRange(error, 4))
++                    return true;
++                const bool ok = stream.active && a1 && count && count <= UINT32_MAX - stream.position &&
++                                readSectors(stream.position, count, a1);
++                if (ok)
++                {
++                    stream.position += count;
++                    cpu.gpr[2] = count;
++                }
++                if (error) writeWord(error, ok || !stream.active || !count ? 0u : kCdvdErrorRead);
++                return true;
++            }
++            case 58: // sceCdStSeek
++            case 59: // sceCdStStart
++                stream.position = a0;
++                if (ordinal == 59) stream.active = true;
++                cpu.gpr[2] = 1;
++                return true;
++            case 60: // sceCdStStat
++                cpu.gpr[2] = stream.active ? stream.capacity : 0u;
++                return true;
++            case 61: // sceCdStStop
++                stream.active = false;
++                cpu.gpr[2] = 1;
++                return true;
++
+@@ -390,0 +510,5 @@ namespace ps2x::iop::detail
++        bool writeWord(uint32_t address, uint32_t value)
++        {
++            return memory.ownsRamRange(address, sizeof(value)) && memory.writeRam(address, &value, sizeof(value));
++        }
++
+@@ -809,0 +934,7 @@ namespace ps2x::iop::detail
++        struct Stream
++        {
++            uint32_t capacity = 0;
++            uint32_t position = 0;
++            bool active = false;
++        } stream;
++        uint32_t spinControl = 0, eeCall = 0;
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 6b69311..33705eb 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -448,3 +448,8 @@ namespace ps2x::iop::detail
+-                return rpc.dispatchSifCmdImport(call.ordinal, cpu, totalCycles)
+-                           ? ImportDisposition::Handled
+-                           : ImportDisposition::Missing;
++                if (!rpc.dispatchSifCmdImport(call.ordinal, cpu, totalCycles))
++                    return ImportDisposition::Missing;
++                if (const auto callback = rpc.takeCompletionCallback())
++                {
++                    pendingGuestCallbacks.emplace(totalCycles,
++                        ScheduledGuestCallback{callback->function, callback->gp, callback->argument});
++                }
++                return ImportDisposition::Handled;
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index 35a9e60..84160af 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -31,0 +32 @@ namespace ps2x::iop::detail
++        m_pendingCallback.reset();
+@@ -187,0 +189,5 @@ namespace ps2x::iop::detail
++            if (client == 0u || !m_memory.ownsRamRange(client, kClientSize))
++            {
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
+@@ -189 +195 @@ namespace ps2x::iop::detail
+-            if (client != 0u && m_memory.ownsRamRange(client, kClientSize))
++            if (m_host.lookupEeRpcServer(sid, server, buff, cbuff))
+@@ -191 +197,3 @@ namespace ps2x::iop::detail
+-                if (m_host.lookupEeRpcServer(sid, server, buff, cbuff))
++                m_memory.write32(client + 0x14u, buff);
++                m_memory.write32(client + 0x18u, cbuff);
++                if (m_boundEeSids.insert(sid).second)
+@@ -193,8 +201,3 @@ namespace ps2x::iop::detail
+-                    m_memory.write32(client + 0x14u, buff);
+-                    m_memory.write32(client + 0x18u, cbuff);
+-                    if (m_boundEeSids.insert(sid).second)
+-                    {
+-                        char line[96];
+-                        std::snprintf(line, sizeof(line), "[IOP] sceSifBindRpc sid=0x%08X -> EE server 0x%08X buff=0x%08X", sid, server, buff);
+-                        m_host.log(LogLevel::Info, line);
+-                    }
++                    char line[96];
++                    std::snprintf(line, sizeof(line), "[IOP] sceSifBindRpc sid=0x%08X -> EE server 0x%08X buff=0x%08X", sid, server, buff);
++                    m_host.log(LogLevel::Info, line);
+@@ -202 +204,0 @@ namespace ps2x::iop::detail
+-                m_memory.write32(client + 0x24u, server);
+@@ -203,0 +206,6 @@ namespace ps2x::iop::detail
++            else
++            {
++                m_memory.write32(client + 0x14u, 0u);
++                m_memory.write32(client + 0x18u, 0u);
++            }
++            m_memory.write32(client + 0x24u, server);
+@@ -208,2 +216,11 @@ namespace ps2x::iop::detail
+-        case 16: // sceSifCallRpc (IOP client -> EE server): not emulated yet
+-            if (!m_warnedCallRpc)
++        case 16: // sceSifCallRpc(client, rpcNum, mode, send, ssize, recv, rsize, endFunc, endParam)
++        {
++            constexpr uint32_t kClientSize = 0x28u;
++            constexpr uint64_t kReplyCycles = 0x4000u;
++            const uint32_t client = cpu.gpr[4];
++            const uint32_t rpcNum = cpu.gpr[5];
++            const uint32_t mode = cpu.gpr[6];
++            const uint32_t sendAddr = cpu.gpr[7];
++            const uint32_t sp = cpu.gpr[29];
++            if (client == 0u || !m_memory.ownsRamRange(client, kClientSize) ||
++                !m_memory.ownsRamRange(sp + 16u, 20u))
+@@ -211,2 +228,2 @@ namespace ps2x::iop::detail
+-                m_warnedCallRpc = true;
+-                m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to an EE server is not emulated");
++                setV0(static_cast<uint32_t>(-1));
++                return true;
+@@ -214 +231,81 @@ namespace ps2x::iop::detail
+-            setV0(0);
++            const uint32_t server = m_memory.read32(client + 0x24u);
++            if (server == 0u)
++            {
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
++            const int32_t signedSendSize = static_cast<int32_t>(m_memory.read32(sp + 16u));
++            const uint32_t recvAddr = m_memory.read32(sp + 20u);
++            const int32_t signedRecvSize = static_cast<int32_t>(m_memory.read32(sp + 24u));
++            const uint32_t endFunc = m_memory.read32(sp + 28u);
++            const uint32_t endParam = m_memory.read32(sp + 32u);
++            if (signedSendSize < 0 || signedRecvSize < 0 ||
++                static_cast<uint32_t>(signedSendSize) > IopMemory::RamSize ||
++                static_cast<uint32_t>(signedRecvSize) > IopMemory::RamSize)
++            {
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
++            const uint32_t sendSize = static_cast<uint32_t>(signedSendSize);
++            const uint32_t recvSize = static_cast<uint32_t>(signedRecvSize);
++            std::vector<uint8_t> sendBytes;
++            if (sendSize != 0u)
++            {
++                if (sendAddr == 0u || !m_memory.ownsRamRange(sendAddr, sendSize))
++                {
++                    setV0(static_cast<uint32_t>(-1));
++                    return true;
++                }
++                sendBytes.resize(sendSize);
++                if (!m_memory.readRam(sendAddr, sendBytes.data(), sendBytes.size()))
++                {
++                    setV0(static_cast<uint32_t>(-1));
++                    return true;
++                }
++            }
++            std::vector<uint8_t> recvBytes;
++            if (recvSize != 0u)
++            {
++                if (recvAddr == 0u || !m_memory.ownsRamRange(recvAddr, recvSize))
++                {
++                    setV0(static_cast<uint32_t>(-1));
++                    return true;
++                }
++                recvBytes.resize(recvSize, 0u);
++            }
++            size_t replySize = 0u;
++            const bool called = m_host.callEeRpcServer(server,
++                                                       rpcNum,
++                                                       sendBytes.empty() ? nullptr : sendBytes.data(),
++                                                       sendBytes.size(),
++                                                       recvBytes.empty() ? nullptr : recvBytes.data(),
++                                                       recvBytes.size(),
++                                                       replySize);
++            if (!called)
++            {
++                if (!m_warnedCallRpc)
++                {
++                    m_warnedCallRpc = true;
++                    m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to EE server failed or was unhandled");
++                }
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
++            if (recvSize != 0u)
++            {
++                const size_t copySize = std::min(replySize, recvBytes.size());
++                if (copySize != 0u && !m_memory.writeRam(recvAddr, recvBytes.data(), copySize))
++                {
++                    setV0(static_cast<uint32_t>(-1));
++                    return true;
++                }
++            }
++            if (endFunc != 0u)
++            {
++                m_pendingCallback = CompletionCallback{endFunc, cpu.gpr[28], endParam};
++            }
++            if ((mode & 1u) == 0u)
++            {
++                m_kernel.delayCurrentUntil(currentCycle + kReplyCycles, cpu);
++            }
++            setV0(0u);
+@@ -215,0 +313 @@ namespace ps2x::iop::detail
++        }
+@@ -355,0 +454,7 @@ namespace ps2x::iop::detail
++    std::optional<IopRpcBridge::CompletionCallback> IopRpcBridge::takeCompletionCallback() noexcept
++    {
++        std::optional<CompletionCallback> pending = m_pendingCallback;
++        m_pendingCallback.reset();
++        return pending;
++    }
++
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.h b/ps2xIOP/src/emulator/services/iop_rpc.h
+index bd34772..78dc319 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -7,0 +8 @@
++#include <optional>
+@@ -50,0 +52,7 @@ namespace ps2x::iop::detail
++        struct CompletionCallback
++        {
++            uint32_t function = 0u;
++            uint32_t gp = 0u;
++            uint32_t argument = 0u;
++        };
++
+@@ -53,0 +62 @@ namespace ps2x::iop::detail
++        [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+@@ -109,0 +119 @@ namespace ps2x::iop::detail
++        std::optional<CompletionCallback> m_pendingCallback;
+diff --git a/ps2xIOP/src/emulator/services/ps2_romdir.cpp b/ps2xIOP/src/emulator/services/ps2_romdir.cpp
+new file mode 100644
+index 0000000..faa4956
+--- /dev/null
++++ b/ps2xIOP/src/emulator/services/ps2_romdir.cpp
+@@ -0,0 +1,250 @@
++#include "ps2x/iop/ps2_romdir.h"
++
++#include <algorithm>
++#include <cstring>
++#include <iterator>
++
++namespace ps2x::iop::romdir
++{
++    namespace
++    {
++        constexpr size_t kEntrySize = 16u;    // 10-byte name, u16 extinfo size, u32 file size
++        constexpr size_t kMaxFiles = 1024u;   // real IOPRP images hold ~20 entries
++
++        uint32_t readU32Le(const uint8_t *p)
++        {
++            return static_cast<uint32_t>(p[0]) |
++                   (static_cast<uint32_t>(p[1]) << 8u) |
++                   (static_cast<uint32_t>(p[2]) << 16u) |
++                   (static_cast<uint32_t>(p[3]) << 24u);
++        }
++
++        bool nameEquals(const uint8_t *entry, const char *name)
++        {
++            const size_t length = std::strlen(name);
++            if (length > 10u || std::memcmp(entry, name, length) != 0)
++                return false;
++            for (size_t i = length; i < 10u; ++i)
++            {
++                if (entry[i] != 0u)
++                    return false;
++            }
++            return true;
++        }
++    }
++
++    Image parse(const uint8_t *data, size_t size)
++    {
++        Image out;
++        if (!data || size < 2u * kEntrySize)
++        {
++            out.problem = "too short for a ROM directory (" + std::to_string(size) + " bytes)";
++            return out;
++        }
++
++        size_t dir = 0u;
++        while (dir + 2u * kEntrySize <= size &&
++               !(nameEquals(data + dir, "RESET") && nameEquals(data + dir + kEntrySize, "ROMDIR")))
++        {
++            dir += kEntrySize;
++        }
++        if (dir + 2u * kEntrySize > size)
++        {
++            out.problem = "no ROM directory in it (no RESET and ROMDIR entries)";
++            return out;
++        }
++
++        uint64_t at = 0u;
++        for (size_t pos = dir;; pos += kEntrySize)
++        {
++            if (pos + kEntrySize > size)
++            {
++                out.problem = "the directory runs to the end of the file without an end mark";
++                return out;
++            }
++            if (data[pos] == 0u)
++                break;
++            if (out.files.size() == kMaxFiles)
++            {
++                out.problem = "more than " + std::to_string(kMaxFiles) + " files in the directory";
++                return out;
++            }
++
++            File f;
++            for (size_t i = 0u; i < 10u && data[pos + i] != 0u; ++i)
++            {
++                const unsigned char ch = data[pos + i];
++                if (ch < 0x21u || ch > 0x7Eu)
++                {
++                    out.problem = "an unreadable file name in the directory";
++                    return out;
++                }
++                f.name.push_back(static_cast<char>(ch));
++            }
++
++            f.size = readU32Le(data + pos + 12u);
++            if (at > size || static_cast<uint64_t>(f.size) > static_cast<uint64_t>(size) - at)
++            {
++                out.problem = f.name + " runs past the end of the file (" + std::to_string(size) + " bytes; a cut-short copy?)";
++                return out;
++            }
++            f.offset = static_cast<uint32_t>(at);
++            f.module = f.size >= 4u && std::memcmp(data + f.offset, "\x7f" "ELF", 4u) == 0;
++
++            const uint64_t alignedSize = (static_cast<uint64_t>(f.size) + 15ull) & ~15ull;
++            if (alignedSize > static_cast<uint64_t>(size) - at && f.size != 0u)
++            {
++                // Final file may end unpadded at EOF if no subsequent entry uses data past it;
++                // clamp cursor advancement safely without overflow.
++                at = static_cast<uint64_t>(size);
++            }
++            else
++            {
++                at += alignedSize;
++            }
++            out.files.push_back(std::move(f));
++        }
++
++        const auto romdirIt = std::find_if(out.files.begin(), out.files.end(),
++                                           [](const File &f) { return f.name == "ROMDIR"; });
++        if (romdirIt == out.files.end() || romdirIt->offset != dir)
++        {
++            out.problem = "its ROMDIR entry does not point at the directory";
++            return out;
++        }
++
++        out.ok = true;
++        for (const File &f : out.files)
++        {
++            if (f.name != "IOPBTCONF")
++                continue;
++            out.hasBootList = true;
++            std::string line;
++            const auto commitLine = [&]()
++            {
++                const size_t first = line.find_first_not_of(" \t\r");
++                const size_t last = line.find_last_not_of(" \t\r");
++                if (first != std::string::npos)
++                {
++                    const std::string entry = line.substr(first, last - first + 1u);
++                    if (!entry.empty() && entry[0] != '@' && entry[0] != '!' && entry[0] != '#')
++                        out.boot.push_back(entry);
++                }
++                line.clear();
++            };
++            for (uint32_t i = 0u; i < f.size && data[f.offset + i] != 0u; ++i)
++            {
++                const unsigned char ch = data[f.offset + i];
++                if (ch == '\n')
++                    commitLine();
++                else if (ch >= 0x20u && ch < 0x7Fu)
++                    line.push_back(static_cast<char>(ch));
++                else if (ch == '\t' || ch == '\r')
++                    line.push_back(' ');
++            }
++            commitLine();
++            break;
++        }
++        return out;
++    }
++
++    bool stoodIn(std::string_view name)
++    {
++        static constexpr std::string_view kNativeModules[] = {
++            "SYSMEM",    "LOADCORE",  "EXCEPMAN", "INTRMANP", "INTRMANI", "SSBUSC",
++            "DMACMAN",   "TIMEMANI",  "TIMRMAN",  "SYSCLIB",  "HEAPLIB",  "EECONF",
++            "THREADMAN", "THBASE",    "VBLANK",   "IOMAN",    "MODLOAD",  "ROMDRV",
++            "STDIO",     "SIFMAN",    "IGREETING","SIFCMD",   "SIFINIT",  "REBOOT",
++            "LOADFILE",  "CDVDMAN",   "CDVDFSV",  "FILEIO",   "SECRMAN",  "EESYNC",
++        };
++        return std::any_of(std::begin(kNativeModules), std::end(kNativeModules),
++                           [&](std::string_view candidate) { return candidate == name; });
++    }
++
++    std::string describe(const Image &image, std::string_view path)
++    {
++        std::string out;
++        if (image.files.empty() || !image.ok)
++        {
++            out = "[sif] the IOP image ";
++            out.append(path);
++            out += " could not be listed: ";
++            out += image.problem.empty() ? "unknown layout" : image.problem;
++            out += "\n";
++            return out;
++        }
++
++        std::string ours;
++        std::string others;
++        std::string dataFiles;
++        int nOurs = 0;
++        int nOthers = 0;
++        for (const File &f : image.files)
++        {
++            if (f.name == "RESET" || f.name == "ROMDIR" || f.name == "EXTINFO" || f.name == "IOPBTCONF")
++                continue;
++            const std::string item = f.name + " " + std::to_string(f.size);
++            if (!f.module)
++            {
++                dataFiles += (dataFiles.empty() ? "" : ", ") + item;
++            }
++            else if (stoodIn(f.name))
++            {
++                ours += (ours.empty() ? "" : ", ") + item;
++                ++nOurs;
++            }
++            else
++            {
++                others += (others.empty() ? "" : ", ") + item;
++                ++nOthers;
++            }
++        }
++
++        out += "[sif] the IOP image ";
++        out.append(path);
++        out += " holds " + std::to_string(nOurs + nOthers) + " modules (sizes in bytes); " +
++               std::to_string(nOurs) + " we stand in for: " + (ours.empty() ? "none" : ours) + "\n";
++        out += "[sif]   modules we do not stand in for (not run at the reboot): " +
++               (others.empty() ? "none" : others) + "\n";
++        if (!dataFiles.empty())
++            out += "[sif]   other files in it: " + dataFiles + "\n";
++        if (!image.hasBootList)
++        {
++            out += "[sif]   no boot list (IOPBTCONF) in it: the console's own list starts, with the image's modules in place of the same names\n";
++            return out;
++        }
++
++        std::string list;
++        bool inImageMark = false;
++        bool romMark = false;
++        for (const std::string &name : image.boot)
++        {
++            const bool held = std::any_of(image.files.begin(), image.files.end(),
++                                          [&](const File &f) { return f.name == name && f.module; });
++            list += (list.empty() ? "" : " ") + name;
++            if (stoodIn(name))
++                continue;
++            if (held)
++            {
++                list += '*';
++                inImageMark = true;
++            }
++            else
++            {
++                list += '?';
++                romMark = true;
++            }
++        }
++
++        out += "[sif]   its boot list (IOPBTCONF, " + std::to_string(image.boot.size()) + " names): " +
++               (list.empty() ? "empty" : list);
++        if (inImageMark && romMark)
++            out += "  (not started by us; *: in the image, ?: from the console's ROM)";
++        else if (inImageMark)
++            out += "  (not started by us; *: in the image)";
++        else if (romMark)
++            out += "  (not started by us; ?: from the console's ROM)";
++        out += "\n";
++        return out;
++    }
++}
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index 795a9b2..c4ee5b4 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -104,0 +105 @@ namespace ps2x::iop
++            coreServices.emplace_back(detail::createCdvdfsvService(host));
+diff --git a/ps2xIOP/src/module_factories.h b/ps2xIOP/src/module_factories.h
+index f0da295..a9453bf 100644
+--- a/ps2xIOP/src/module_factories.h
++++ b/ps2xIOP/src/module_factories.h
+@@ -6,0 +7 @@ namespace ps2x::iop::detail
++    std::unique_ptr<IopService> createCdvdfsvService(IopHost &host);
+diff --git a/ps2xIOP/src/modules/cdvdfsv.cpp b/ps2xIOP/src/modules/cdvdfsv.cpp
+new file mode 100644
+index 0000000..621a9a7
+--- /dev/null
++++ b/ps2xIOP/src/modules/cdvdfsv.cpp
+@@ -0,0 +1,473 @@
++#include "../iop_service.h"
++#include "../rpc_reply.h"
++#include "ps2x/iop/ps2_cdvd.h"
++#include "ps2x/iop/ps2_disc_image.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <ctime>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace ps2x::iop::detail
++{
++    namespace
++    {
++        // Standard Sony CDVDFSV SIF RPC service IDs (ps2sdk libcdvd-rpc.h, AFL-2.0;
++        // HLE RPC semantics ported from exoteric33/ps2-native-recomp, MIT).
++        constexpr uint32_t kSidInit = 0x80000592u;
++        constexpr uint32_t kSidSCmd = 0x80000593u;
++        constexpr uint32_t kSidNCmd = 0x80000595u;
++        constexpr uint32_t kSidMisc = 0x80000596u;
++        constexpr uint32_t kSidSearch = 0x80000597u;
++        constexpr uint32_t kSidReadyA = 0x8000059Au;
++        constexpr uint32_t kSidReadyC = 0x8000059Cu;
++
++        constexpr uint32_t kSectorSize = Ps2DiscImage::kSectorSize;
++        constexpr uint32_t kEeRamSize = 32u * 1024u * 1024u;
++        constexpr uint32_t kEeScratchpadBase = 0x70000000u;
++        constexpr uint32_t kEeScratchpadSize = 16u * 1024u;
++        constexpr uint32_t kIopRamSize = 2u * 1024u * 1024u;
++        constexpr uint32_t kStreamBufferDefault = 16u;
++        constexpr uint32_t kCdStatusPause = 0x0Au;
++
++        class CdvdfsvService final : public IopService
++        {
++        public:
++            explicit CdvdfsvService(IopHost &host) : m_host(host) {}
++
++            [[nodiscard]] std::string_view name() const override { return "CDVDFSV"; }
++            [[nodiscard]] std::span<const uint32_t> sids() const override { return m_sids; }
++            [[nodiscard]] std::span<const std::string_view> moduleAliases() const override { return m_moduleAliases; }
++
++            void reset() override
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_streaming = false;
++                m_streamPos = 0u;
++                m_streamBuffer = 0u;
++                m_streamBanks = 0u;
++                m_readsCompleted = 0u;
++                m_searchesCompleted = 0u;
++            }
++
++            [[nodiscard]] RpcResult handleRpc(const RpcRequest &request) override
++            {
++                RpcResult response{};
++                response.handled = true;
++                response.resultAddress = request.receive.address;
++
++                switch (request.sid)
++                {
++                case kSidInit:
++                    handleInit(request);
++                    break;
++                case kSidSCmd:
++                    handleSCmd(request);
++                    break;
++                case kSidNCmd:
++                    handleNCmd(request);
++                    break;
++                case kSidMisc:
++                    handleMisc(request);
++                    break;
++                case kSidSearch:
++                    handleSearch(request);
++                    break;
++                case kSidReadyA:
++                case kSidReadyC:
++                    writeWord(request.receive, 0u, 2u);
++                    break;
++                default:
++                    response.handled = false;
++                    break;
++                }
++                return response;
++            }
++
++            void appendDebugMetrics(std::vector<DebugMetric> &metrics) const override
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                metrics.push_back({"reads_completed", m_readsCompleted, false});
++                metrics.push_back({"searches_completed", m_searchesCompleted, false});
++            }
++
++        private:
++            bool readGuestU32(uint32_t address, uint32_t &out) const
++            {
++                out = 0u;
++                return address != 0u && m_host.readGuest(address, &out, sizeof(out));
++            }
++
++            bool writeGuestU32(uint32_t address, uint32_t value)
++            {
++                return address != 0u && m_host.writeGuest(address, &value, sizeof(value));
++            }
++
++            void writeWord(GuestBuffer receive, uint32_t byteOffset, uint32_t value)
++            {
++                if (receive.address == 0u || receive.size < byteOffset + sizeof(value))
++                    return;
++                (void)m_host.writeGuest(receive.address + byteOffset, &value, sizeof(value));
++            }
++
++            std::string readGuestCString(uint32_t address, size_t maxBytes) const
++            {
++                std::string result;
++                if (address == 0u || maxBytes == 0u)
++                    return result;
++                const size_t limit = std::min<size_t>(maxBytes, 1024u);
++                result.reserve(std::min<size_t>(limit, 128u));
++                for (size_t i = 0u; i < limit; ++i)
++                {
++                    uint8_t byte = 0u;
++                    if (!m_host.readGuest(address + static_cast<uint32_t>(i), &byte, 1u) || byte == 0u)
++                        break;
++                    result.push_back(static_cast<char>(byte));
++                }
++                return result;
++            }
++
++            uint32_t remainingEeBytes(uint32_t dst) const
++            {
++                if ((dst >= kEeScratchpadBase && dst < kEeScratchpadBase + kEeScratchpadSize) ||
++                    (dst >= 0xF0000000u && dst < 0xF0000000u + kEeScratchpadSize))
++                {
++                    return kEeScratchpadSize - (dst & (kEeScratchpadSize - 1u));
++                }
++                uint32_t normalized = 0u;
++                if (!m_host.normalizeGuestAddress(dst, normalized) || normalized >= kEeRamSize)
++                    return 0u;
++                return kEeRamSize - normalized;
++            }
++
++            uint32_t remainingIopBytes(uint32_t dst) const
++            {
++                uint32_t normalized = 0u;
++                if (!m_host.normalizeIopAddress(dst, normalized) || normalized >= kIopRamSize)
++                    return 0u;
++                return kIopRamSize - normalized;
++            }
++
++            uint32_t streamFullLocked() const noexcept
++            {
++                if (m_streamBuffer == 0u)
++                    return kStreamBufferDefault;
++                if (m_streamBanks < 2u)
++                    return m_streamBuffer;
++                return (m_streamBanks - 1u) * (m_streamBuffer / m_streamBanks);
++            }
++
++            uint32_t readToEe(uint32_t sector, uint32_t count, uint32_t dst)
++            {
++                const uint32_t remaining = remainingEeBytes(dst);
++                if (remaining == 0u || count == 0u)
++                    return 0u;
++                const uint32_t maxSectors = (remaining + kSectorSize - 1u) / kSectorSize;
++                const uint32_t clamped = std::min(count, maxSectors);
++                constexpr uint32_t kChunkSectors = 32u;
++                std::vector<uint8_t> chunk(static_cast<size_t>(std::min(clamped, kChunkSectors)) * kSectorSize, 0u);
++                const auto disc = m_host.sharedDiscImage();
++                uint32_t doneSectors = 0u;
++                uint32_t bytesLeft = remaining;
++                while (doneSectors < clamped && bytesLeft != 0u)
++                {
++                    const uint32_t batch = std::min<uint32_t>(clamped - doneSectors, kChunkSectors);
++                    const size_t batchBytes = static_cast<size_t>(batch) * kSectorSize;
++                    std::fill_n(chunk.begin(), batchBytes, uint8_t{0});
++                    if (disc && disc->isOpen())
++                        (void)disc->readSectors(sector + doneSectors, batch, chunk.data());
++                    const size_t copyBytes = std::min<size_t>(batchBytes, bytesLeft);
++                    if (!m_host.writeGuest(dst + doneSectors * kSectorSize, chunk.data(), copyBytes))
++                        break;
++                    bytesLeft -= static_cast<uint32_t>(copyBytes);
++                    doneSectors += batch;
++                }
++                return doneSectors;
++            }
++
++            uint32_t readToIop(uint32_t sector, uint32_t count, uint32_t dst)
++            {
++                const uint32_t remaining = remainingIopBytes(dst);
++                if (remaining == 0u || count == 0u)
++                    return 0u;
++                const uint32_t maxSectors = (remaining + kSectorSize - 1u) / kSectorSize;
++                const uint32_t clamped = std::min(count, maxSectors);
++                constexpr uint32_t kChunkSectors = 32u;
++                std::vector<uint8_t> chunk(static_cast<size_t>(std::min(clamped, kChunkSectors)) * kSectorSize, 0u);
++                const auto disc = m_host.sharedDiscImage();
++                uint32_t doneSectors = 0u;
++                uint32_t bytesLeft = remaining;
++                while (doneSectors < clamped && bytesLeft != 0u)
++                {
++                    const uint32_t batch = std::min<uint32_t>(clamped - doneSectors, kChunkSectors);
++                    const size_t batchBytes = static_cast<size_t>(batch) * kSectorSize;
++                    std::fill_n(chunk.begin(), batchBytes, uint8_t{0});
++                    if (disc && disc->isOpen())
++                        (void)disc->readSectors(sector + doneSectors, batch, chunk.data());
++                    const size_t copyBytes = std::min<size_t>(batchBytes, bytesLeft);
++                    if (!m_host.writeIopMemory(dst + doneSectors * kSectorSize, chunk.data(), copyBytes))
++                        break;
++                    bytesLeft -= static_cast<uint32_t>(copyBytes);
++                    doneSectors += batch;
++                }
++                return doneSectors;
++            }
++
++            void handleInit(const RpcRequest &request)
++            {
++                if (request.receive.size >= 16u)
++                    writeWord(request.receive, 12u, 0xFFu);
++            }
++
++            void handleSCmd(const RpcRequest &request)
++            {
++                switch (request.function)
++                {
++                case 0x01u: // sceCdReadClock (UTC+9 JST BCD)
++                {
++                    uint8_t clock[8]{};
++                    const bool ok = formatPs2ClockJst(static_cast<int64_t>(std::time(nullptr)), clock);
++                    writeWord(request.receive, 0u, ok ? 1u : 0u);
++                    if (ok && request.receive.address != 0u && request.receive.size >= 12u)
++                        (void)m_host.writeGuest(request.receive.address + 4u, clock, sizeof(clock));
++                    break;
++                }
++                case 0x03u: // sceCdGetDiskType
++                {
++                    const auto disc = m_host.sharedDiscImage();
++                    const uint32_t media = (disc && disc->isOpen())
++                                               ? static_cast<uint32_t>(disc->mediaType())
++                                               : static_cast<uint32_t>(DiscMediaType::Ps2Dvd);
++                    writeWord(request.receive, 0u, media);
++                    break;
++                }
++                case 0x04u: // sceCdGetError
++                    writeWord(request.receive, 0u, 0u);
++                    break;
++                case 0x05u: // sceCdTrayReq
++                    writeWord(request.receive, 0u, 1u);
++                    writeWord(request.receive, 4u, 0u);
++                    break;
++                case 0x0Cu: // sceCdStatus
++                    writeWord(request.receive, 0u, kCdStatusPause);
++                    break;
++                case 0x16u: // sceCdMmode
++                case 0x22u: // sceCdChangeThreadPriority
++                    writeWord(request.receive, 0u, 1u);
++                    break;
++                case 0x27u: // sceCdReadDvdDualInfo
++                {
++                    const auto disc = m_host.sharedDiscImage();
++                    const uint32_t layer1 = (disc && disc->isOpen()) ? disc->layer1Start() : 0u;
++                    writeWord(request.receive, 0u, 1u);
++                    writeWord(request.receive, 4u, layer1 != 0u ? 1u : 0u);
++                    writeWord(request.receive, 8u, layer1);
++                    break;
++                }
++                default:
++                    writeWord(request.receive, 0u, 1u);
++                    break;
++                }
++            }
++
++            void handleNCmd(const RpcRequest &request)
++            {
++                uint32_t sector = 0u;
++                uint32_t count = 0u;
++                uint32_t dst = 0u;
++                if (request.send.address != 0u)
++                {
++                    if (request.send.size >= 4u)
++                        (void)readGuestU32(request.send.address + 0u, sector);
++                    if (request.send.size >= 8u)
++                        (void)readGuestU32(request.send.address + 4u, count);
++                    if (request.send.size >= 12u)
++                        (void)readGuestU32(request.send.address + 8u, dst);
++                }
++
++                switch (request.function)
++                {
++                case 0x01u: // sceCdRead (to EE)
++                {
++                    const uint32_t done = readToEe(sector, count, dst);
++                    if (done != 0u)
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        ++m_readsCompleted;
++                    }
++                    writeWord(request.receive, 0u, 0u);
++                    break;
++                }
++                case 0x04u: // sceCdSeek
++                    writeWord(request.receive, 0u, 1u);
++                    break;
++                case 0x05u: // sceCdStandby
++                case 0x08u: // sceCdPause
++                    writeWord(request.receive, 0u, 1u);
++                    break;
++                case 0x09u: // stream commands (cdvdstm)
++                {
++                    uint32_t cmd = 0u;
++                    if (request.send.address != 0u && request.send.size >= 16u)
++                        (void)readGuestU32(request.send.address + 12u, cmd);
++                    switch (cmd)
++                    {
++                    case 1u: // sceCdStStart
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        m_streamPos = sector;
++                        m_streaming = true;
++                        writeWord(request.receive, 0u, 1u);
++                        break;
++                    }
++                    case 2u: // sceCdStRead
++                    {
++                        uint32_t pos = 0u;
++                        {
++                            std::lock_guard<std::mutex> lock(m_mutex);
++                            pos = m_streamPos;
++                        }
++                        const uint32_t delivered = readToEe(pos, count, dst);
++                        {
++                            std::lock_guard<std::mutex> lock(m_mutex);
++                            m_streamPos += delivered;
++                            if (delivered != 0u)
++                                ++m_readsCompleted;
++                        }
++                        writeWord(request.receive, 0u, delivered);
++                        break;
++                    }
++                    case 3u: // sceCdStStop
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        m_streaming = false;
++                        writeWord(request.receive, 0u, 1u);
++                        break;
++                    }
++                    case 4u: // sceCdStSeek
++                    case 9u: // sceCdStSeekF
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        m_streamPos = sector;
++                        writeWord(request.receive, 0u, 1u);
++                        break;
++                    }
++                    case 5u: // sceCdStInit
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        m_streamBuffer = sector;
++                        m_streamBanks = count;
++                        writeWord(request.receive, 0u, 1u);
++                        break;
++                    }
++                    case 6u: // sceCdStStat
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        writeWord(request.receive, 0u, m_streaming ? streamFullLocked() : 0u);
++                        break;
++                    }
++                    default:
++                        writeWord(request.receive, 0u, 1u);
++                        break;
++                    }
++                    break;
++                }
++                case 0x0Du: // sceCdReadIOPm (to IOP)
++                {
++                    const uint32_t done = readToIop(sector, count, dst);
++                    if (done != 0u)
++                    {
++                        std::lock_guard<std::mutex> lock(m_mutex);
++                        ++m_readsCompleted;
++                    }
++                    writeWord(request.receive, 0u, 0u);
++                    break;
++                }
++                case 0x0Eu: // sceCdDiskReady
++                    writeWord(request.receive, 0u, 2u);
++                    break;
++                default:
++                    writeWord(request.receive, 0u, 1u);
++                    break;
++                }
++            }
++
++            void handleMisc(const RpcRequest &request)
++            {
++                if (request.receive.size >= 4u)
++                    writeWord(request.receive, 0u, request.function == 0x01u ? 0u : 1u);
++            }
++
++            void handleSearch(const RpcRequest &request)
++            {
++                if (request.send.address == 0u || request.send.size <= 0x20u)
++                {
++                    writeWord(request.receive, 0u, 0u);
++                    return;
++                }
++                // 0x124 packet: sceCdlFILE (0x20) + path[256] + eeAddr
++                // 0x128 / 0x12C packet: sceCdlFILE (0x20) + attr (4) + path[256] + eeAddr [+ layer]
++                const uint32_t pathOffset = request.send.size == 0x124u ? 0x20u : 0x24u;
++                if (request.send.size <= pathOffset)
++                {
++                    writeWord(request.receive, 0u, 0u);
++                    return;
++                }
++                const size_t maxPathBytes = std::min<size_t>(256u, request.send.size - pathOffset);
++                const std::string path = readGuestCString(request.send.address + pathOffset, maxPathBytes);
++
++                int layer = 0;
++                if (request.send.size >= 0x12Cu)
++                {
++                    uint32_t rawLayer = 0u;
++                    if (readGuestU32(request.send.address + 0x128u, rawLayer))
++                        layer = static_cast<int>(rawLayer);
++                }
++
++                DiscFileEntry entry{};
++                const auto disc = m_host.sharedDiscImage();
++                const bool found = disc && disc->isOpen() && !path.empty() && disc->findFile(path, entry, layer);
++                if (found)
++                {
++                    (void)writeGuestU32(request.send.address + 0u, entry.lbn);
++                    (void)writeGuestU32(request.send.address + 4u, entry.size);
++                    if (request.send.size >= 0x128u)
++                    {
++                        uint32_t eeFileAddr = 0u;
++                        if (readGuestU32(request.send.address + 0x124u, eeFileAddr) && eeFileAddr != 0u)
++                        {
++                            (void)writeGuestU32(eeFileAddr + 0u, entry.lbn);
++                            (void)writeGuestU32(eeFileAddr + 4u, entry.size);
++                        }
++                    }
++                    std::lock_guard<std::mutex> lock(m_mutex);
++                    ++m_searchesCompleted;
++                }
++                writeWord(request.receive, 0u, found ? 1u : 0u);
++            }
++
++            IopHost &m_host;
++            mutable std::mutex m_mutex;
++            bool m_streaming = false;
++            uint32_t m_streamPos = 0u;
++            uint32_t m_streamBuffer = 0u;
++            uint32_t m_streamBanks = 0u;
++            uint64_t m_readsCompleted = 0u;
++            uint64_t m_searchesCompleted = 0u;
++            const std::array<uint32_t, 7> m_sids = {
++                kSidInit, kSidSCmd, kSidNCmd, kSidMisc, kSidSearch, kSidReadyA, kSidReadyC};
++            const std::array<std::string_view, 2> m_moduleAliases = {"cdvdfsv", "xcdvdfsv"};
++        };
++    }
++
++    std::unique_ptr<IopService> createCdvdfsvService(IopHost &host)
++    {
++        return std::make_unique<CdvdfsvService>(host);
++    }
++}
+diff --git a/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp b/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
+new file mode 100644
+index 0000000..02bcc99
+--- /dev/null
++++ b/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
+@@ -0,0 +1,769 @@
++#include "disc_test_image.h"
++#include "iop_compat_test_support.h"
++#include "ps2x/iop/ps2_cdvd.h"
++#include "ps2x/iop/ps2_disc_image.h"
++#include "ps2x/iop/ps2_romdir.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace
++{
++    using namespace iop_test;
++
++    constexpr uint32_t kEeScratchpadBase = 0x70000000u;
++    constexpr uint32_t kEeScratchpadSize = 0x4000u;
++
++    class Phase4Host final : public IopHost
++    {
++    public:
++        explicit Phase4Host(size_t guestBytes = 0x40000u)
++            : guest(guestBytes, 0xCCu), scratchpad(kEeScratchpadSize, 0x55u), iopShadow(0x20000u, 0x77u)
++        {
++        }
++
++        bool readGuest(uint32_t address, void *destination, size_t size) const override
++        {
++            if (size != 0u && !destination)
++                return false;
++            if (address >= kEeScratchpadBase && address < kEeScratchpadBase + kEeScratchpadSize)
++            {
++                const uint32_t offset = address - kEeScratchpadBase;
++                if (size > kEeScratchpadSize - offset)
++                    return false;
++                if (size != 0u)
++                    std::memcpy(destination, scratchpad.data() + offset, size);
++                return true;
++            }
++            if (address > guest.size() || size > guest.size() - address)
++                return false;
++            if (size != 0u)
++                std::memcpy(destination, guest.data() + address, size);
++            return true;
++        }
++
++        bool writeGuest(uint32_t address, const void *source, size_t size) override
++        {
++            if (size != 0u && !source)
++                return false;
++            if (address >= kEeScratchpadBase && address < kEeScratchpadBase + kEeScratchpadSize)
++            {
++                const uint32_t offset = address - kEeScratchpadBase;
++                if (size > kEeScratchpadSize - offset)
++                    return false;
++                if (size != 0u)
++                    std::memcpy(scratchpad.data() + offset, source, size);
++                return true;
++            }
++            if (address > guest.size() || size > guest.size() - address)
++                return false;
++            if (size != 0u)
++                std::memcpy(guest.data() + address, source, size);
++            return true;
++        }
++
++        bool zeroGuest(uint32_t address, size_t size) override
++        {
++            if (address >= kEeScratchpadBase && address < kEeScratchpadBase + kEeScratchpadSize)
++            {
++                const uint32_t offset = address - kEeScratchpadBase;
++                if (size > kEeScratchpadSize - offset)
++                    return false;
++                std::fill_n(scratchpad.begin() + offset, size, uint8_t{0});
++                return true;
++            }
++            if (address > guest.size() || size > guest.size() - address)
++                return false;
++            std::fill_n(guest.begin() + address, size, uint8_t{0});
++            return true;
++        }
++
++        bool normalizeGuestAddress(uint32_t address, uint32_t &normalized) const override
++        {
++            if (address < guest.size())
++            {
++                normalized = address;
++                return true;
++            }
++            normalized = 0u;
++            return false;
++        }
++
++        bool writeIopMemory(uint32_t address, const void *source, size_t size) override
++        {
++            if ((size != 0u && !source) || address > iopShadow.size() || size > iopShadow.size() - address)
++                return false;
++            if (size != 0u)
++                std::memcpy(iopShadow.data() + address, source, size);
++            return true;
++        }
++
++        bool normalizeIopAddress(uint32_t address, uint32_t &normalized) const override
++        {
++            const uint32_t phys = address & 0x1FFFFFFFu;
++            if (phys < iopShadow.size())
++            {
++                normalized = phys;
++                return true;
++            }
++            normalized = 0u;
++            return false;
++        }
++
++        uint32_t allocateIopHandle(IopHandleKind) override { return nextHandle += 0x80u; }
++        uint32_t allocateGuest(uint32_t, uint32_t) override { return 0u; }
++        void freeGuest(uint32_t) override {}
++        void audioCommand(uint32_t, uint32_t, GuestBuffer, GuestBuffer) override {}
++        std::shared_ptr<Ps2DiscImage> sharedDiscImage() const override { return disc; }
++        std::string hostPath(HostPathKind) const override { return {}; }
++        std::string translateGuestPath(std::string_view path) const override { return std::string(path); }
++        uint64_t openHostFile(std::string_view) override { return 0u; }
++        bool hostFileSize(uint64_t, uint64_t &) const override { return false; }
++        bool readHostFile(uint64_t, uint64_t, void *, size_t, size_t &) override { return false; }
++        void closeHostFile(uint64_t) override {}
++        int32_t memoryCard(const MemoryCardRequest &) override { return 0; }
++        bool hasGuestFunction(uint32_t) const override { return false; }
++        bool invokeGuestFunction(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *) override
++        {
++            return false;
++        }
++
++        bool lookupEeRpcServer(uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff) const override
++        {
++            if (eeServerRegistered && sid == eeServerSid)
++            {
++                server = eeServerAddr;
++                buff = eeServerBuff;
++                cbuff = eeServerCbuff;
++                return true;
++            }
++            server = buff = cbuff = 0u;
++            return false;
++        }
++
++        bool callEeRpcServer(uint32_t serverAddr,
++                             uint32_t rpcNum,
++                             const void *sendData,
++                             size_t sendSize,
++                             void *recvData,
++                             size_t recvSize,
++                             size_t &replySize) override
++        {
++            replySize = 0u;
++            if (!eeServerRegistered || serverAddr != eeServerAddr)
++                return false;
++            ++eeRpcCalls;
++            lastRpcNum = rpcNum;
++            lastSend.assign(static_cast<const uint8_t *>(sendData),
++                            static_cast<const uint8_t *>(sendData) + sendSize);
++            if (recvData && recvSize != 0u)
++            {
++                const size_t n = std::min(recvSize, eeReply.size());
++                std::memcpy(recvData, eeReply.data(), n);
++                replySize = n;
++            }
++            return true;
++        }
++
++        void log(LogLevel, std::string_view message) override { logs.emplace_back(message); }
++
++        uint32_t guestWord(uint32_t address) const
++        {
++            uint32_t value = 0u;
++            require(readGuest(address, &value, sizeof(value)), "cannot read guest word");
++            return value;
++        }
++
++        void putGuestWord(uint32_t address, uint32_t value)
++        {
++            require(writeGuest(address, &value, sizeof(value)), "cannot write guest word");
++        }
++
++        std::vector<uint8_t> guest;
++        std::vector<uint8_t> scratchpad;
++        std::vector<uint8_t> iopShadow;
++        std::shared_ptr<Ps2DiscImage> disc;
++        std::vector<std::string> logs;
++        uint32_t nextHandle = 0x1000u;
++
++        bool eeServerRegistered = false;
++        uint32_t eeServerSid = 0x77777779u;
++        uint32_t eeServerAddr = 0x00123400u;
++        uint32_t eeServerBuff = 0x00124000u;
++        uint32_t eeServerCbuff = 0x00125000u;
++        std::vector<uint8_t> eeReply{0xDEu, 0xADu, 0xBEu, 0xEFu, 0x11u, 0x22u, 0x33u, 0x44u};
++        uint32_t eeRpcCalls = 0u;
++        uint32_t lastRpcNum = 0u;
++        std::vector<uint8_t> lastSend;
++    };
++
++    uint32_t immOp(uint32_t op, uint32_t rs, uint32_t rt, uint16_t value)
++    {
++        return (op << 26u) | (rs << 21u) | (rt << 16u) | value;
++    }
++
++    class Emitter
++    {
++    public:
++        Emitter(Irx &image, uint32_t offset) : image(image), cursor(offset) {}
++        void emit(uint32_t insn) { image.words(cursor, {insn}); cursor += 4u; }
++        void li(uint32_t rt, uint32_t value)
++        {
++            emit(immOp(15u, 0u, rt, static_cast<uint16_t>(value >> 16u)));
++            emit(immOp(13u, rt, rt, static_cast<uint16_t>(value)));
++        }
++        void sw(uint32_t rt, uint32_t offset, uint32_t base = 25u)
++        {
++            emit(immOp(43u, base, rt, static_cast<uint16_t>(offset)));
++        }
++        void lw(uint32_t rt, uint32_t offset, uint32_t base = 25u)
++        {
++            emit(immOp(35u, base, rt, static_cast<uint16_t>(offset)));
++            emit(0u);
++        }
++        void jal(uint32_t target)
++        {
++            emit(0x0C000000u | (target >> 2u));
++            emit(0u);
++        }
++        Irx &image;
++        uint32_t cursor;
++    };
++
++    uint32_t readIopU32(const IopSubsystem &iop, uint32_t addr)
++    {
++        uint32_t value = 0u;
++        require(iop.readMemory(addr, &value, sizeof(value)), "cannot read IOP word");
++        return value;
++    }
++
++    struct ScopedTempDir
++    {
++        std::filesystem::path path;
++        explicit ScopedTempDir(const char *tag)
++        {
++            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
++            path = std::filesystem::temp_directory_path() / ("ps2iop_" + std::string(tag) + "_" + std::to_string(stamp));
++            std::filesystem::remove_all(path);
++            std::filesystem::create_directories(path);
++        }
++        ~ScopedTempDir()
++        {
++            std::error_code ec;
++            std::filesystem::remove_all(path, ec);
++        }
++    };
++
++    void testClockJstRollover()
++    {
++        uint8_t clock[8]{};
++        // 2026-10-29 19:01:02 UTC -> 2026-10-30 04:01:02 JST
++        require(formatPs2ClockJst(1793300462ll, clock), "UTC 19:01 failed");
++        const uint8_t expDayRoll[8] = {0x00, 0x02, 0x01, 0x04, 0x00, 0x30, 0x10, 0x26};
++        require(std::memcmp(clock, expDayRoll, 8u) == 0, "day rollover mismatch");
++
++        // 2024-02-28 19:00:00 UTC -> 2024-02-29 04:00:00 JST (leap year)
++        require(formatPs2ClockJst(1709146800ll, clock), "leap year Feb 28 failed");
++        const uint8_t expLeap[8] = {0x00, 0x00, 0x00, 0x04, 0x00, 0x29, 0x02, 0x24};
++        require(std::memcmp(clock, expLeap, 8u) == 0, "leap Feb 29 mismatch");
++
++        // 2024-02-29 15:30:45 UTC -> 2024-03-01 00:30:45 JST (month rollover)
++        require(formatPs2ClockJst(1709220645ll, clock), "leap month rollover failed");
++        const uint8_t expMonth[8] = {0x00, 0x45, 0x30, 0x00, 0x00, 0x01, 0x03, 0x24};
++        require(std::memcmp(clock, expMonth, 8u) == 0, "month rollover mismatch");
++
++        // 2023-12-31 15:00:00 UTC -> 2024-01-01 00:00:00 JST (year rollover)
++        require(formatPs2ClockJst(1704034800ll, clock), "year rollover failed");
++        const uint8_t expYear[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x24};
++        require(std::memcmp(clock, expYear, 8u) == 0, "year rollover mismatch");
++
++        require(!formatPs2ClockJst(0ll, nullptr), "null output must fail");
++    }
++
++    void testIopSifCallRpcAndScratchpadDma()
++    {
++        constexpr uint32_t kBase = 0x10000u;
++        constexpr uint32_t kBindImport = kBase + 0x414u;
++        constexpr uint32_t kCallImport = kBase + 0x41Cu;
++        constexpr uint32_t kDmaImport = kBase + 0x454u;
++        constexpr uint32_t kCallback = kBase + 0x240u;
++        constexpr uint32_t kClient = kBase + 0x500u;
++        constexpr uint32_t kSend = kBase + 0x540u;
++        constexpr uint32_t kRecv = kBase + 0x560u;
++        constexpr uint32_t kDmaDesc = kBase + 0x580u;
++        constexpr uint32_t kDmaBadDesc = kBase + 0x5A0u;
++        constexpr uint32_t kResults = kBase + 0x600u;
++
++        Irx image(kBase, 0x900u);
++        Emitter e(image, 0u);
++        e.emit(0x27BDFFC0u); // addiu sp, sp, -64
++        e.sw(31u, 60u, 29u);
++        e.li(25u, kResults);
++
++        // 1. Bind while EE server is NOT registered -> cd->server == 0, stale buff/cbuff cleared.
++        e.li(4u, kClient);
++        e.li(5u, 0x77777779u);
++        e.li(6u, 0u);
++        e.jal(kBindImport);
++        e.sw(2u, 0u);
++
++        // 2. Call while unbound (server == 0) -> must fail with -1.
++        e.li(4u, kClient);
++        e.li(5u, 0x07u);
++        e.li(6u, 1u); // NOWAIT
++        e.li(7u, kSend);
++        e.li(8u, 8u);
++        e.sw(8u, 16u, 29u);
++        e.li(8u, kRecv);
++        e.sw(8u, 20u, 29u);
++        e.li(8u, 8u);
++        e.sw(8u, 24u, 29u);
++        e.sw(0u, 28u, 29u);
++        e.sw(0u, 32u, 29u);
++        e.jal(kCallImport);
++        e.sw(2u, 4u);
++
++        // 3. DMA from IOP RAM into valid EE Scratchpad 0x70000100 -> must succeed.
++        e.li(4u, kDmaDesc);
++        e.li(5u, 1u);
++        e.jal(kDmaImport);
++        e.sw(2u, 8u);
++
++        // 4. DMA crossing past end of EE Scratchpad 0x70003FFC + 8 -> must fail (return 0).
++        e.li(4u, kDmaBadDesc);
++        e.li(5u, 1u);
++        e.jal(kDmaImport);
++        e.sw(2u, 12u);
++
++        e.lw(31u, 60u, 29u);
++        e.li(2u, 0u);
++        e.emit(0x03E00008u);
++        e.emit(0x27BD0040u);
++
++        // Callback at kCallback: writes a0 (endParam) to kResults + 32.
++        Emitter cb(image, 0x240u);
++        cb.li(25u, kResults);
++        cb.sw(4u, 32u);
++        cb.emit(0x03E00008u);
++        cb.emit(0u);
++
++        // sifcmd import table (bind=#15 at +0x14, call=#16 at +0x1C, terminated by 0,0)
++        image.words(0x400u, {0x41E00000u, 0u, 0x0101u, 0x63666973u, 0x0000646Du,
++                             0x03E00008u, 0x2400000Fu,
++                             0x03E00008u, 0x24000010u, 0u, 0u});
++        // sifman import table (sceSifSetDma=#7)
++        image.words(0x440u, {0x41E00000u, 0u, 0x0101u, 0x6D666973u, 0x00006E61u,
++                             0x03E00008u, 0x24000007u, 0u, 0u});
++
++        // Seed stale client fields so we prove unbound bind clears buff/cbuff/server.
++        image.words(0x514u, {0xAAAAAAAAu, 0xBBBBBBBBu});
++        image.words(0x524u, {0xCCCCCCCCu});
++        image.words(0x540u, {0x11223344u, 0x55667788u});
++        image.words(0x580u, {kSend, kEeScratchpadBase + 0x100u, 8u, 0u});
++        image.words(0x5A0u, {kSend, kEeScratchpadBase + 0x3FFCu, 8u, 0u});
++
++        Phase4Host host;
++        require(host.writeGuest(0x1000u, image.bytes.data(), image.bytes.size()), "install unbound IRX");
++        IopSubsystem iop(host);
++        auto loaded = iop.loadModuleBuffer(0x1000u);
++        require(loaded.handled && loaded.moduleId > 0, "unbound IRX failed to load");
++        require(readIopU32(iop, kResults + 0u) == 0u, "sceSifBindRpc should return 0");
++        require(readIopU32(iop, kClient + 0x14u) == 0u && readIopU32(iop, kClient + 0x18u) == 0u &&
++                    readIopU32(iop, kClient + 0x24u) == 0u,
++                "unbound sceSifBindRpc must clear buff/cbuff/server");
++        require(readIopU32(iop, kResults + 4u) == 0xFFFFFFFFu, "sceSifCallRpc with server==0 must return -1");
++        require(readIopU32(iop, kResults + 8u) != 0u, "SIF DMA to valid EE Scratchpad must succeed");
++        require(readIopU32(iop, kResults + 12u) == 0u, "SIF DMA past end of EE Scratchpad must fail");
++        const uint32_t sp0 = host.guestWord(kEeScratchpadBase + 0x100u);
++        const uint32_t sp1 = host.guestWord(kEeScratchpadBase + 0x104u);
++        require(sp0 == 0x11223344u && sp1 == 0x55667788u, "Scratchpad DMA bytes mismatch");
++
++        // Now register EE server and run second IRX that binds + calls with endFunc/endParam!
++        host.eeServerRegistered = true;
++        Irx image2(kBase + 0x2000u, 0x900u);
++        const uint32_t b2 = kBase + 0x2000u;
++        Emitter e2(image2, 0u);
++        e2.emit(0x27BDFFC0u);
++        e2.sw(31u, 60u, 29u);
++        e2.li(25u, b2 + 0x600u);
++        e2.li(4u, b2 + 0x500u);
++        e2.li(5u, 0x77777779u);
++        e2.li(6u, 0u);
++        e2.jal(b2 + 0x414u); // sceSifBindRpc
++        e2.sw(2u, 0u);
++
++        e2.li(4u, b2 + 0x500u);
++        e2.li(5u, 0x42u);
++        e2.li(6u, 1u); // NOWAIT
++        e2.li(7u, b2 + 0x540u);
++        e2.li(8u, 8u);
++        e2.sw(8u, 16u, 29u);
++        e2.li(8u, b2 + 0x560u);
++        e2.sw(8u, 20u, 29u);
++        e2.li(8u, 8u);
++        e2.sw(8u, 24u, 29u);
++        e2.li(8u, b2 + 0x240u); // endFunc
++        e2.sw(8u, 28u, 29u);
++        e2.li(8u, 0xCAFEBABEu); // endParam
++        e2.sw(8u, 32u, 29u);
++        e2.jal(b2 + 0x41Cu); // sceSifCallRpc
++        e2.sw(2u, 4u);
++
++        e2.lw(31u, 60u, 29u);
++        e2.li(2u, 0u);
++        e2.emit(0x03E00008u);
++        e2.emit(0x27BD0040u);
++
++        Emitter cb2(image2, 0x240u);
++        cb2.li(25u, b2 + 0x600u);
++        cb2.sw(4u, 32u);
++        cb2.emit(0x03E00008u);
++        cb2.emit(0u);
++
++        image2.words(0x400u, {0x41E00000u, 0u, 0x0101u, 0x63666973u, 0x0000646Du,
++                              0x03E00008u, 0x2400000Fu,
++                              0x03E00008u, 0x24000010u, 0u, 0u});
++        image2.words(0x540u, {0x01020304u, 0x05060708u});
++
++        require(host.writeGuest(0x4000u, image2.bytes.data(), image2.bytes.size()), "install bound IRX");
++        loaded = iop.loadModuleBuffer(0x4000u);
++        require(loaded.handled && loaded.moduleId > 0, "bound IRX failed to load");
++        iop.runEeCycles(8u * 1024u);
++
++        require(readIopU32(iop, b2 + 0x524u) == host.eeServerAddr, "bound server pointer mismatch");
++        require(readIopU32(iop, b2 + 0x514u) == host.eeServerBuff, "bound buff pointer mismatch");
++        require(readIopU32(iop, b2 + 0x604u) == 0u, "sceSifCallRpc to EE server should return 0");
++        require(host.eeRpcCalls == 1u && host.lastRpcNum == 0x42u, "host callEeRpcServer was not invoked");
++        require(host.lastSend.size() == 8u && host.lastSend[0] == 0x04u && host.lastSend[7] == 0x05u, "send payload mismatch");
++        require(readIopU32(iop, b2 + 0x560u) == 0xEFBEADDEu && readIopU32(iop, b2 + 0x564u) == 0x44332211u,
++                "recv payload was not copied back into IOP RAM");
++        require(readIopU32(iop, b2 + 0x620u) == 0xCAFEBABEu, "sceSifCallRpc endFunc(endParam) did not run");
++    }
++
++    void testCdvdmanOrdinalsAndStream()
++    {
++        ScopedTempDir tmp("cdvd_stream");
++        const auto isoPath = tmp.path / "disc.iso";
++        disc_test::write(isoPath, disc_test::iso());
++        auto disc = std::make_shared<Ps2DiscImage>();
++        require(disc->open(isoPath), "open test disc");
++
++        Phase4Host host;
++        host.disc = disc;
++        IopSubsystem iop(host);
++
++        constexpr uint32_t kBase = 0x10000u;
++        constexpr uint32_t kRes = kBase + 0x600u;
++        constexpr uint32_t kClock = kBase + 0x700u;
++        constexpr uint32_t kModel = kBase + 0x720u;
++        constexpr uint32_t kId = kBase + 0x740u;
++        constexpr uint32_t kStatus = kBase + 0x760u;
++        constexpr uint32_t kErr = kBase + 0x764u;
++        constexpr uint32_t kStreamBuf = kBase + 0x800u;
++
++        // Import table for cdvdman at offset 0x400: 12 entries (8-byte stride, single 0,0 terminator)!
++        const uint16_t ordinals[] = {14u, 22u, 24u, 50u, 51u, 56u, 57u, 58u, 59u, 60u, 61u, 64u};
++        const auto stubAddr = [&](size_t idx) -> uint32_t { return kBase + 0x414u + static_cast<uint32_t>(idx) * 8u; };
++
++        Irx image(kBase, 0x1200u);
++        Emitter e(image, 0u);
++        e.emit(0x27BDFFC0u);
++        e.sw(31u, 60u, 29u);
++        e.li(25u, kRes);
++
++        // sceCdTrayReq(0, &status)
++        e.li(4u, 0u);
++        e.li(5u, kStatus);
++        e.jal(stubAddr(0));
++        e.sw(2u, 0u);
++
++        // sceCdRI(kId, kStatus)
++        e.li(4u, kId);
++        e.li(5u, kStatus);
++        e.jal(stubAddr(1));
++        e.sw(2u, 4u);
++
++        // sceCdRM(kModel, kStatus)
++        e.li(4u, kModel);
++        e.li(5u, kStatus);
++        e.jal(stubAddr(11));
++        e.sw(2u, 8u);
++
++        // sceCdReadClock(kClock) + sceCdRC(kClock + 8)
++        e.li(4u, kClock);
++        e.jal(stubAddr(2));
++        e.sw(2u, 12u);
++        e.li(4u, kClock + 8u);
++        e.jal(stubAddr(4));
++        e.sw(2u, 16u);
++
++        // sceCdSC(-12, 0) -> 1, sceCdSC(-3, 0) -> 0
++        e.li(4u, 0xFFFFFFF4u);
++        e.li(5u, 0u);
++        e.jal(stubAddr(3));
++        e.sw(2u, 20u);
++        e.li(4u, 0xFFFFFFFDu);
++        e.li(5u, 0u);
++        e.jal(stubAddr(3));
++        e.sw(2u, 24u);
++
++        // Stream: StInit(32, 4, buf), StStat (inactive -> 0), StStart(payload), StStat (32), StRead(1, buf, 0, &err)
++        e.li(4u, 32u);
++        e.li(5u, 4u);
++        e.li(6u, kStreamBuf);
++        e.jal(stubAddr(5));
++        e.sw(2u, 28u);
++
++        e.jal(stubAddr(9));
++        e.sw(2u, 32u); // inactive stat == 0
++
++        e.li(4u, disc_test::payload);
++        e.jal(stubAddr(8)); // StStart
++        e.sw(2u, 36u);
++
++        e.jal(stubAddr(9));
++        e.sw(2u, 40u); // active stat == 32
++
++        e.li(4u, 1u);
++        e.li(5u, kStreamBuf);
++        e.li(6u, 0u);
++        e.li(7u, kErr);
++        e.jal(stubAddr(6)); // StRead 1 sector
++        e.sw(2u, 44u);
++
++        // Bad huge sector count (0x7FFFFFFF) clamps instead of OOMing!
++        e.li(4u, 0x7FFFFFFFu);
++        e.li(5u, kStreamBuf);
++        e.li(6u, 0u);
++        e.li(7u, kErr);
++        e.jal(stubAddr(6)); // StRead clamped (fails ownsRamRange or succeeds bounded without OOM)
++        e.sw(2u, 48u);
++
++        // StStop -> StStat == 0
++        e.jal(stubAddr(10));
++        e.jal(stubAddr(9));
++        e.sw(2u, 52u);
++
++        e.lw(31u, 60u, 29u);
++        e.li(2u, 0u);
++        e.emit(0x03E00008u);
++        e.emit(0x27BD0040u);
++
++        // Build cdvdman import table header ("cdvdman\0")
++        image.words(0x400u, {0x41E00000u, 0u, 0x0101u, 0x64766463u, 0x006E616Du});
++        for (size_t i = 0; i < std::size(ordinals); ++i)
++        {
++            const uint32_t off = 0x414u + static_cast<uint32_t>(i) * 8u;
++            image.words(off, {0x03E00008u, 0x24000000u | ordinals[i]});
++        }
++        image.words(0x414u + static_cast<uint32_t>(std::size(ordinals)) * 8u, {0u, 0u});
++
++        require(host.writeGuest(0x1000u, image.bytes.data(), image.bytes.size()), "install cdvdman IRX");
++        const auto loaded = iop.loadModuleBuffer(0x1000u);
++        require(loaded.handled && loaded.moduleId > 0, "cdvdman IRX failed");
++        require(readIopU32(iop, kRes + 0u) == 1u, "sceCdTrayReq failed");
++        require(readIopU32(iop, kRes + 4u) == 1u, "sceCdRI failed");
++        require(readIopU32(iop, kRes + 8u) == 1u, "sceCdRM failed");
++        require(readIopU32(iop, kRes + 12u) == 1u && readIopU32(iop, kRes + 16u) == 1u, "clock ordinals failed");
++        require(readIopU32(iop, kRes + 20u) == 1u && readIopU32(iop, kRes + 24u) == 0u, "sceCdSC codes failed");
++        require(readIopU32(iop, kRes + 28u) == 1u && readIopU32(iop, kRes + 32u) == 0u, "StInit / inactive StStat failed");
++        require(readIopU32(iop, kRes + 36u) == 1u && readIopU32(iop, kRes + 40u) == 32u, "StStart / active StStat failed");
++        require(readIopU32(iop, kRes + 44u) == 1u, "StRead 1 sector failed");
++        require(readIopU32(iop, kRes + 52u) == 0u, "StStop did not clear StStat");
++
++        char model[16]{};
++        require(iop.readMemory(kModel, model, sizeof(model)), "read model");
++        require(std::memcmp(model, kCdModel, sizeof(kCdModel)) == 0, "sceCdRM model mismatch");
++        uint8_t firstByte = 0u;
++        require(iop.readMemory(kStreamBuf, &firstByte, 1u) && firstByte == 0xA1u, "StRead payload mismatch");
++    }
++
++    void testCdvdfsvHleRpc()
++    {
++        ScopedTempDir tmp("cdvdfsv_hle");
++        const uint32_t layer1Start = disc_test::volume - 16u;
++        const auto isoPath = tmp.path / "dvd9.iso";
++        disc_test::write(isoPath, disc_test::iso(layer1Start));
++        auto disc = std::make_shared<Ps2DiscImage>();
++        require(disc->open(isoPath), "open DVD9 disc");
++
++        Phase4Host host;
++        host.disc = disc;
++        IopSubsystem iop(host);
++
++        // Dormant until CDVDFSV is loaded!
++        require(!iop.canBindRpc(0x80000592u), "CDVDFSV should be dormant before module load");
++        require(iop.loadModule("rom0:CDVDFSV").moduleId > 0, "load rom0:CDVDFSV");
++        require(iop.canBindRpc(0x80000592u) && iop.canBindRpc(0x80000597u), "CDVDFSV SIDs should bind after load");
++
++        constexpr uint32_t kSend = 0x1000u;
++        constexpr uint32_t kRecv = 0x2000u;
++        constexpr uint32_t kData = 0x4000u;
++
++        auto call = [&](uint32_t sid, uint32_t fn, uint32_t sendSize, uint32_t recvSize)
++        {
++            RpcRequest req{};
++            req.sid = sid;
++            req.function = fn;
++            req.send = {kSend, sendSize};
++            req.receive = {kRecv, recvSize};
++            const RpcResult res = iop.handleRpc(req);
++            require(res.handled, "CDVDFSV RPC was not handled");
++        };
++
++        // 0x80000592 init
++        call(0x80000592u, 0u, 0u, 16u);
++        require(host.guestWord(kRecv + 12u) == 0xFFu, "CDVDFSV init marker mismatch");
++
++        // 0x8000059A / 0x8000059C ready
++        call(0x8000059Au, 0u, 0u, 4u);
++        require(host.guestWord(kRecv) == 2u, "0x8000059A ready mismatch");
++        call(0x8000059Cu, 0u, 0u, 4u);
++        require(host.guestWord(kRecv) == 2u, "0x8000059C ready mismatch");
++
++        // 0x80000593 S-cmd: clock (0x01), dual info (0x27)
++        call(0x80000593u, 0x01u, 0u, 16u);
++        require(host.guestWord(kRecv) == 1u, "CDVDFSV clock status mismatch");
++        call(0x80000593u, 0x27u, 0u, 12u);
++        require(host.guestWord(kRecv) == 1u && host.guestWord(kRecv + 4u) == 1u &&
++                    host.guestWord(kRecv + 8u) == layer1Start,
++                "CDVDFSV dual layer info mismatch");
++
++        // 0x80000597 search (0x12C packet): layer 0 vs layer 1!
++        std::vector<uint8_t> pkt(0x12Cu, 0u);
++        const char path[] = "\\DIR\\SAME.BIN;1";
++        std::memcpy(pkt.data() + 0x24u, path, sizeof(path));
++        const uint32_t layer0 = 0u;
++        std::memcpy(pkt.data() + 0x128u, &layer0, 4u);
++        require(host.writeGuest(kSend, pkt.data(), pkt.size()), "write layer0 search packet");
++        call(0x80000597u, 0u, 0x12Cu, 4u);
++        require(host.guestWord(kRecv) == 1u, "layer 0 search failed");
++        require(host.guestWord(kSend + 0u) == disc_test::payload && host.guestWord(kSend + 4u) == 16u,
++                "layer 0 search lsn/size mismatch");
++
++        const uint32_t layer1 = 1u;
++        std::memcpy(pkt.data() + 0x128u, &layer1, 4u);
++        require(host.writeGuest(kSend, pkt.data(), pkt.size()), "write layer1 search packet");
++        call(0x80000597u, 0u, 0x12Cu, 4u);
++        require(host.guestWord(kRecv) == 1u, "layer 1 search failed");
++        require(host.guestWord(kSend + 0u) == layer1Start + disc_test::payload && host.guestWord(kSend + 4u) == 37u,
++                "layer 1 search lsn/size mismatch");
++
++        // 0x80000595 N-cmd: stream init (64 sectors, 4 banks -> full = (4-1)*(64/4) = 48), start, stat, read!
++        auto setNCmd = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++        {
++            host.putGuestWord(kSend + 0u, a);
++            host.putGuestWord(kSend + 4u, b);
++            host.putGuestWord(kSend + 8u, c);
++            host.putGuestWord(kSend + 12u, d);
++        };
++        setNCmd(64u, 4u, 0u, 5u); // StInit
++        call(0x80000595u, 0x09u, 16u, 4u);
++        setNCmd(0u, 0u, 0u, 6u); // StStat while stopped -> 0
++        call(0x80000595u, 0x09u, 16u, 4u);
++        require(host.guestWord(kRecv) == 0u, "stopped stream StStat must be 0");
++
++        setNCmd(layer1Start + disc_test::payload, 0u, 0u, 1u); // StStart on layer 1 payload
++        call(0x80000595u, 0x09u, 16u, 4u);
++        setNCmd(0u, 0u, 0u, 6u); // StStat -> 48
++        call(0x80000595u, 0x09u, 16u, 4u);
++        require(host.guestWord(kRecv) == 48u, "CDVDFSV StStat must be (banks-1)*(buf/banks) = 48");
++
++        setNCmd(0u, 1u, kData, 2u); // StRead 1 sector to kData
++        call(0x80000595u, 0x09u, 16u, 4u);
++        require(host.guestWord(kRecv) == 1u && host.guest[kData] == 0xB2u, "CDVDFSV StRead layer 1 bytes mismatch");
++
++        // 0x80000595 N-cmd 0x0D (read to IOP RAM)
++        setNCmd(disc_test::payload, 1u, 0x1000u, 0u);
++        call(0x80000595u, 0x0Du, 16u, 4u);
++        require(host.iopShadow[0x1000u] == 0xA1u, "CDVDFSV IOP read payload mismatch");
++
++        // Huge bad count must clamp cleanly without OOM.
++        setNCmd(disc_test::payload, 0x7FFFFFFFu, kData, 0u);
++        call(0x80000595u, 0x01u, 16u, 4u);
++        require(host.guest[kData] == 0xA1u, "CDVDFSV clamped EE read mismatch");
++    }
++
++    void testRomdirParser()
++    {
++        auto appendEntry = [](std::vector<uint8_t> &dir, std::string_view name, uint32_t size)
++        {
++            std::array<uint8_t, 16> entry{};
++            std::memcpy(entry.data(), name.data(), std::min<size_t>(name.size(), 10u));
++            entry[12] = static_cast<uint8_t>(size);
++            entry[13] = static_cast<uint8_t>(size >> 8u);
++            entry[14] = static_cast<uint8_t>(size >> 16u);
++            entry[15] = static_cast<uint8_t>(size >> 24u);
++            dir.insert(dir.end(), entry.begin(), entry.end());
++        };
++        auto pad16 = [](std::vector<uint8_t> &buf)
++        {
++            while ((buf.size() & 15u) != 0u)
++                buf.push_back(0u);
++        };
++
++        const std::vector<uint8_t> fakeCdvd = {0x7Fu, 'E', 'L', 'F', 1, 1, 1, 0};
++        const std::vector<uint8_t> fakeCustom = {0x7Fu, 'E', 'L', 'F', 2, 2, 2, 0};
++        const std::string btconf = "# comment\n@0\n!addr\nCDVDMAN\nCUSTOMMOD\nMISSINGROM\n";
++
++        // 5 entries + terminator = 6 * 16 = 96 bytes for ROMDIR itself.
++        std::vector<uint8_t> image;
++        appendEntry(image, "RESET", 0u);
++        appendEntry(image, "ROMDIR", 96u);
++        appendEntry(image, "CDVDMAN", static_cast<uint32_t>(fakeCdvd.size()));
++        appendEntry(image, "CUSTOMMOD", static_cast<uint32_t>(fakeCustom.size()));
++        appendEntry(image, "IOPBTCONF", static_cast<uint32_t>(btconf.size()));
++        appendEntry(image, "", 0u);
++        image.insert(image.end(), fakeCdvd.begin(), fakeCdvd.end());
++        pad16(image);
++        image.insert(image.end(), fakeCustom.begin(), fakeCustom.end());
++        pad16(image);
++        image.insert(image.end(), btconf.begin(), btconf.end());
++        pad16(image);
++
++        const romdir::Image parsed = romdir::parse(image.data(), image.size());
++        require(parsed.ok, "valid IOPRP ROMDIR failed to parse");
++        require(parsed.files.size() == 5u, "unexpected ROMDIR file count");
++        require(parsed.files[2].module && romdir::stoodIn("CDVDMAN"), "CDVDMAN should be recognized as native");
++        require(parsed.files[3].module && !romdir::stoodIn("CUSTOMMOD"), "CUSTOMMOD should not be native");
++        require(parsed.hasBootList && parsed.boot.size() == 3u &&
++                    parsed.boot[0] == "CDVDMAN" && parsed.boot[1] == "CUSTOMMOD" && parsed.boot[2] == "MISSINGROM",
++                "IOPBTCONF boot list mismatch");
++
++        const std::string desc = romdir::describe(parsed, "cdrom0:\\IOPRP300.IMG;1");
++        require(desc.find("holds 2 modules") != std::string::npos, "describe count mismatch");
++        require(desc.find("CUSTOMMOD*") != std::string::npos && desc.find("MISSINGROM?") != std::string::npos,
++                "describe boot marks mismatch");
++
++        // Malformed / truncated / overflow cases must be rejected cleanly.
++        require(!romdir::parse(nullptr, 0u).ok, "null buffer must fail");
++        require(!romdir::parse(image.data(), 16u).ok, "too short buffer must fail");
++        require(!romdir::parse(image.data(), image.size() - 32u).ok, "truncated image must fail");
++
++        std::vector<uint8_t> overflowImage = image;
++        overflowImage[32u + 12u] = 0xFFu;
++        overflowImage[32u + 13u] = 0xFFu;
++        overflowImage[32u + 14u] = 0xFFu;
++        overflowImage[32u + 15u] = 0x7Fu;
++        require(!romdir::parse(overflowImage.data(), overflowImage.size()).ok, "overflow file size must fail");
++    }
++}
++
++int main()
++{
++    const iop_test::Test tests[] = {
++        {"formatPs2ClockJst handles day, leap-year, month, and year rollovers", testClockJstRollover},
++        {"IOP sceSifCallRpc (ord 16), bind retry, and EE Scratchpad SIF DMA", testIopSifCallRpcAndScratchpadDma},
++        {"IOP cdvdman stream, clock, model, console ID, and sceCdSC ordinals", testCdvdmanOrdinalsAndStream},
++        {"CDVDFSV HLE RPC module (init/S/N/stream/DVD9 search/bounds)", testCdvdfsvHleRpc},
++        {"IOPRP ROMDIR parser and diagnostic description", testRomdirParser},
++    };
++    return iop_test::run(tests);
++}
+diff --git a/ps2xRuntime/include/runtime/ps2_rom_device.h b/ps2xRuntime/include/runtime/ps2_rom_device.h
+index d205f6a..1f7f183 100644
+--- a/ps2xRuntime/include/runtime/ps2_rom_device.h
++++ b/ps2xRuntime/include/runtime/ps2_rom_device.h
+@@ -26,0 +27,3 @@ public:
++    // Maps standard Sony disc boot prefixes (SCUS/SLUS/SLES/SLPS/SLPM/SLKA/SLAJ, etc.)
++    // to their single-letter ROMVER region code ('A', 'E', 'J', 'K', 'H'); unknown -> 'A'.
++    [[nodiscard]] static char deriveRegionFromBootName(std::string_view bootName) noexcept;
+@@ -28 +31,3 @@ public:
+-    bool configure(const ps2x::iop::GameIdentity &identity, std::string *error = nullptr);
++    bool configure(const ps2x::iop::GameIdentity &identity,
++                   std::string *error = nullptr,
++                   std::string_view fallbackBootName = {});
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index d95523c..b9316a3 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -5,0 +6 @@
++#include "ps2x/iop/ps2_cdvd.h"
+@@ -374 +375,17 @@ namespace ps2_stubs
+-        TODO_NAMED("sceCdRI", rdram, ctx, runtime);
++        (void)runtime;
++        const uint32_t bufAddr = getRegU32(ctx, 4);
++        const uint32_t statAddr = getRegU32(ctx, 5);
++        uint8_t *buf = bufAddr ? getMemPtr(rdram, bufAddr, ps2x::iop::kCdConsoleId.size()) : nullptr;
++        uint8_t *stat = statAddr ? getMemPtr(rdram, statAddr, sizeof(uint32_t)) : nullptr;
++        if (!buf || (statAddr && !stat))
++        {
++            setReturnS32(ctx, 0);
++            return;
++        }
++        std::memcpy(buf, ps2x::iop::kCdConsoleId.data(), ps2x::iop::kCdConsoleId.size());
++        if (stat)
++        {
++            const uint32_t zero = 0u;
++            std::memcpy(stat, &zero, sizeof(zero));
++        }
++        setReturnS32(ctx, 1);
+@@ -379 +396,17 @@ namespace ps2_stubs
+-        TODO_NAMED("sceCdRM", rdram, ctx, runtime);
++        (void)runtime;
++        const uint32_t bufAddr = getRegU32(ctx, 4);
++        const uint32_t statAddr = getRegU32(ctx, 5);
++        uint8_t *buf = bufAddr ? getMemPtr(rdram, bufAddr, sizeof(ps2x::iop::kCdModel)) : nullptr;
++        uint8_t *stat = statAddr ? getMemPtr(rdram, statAddr, sizeof(uint32_t)) : nullptr;
++        if (!buf || (statAddr && !stat))
++        {
++            setReturnS32(ctx, 0);
++            return;
++        }
++        std::memcpy(buf, ps2x::iop::kCdModel, sizeof(ps2x::iop::kCdModel));
++        if (stat)
++        {
++            const uint32_t zero = 0u;
++            std::memcpy(stat, &zero, sizeof(zero));
++        }
++        setReturnS32(ctx, 1);
+@@ -553,2 +586,3 @@ namespace ps2_stubs
+-        uint32_t clockAddr = getRegU32(ctx, 4);
+-        uint8_t *clockData = getMemPtr(rdram, clockAddr);
++        (void)runtime;
++        const uint32_t clockAddr = getRegU32(ctx, 4);
++        uint8_t *clockData = clockAddr ? getMemPtr(rdram, clockAddr, 8u) : nullptr;
+@@ -561,17 +595,7 @@ namespace ps2_stubs
+-        std::time_t now = std::time(nullptr);
+-        std::tm localTm{};
+-#ifdef _WIN32
+-        localtime_s(&localTm, &now);
+-#else
+-        localtime_r(&now, &localTm);
+-#endif
+-
+-        // sceCdCLOCK format (BCD fields).
+-        clockData[0] = 0;
+-        clockData[1] = toBcd(static_cast<uint32_t>(localTm.tm_sec));
+-        clockData[2] = toBcd(static_cast<uint32_t>(localTm.tm_min));
+-        clockData[3] = toBcd(static_cast<uint32_t>(localTm.tm_hour));
+-        clockData[4] = 0;
+-        clockData[5] = toBcd(static_cast<uint32_t>(localTm.tm_mday));
+-        clockData[6] = toBcd(static_cast<uint32_t>(localTm.tm_mon + 1));
+-        clockData[7] = toBcd(static_cast<uint32_t>((localTm.tm_year + 1900) % 100));
++        uint8_t clock[8]{};
++        if (!ps2x::iop::formatPs2ClockJst(static_cast<int64_t>(std::time(nullptr)), clock))
++        {
++            setReturnS32(ctx, 0);
++            return;
++        }
++        std::memcpy(clockData, clock, sizeof(clock));
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+index b1aa949..9a1cc25 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -4,0 +5 @@
++#include "../../ps2_disc.h"
+@@ -5,0 +7 @@
++#include "ps2x/iop/ps2_romdir.h"
+@@ -9,0 +12 @@
++#include <cctype>
+@@ -10,0 +14 @@
++#include <fstream>
+@@ -11,0 +16 @@
++#include <string>
+@@ -605,0 +611,123 @@ namespace ps2_stubs
++    namespace
++    {
++        bool startsWithIgnoreCase(std::string_view text, std::string_view prefix)
++        {
++            if (text.size() < prefix.size())
++                return false;
++            for (size_t i = 0u; i < prefix.size(); ++i)
++            {
++                if (std::tolower(static_cast<unsigned char>(text[i])) !=
++                    std::tolower(static_cast<unsigned char>(prefix[i])))
++                    return false;
++            }
++            return true;
++        }
++
++        std::string extractRebootImageToken(std::string_view commandLine)
++        {
++            size_t pos = 0u;
++            std::string fallback;
++            while (pos < commandLine.size())
++            {
++                while (pos < commandLine.size() && std::isspace(static_cast<unsigned char>(commandLine[pos])))
++                    ++pos;
++                if (pos >= commandLine.size())
++                    break;
++                const size_t start = pos;
++                while (pos < commandLine.size() && !std::isspace(static_cast<unsigned char>(commandLine[pos])))
++                    ++pos;
++                const std::string_view token = commandLine.substr(start, pos - start);
++                if (startsWithIgnoreCase(token, "rom0:"))
++                    continue;
++                if (startsWithIgnoreCase(token, "cdrom0:") ||
++                    startsWithIgnoreCase(token, "cdrom:") ||
++                    startsWithIgnoreCase(token, "host0:") ||
++                    startsWithIgnoreCase(token, "host:"))
++                {
++                    return std::string(token);
++                }
++                if (fallback.empty())
++                {
++                    std::string lower(token);
++                    for (char &ch : lower)
++                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++                    if (lower.find(".img") != std::string::npos)
++                        fallback.assign(token);
++                }
++            }
++            return fallback;
++        }
++
++        void logIopRebootImage(const uint8_t *rdram, uint32_t argAddr, PS2Runtime *runtime)
++        {
++            if (!rdram || argAddr == 0u)
++                return;
++
++            std::string arg;
++            arg.reserve(64u);
++            for (uint32_t i = 0u; i < 256u; ++i)
++            {
++                const uint8_t *byte = getConstMemPtr(rdram, argAddr + i);
++                if (!byte || *byte == 0u)
++                    break;
++                arg.push_back(static_cast<char>(*byte));
++            }
++            if (arg.empty())
++                return;
++
++            const std::string imageToken = extractRebootImageToken(arg);
++            if (imageToken.empty())
++                return;
++
++            constexpr size_t kMaxRebootImageBytes = 4u * 1024u * 1024u;
++            std::vector<uint8_t> imageBytes;
++            bool loaded = false;
++
++            if (const auto disc = ps2GetSharedDiscImage(); disc && disc->isOpen())
++            {
++                ps2x::iop::DiscFileEntry entry{};
++                if (disc->findFile(imageToken, entry, 0) && !entry.isDirectory && entry.size <= kMaxRebootImageBytes)
++                {
++                    const uint32_t sectorSize = ps2x::iop::Ps2DiscImage::kSectorSize;
++                    const uint32_t sectors = (entry.size + sectorSize - 1u) / sectorSize;
++                    imageBytes.resize(static_cast<size_t>(sectors) * sectorSize, 0u);
++                    if (sectors == 0u || disc->readSectors(entry.lbn, sectors, imageBytes.data()))
++                    {
++                        imageBytes.resize(entry.size);
++                        loaded = true;
++                    }
++                }
++            }
++
++            if (!loaded && runtime)
++            {
++                const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
++                const PS2VfsMounts mounts{paths.hostRoot, paths.cdRoot, paths.mcRoot};
++                std::filesystem::path hostPath;
++                if (runtime->vfs().resolveHostPath(imageToken, mounts, hostPath))
++                {
++                    std::error_code ec;
++                    const uint64_t fileSize = std::filesystem::file_size(hostPath, ec);
++                    if (!ec && fileSize <= kMaxRebootImageBytes)
++                    {
++                        std::ifstream in(hostPath, std::ios::binary);
++                        if (in)
++                        {
++                            imageBytes.resize(static_cast<size_t>(fileSize));
++                            if (fileSize == 0u || in.read(reinterpret_cast<char *>(imageBytes.data()), static_cast<std::streamsize>(fileSize)))
++                            {
++                                loaded = true;
++                            }
++                        }
++                    }
++                }
++            }
++
++            if (!loaded)
++                return;
++
++            const ps2x::iop::romdir::Image parsed = ps2x::iop::romdir::parse(imageBytes.data(), imageBytes.size());
++            std::cerr << ps2x::iop::romdir::describe(parsed, imageToken);
++        }
++    }
++
+@@ -607,0 +736 @@ namespace ps2_stubs
++        logIopRebootImage(rdram, getRegU32(ctx, 4), runtime);
+@@ -636,0 +766 @@ namespace ps2_stubs
++        logIopRebootImage(rdram, getRegU32(ctx, 4), runtime);
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
+index d6b7549..a5e9282 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
+@@ -164,0 +165 @@ struct RpcClientState
++    uint32_t activeDepth = 0;
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 0909da8..40cc976 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -152,0 +153,6 @@ namespace ps2_syscalls
++        uint32_t g_rpcNowaitNextToken = 1u;
++        // Per-client active NOWAIT token so overlapping calls on the same client cannot clear each other prematurely.
++        std::unordered_map<uint32_t, uint32_t> g_rpcNowaitTokenByClient;
++        std::unordered_map<uint32_t, uint32_t> g_rpcNowaitClientByToken;
++        uint32_t g_rpcOverlapWarnCount = 0u;
++
+@@ -236,0 +243,4 @@ namespace ps2_syscalls
++            g_rpcNowaitTokenByClient.clear();
++            g_rpcNowaitClientByToken.clear();
++            g_rpcNowaitNextToken = 1u;
++            g_rpcOverlapWarnCount = 0u;
+@@ -362 +371,0 @@ namespace ps2_syscalls
+-        std::unordered_set<uint32_t> g_rpcNowaitPending; // client addresses, guarded by g_rpc_mutex
+@@ -366,0 +376 @@ namespace ps2_syscalls
++            const uint32_t token = getRegU32(ctx, 6);
+@@ -369 +379,11 @@ namespace ps2_syscalls
+-                g_rpcNowaitPending.erase(getRegU32(ctx, 6));
++                const auto it = g_rpcNowaitClientByToken.find(token);
++                if (it != g_rpcNowaitClientByToken.end())
++                {
++                    const uint32_t clientPtr = it->second;
++                    g_rpcNowaitClientByToken.erase(it);
++                    const auto active = g_rpcNowaitTokenByClient.find(clientPtr);
++                    if (active != g_rpcNowaitTokenByClient.end() && active->second == token)
++                    {
++                        g_rpcNowaitTokenByClient.erase(active);
++                    }
++                }
+@@ -433,0 +454,4 @@ namespace ps2_syscalls
++            if (ps2IsScratchpadAddress(value))
++            {
++                return true;
++            }
+@@ -544,0 +569 @@ namespace ps2_syscalls
++        bool overlapping = false;
+@@ -547,0 +573,2 @@ namespace ps2_syscalls
++            overlapping = state.activeDepth != 0u || g_rpcNowaitTokenByClient.count(clientPtr) != 0u;
++            ++state.activeDepth;
+@@ -550,0 +578,5 @@ namespace ps2_syscalls
++            if ((mode & kSifRpcModeNowait) == 0u)
++            {
++                // A blocking call on this client supersedes any prior NOWAIT pending alarm state.
++                g_rpcNowaitTokenByClient.erase(clientPtr);
++            }
+@@ -560,0 +593,7 @@ namespace ps2_syscalls
++        if (overlapping && g_rpcOverlapWarnCount < 16u)
++        {
++            ++g_rpcOverlapWarnCount;
++            RUNTIME_LOG("[SifCallRpc] overlapping call on busy client=0x" << std::hex << clientPtr
++                                                                          << " sid=0x" << sid
++                                                                          << " fno=0x" << rpcNum << std::dec);
++        }
+@@ -683 +722,6 @@ namespace ps2_syscalls
+-                    g_rpc_clients[clientPtr].busy = false;
++                    auto &state = g_rpc_clients[clientPtr];
++                    if (state.activeDepth > 0u)
++                    {
++                        --state.activeDepth;
++                    }
++                    state.busy = state.activeDepth != 0u;
+@@ -783,0 +828 @@ namespace ps2_syscalls
++            uint32_t token = 0u;
+@@ -786 +831,7 @@ namespace ps2_syscalls
+-                g_rpcNowaitPending.insert(clientPtr);
++                token = g_rpcNowaitNextToken++;
++                if (token == 0u)
++                {
++                    token = g_rpcNowaitNextToken++;
++                }
++                g_rpcNowaitTokenByClient[clientPtr] = token;
++                g_rpcNowaitClientByToken[token] = clientPtr;
+@@ -788 +839 @@ namespace ps2_syscalls
+-            if (ee.setAlarm(kRpcNowaitTicks, kRpcNowaitTrampoline, clientPtr, getRegU32(ctx, 28), 0u) < 0)
++            if (ee.setAlarm(kRpcNowaitTicks, kRpcNowaitTrampoline, token, getRegU32(ctx, 28), 0u) < 0)
+@@ -791 +842,6 @@ namespace ps2_syscalls
+-                g_rpcNowaitPending.erase(clientPtr);
++                g_rpcNowaitClientByToken.erase(token);
++                const auto active = g_rpcNowaitTokenByClient.find(clientPtr);
++                if (active != g_rpcNowaitTokenByClient.end() && active->second == token)
++                {
++                    g_rpcNowaitTokenByClient.erase(active);
++                }
+@@ -925,0 +982,104 @@ namespace ps2_syscalls
++    bool invokeEeRpcServer(uint8_t *rdram,
++                           PS2Runtime *runtime,
++                           uint32_t serverAddr,
++                           uint32_t rpcNum,
++                           const void *sendData,
++                           size_t sendSize,
++                           void *recvData,
++                           size_t recvSize,
++                           size_t &replySize)
++    {
++        replySize = 0u;
++        if (!rdram || !runtime || serverAddr == 0u)
++        {
++            return false;
++        }
++        t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(
++            getMemPtr(rdram, serverAddr, sizeof(t_SifRpcServerData)));
++        if (!sd || sd->func == 0u || !runtime->hasFunction(sd->func))
++        {
++            return false;
++        }
++
++        const uint32_t func = sd->func;
++        const uint32_t buf = sd->buf;
++        if (sendSize != 0u)
++        {
++            if (!sendData || buf == 0u)
++            {
++                return false;
++            }
++            uint8_t *dstBuf = getMemPtr(rdram, buf, sendSize);
++            if (!dstBuf)
++            {
++                return false;
++            }
++            ps2TraceGuestRangeWrite(rdram, buf, static_cast<uint32_t>(sendSize), "IOP->EE RPC send", nullptr);
++            std::memcpy(dstBuf, sendData, sendSize);
++        }
++
++        sd->rpc_number = static_cast<int>(rpcNum);
++        sd->size = static_cast<int>(sendSize);
++        sd->rsize = static_cast<int>(recvSize);
++
++        R5900Context callCtx = runtime->cpu();
++        callCtx.pc = func;
++        SET_GPR_U32(&callCtx, 4, rpcNum);
++        SET_GPR_U32(&callCtx, 5, buf);
++        SET_GPR_U32(&callCtx, 6, static_cast<uint32_t>(sendSize));
++        SET_GPR_U32(&callCtx, 7, 0u);
++        uint32_t stackTop = runtime->eeScheduler().currentThreadId() > 0
++                                ? runtime->eeScheduler().invocationStackTop()
++                                : 0u;
++        if (stackTop == 0u)
++        {
++            stackTop = getRegU32(&callCtx, 29);
++        }
++        if (stackTop == 0u)
++        {
++            stackTop = PS2_RAM_SIZE - 0x400u;
++        }
++        SET_GPR_U32(&callCtx, 29, stackTop);
++        SET_GPR_U32(&callCtx, 31, 0u);
++
++        for (uint32_t hop = 0u; hop < 64u && callCtx.pc != 0u && runtime->hasFunction(callCtx.pc); ++hop)
++        {
++            const PS2Runtime::RecompiledFunction fn = runtime->lookupFunction(callCtx.pc);
++            if (!fn)
++            {
++                break;
++            }
++            const uint32_t prevPc = callCtx.pc;
++            fn(rdram, &callCtx, runtime);
++            if (callCtx.pc == prevPc)
++            {
++                break;
++            }
++        }
++
++        uint32_t resultPtr = getRegU32(&callCtx, 2);
++        if (resultPtr == 0u)
++        {
++            resultPtr = buf;
++        }
++        if (recvData && recvSize != 0u && resultPtr != 0u)
++        {
++            uint32_t offset = 0u;
++            bool scratch = false;
++            if (ps2ResolveGuestPointer(resultPtr, offset, scratch))
++            {
++                const size_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
++                const size_t avail = offset < limit ? std::min(recvSize, limit - offset) : 0u;
++                if (avail != 0u)
++                {
++                    if (const uint8_t *src = getConstMemPtr(rdram, resultPtr, avail))
++                    {
++                        std::memcpy(recvData, src, avail);
++                        replySize = avail;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
+@@ -936 +1096 @@ namespace ps2_syscalls
+-        setReturnS32(ctx, (it->second.busy || g_rpcNowaitPending.count(clientPtr) != 0u) ? 1 : 0);
++        setReturnS32(ctx, (it->second.busy || g_rpcNowaitTokenByClient.count(clientPtr) != 0u) ? 1 : 0);
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index ecb023d..9b80dc7 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -735,0 +736 @@ PS2IopHostAdapter::~PS2IopHostAdapter()
++    setPostSifCommands(false);
+@@ -765 +766,3 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
+-    if (size == 0)
++    uint32_t offset = 0u;
++    bool scratch = false;
++    if (!ps2ResolveGuestPointer(address, offset, scratch))
+@@ -767,2 +770 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
+-        begin = getMemPtr(rdram, address);
+-        return begin != nullptr;
++        return false;
+@@ -770 +772,2 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
+-    if (size - 1 > std::numeric_limits<uint32_t>::max() - address)
++    const size_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
++    if (size > limit || offset > limit - size)
+@@ -774,3 +777 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
+-    uint8_t *const first = getMemPtr(rdram, address);
+-    uint8_t *const last = getMemPtr(rdram, address + static_cast<uint32_t>(size - 1));
+-    if (!first || !last || last < first || static_cast<size_t>(last - first) != size - 1)
++    if (scratch)
+@@ -778 +779,11 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
+-        return false;
++        uint8_t *scratchpad = ps2GetScratchpadHostPtr();
++        if (!scratchpad)
++        {
++            scratchpad = m_runtime.memory().getScratchpad();
++        }
++        if (!scratchpad)
++        {
++            return false;
++        }
++        begin = scratchpad + offset;
++        return true;
+@@ -780 +791 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
+-    begin = first;
++    begin = rdram + offset;
+@@ -815 +826,3 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t
+-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
++        uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
++                                   ? m_activeRdram
++                                   : m_runtime.memory().getRDRAM();
+@@ -831 +844,3 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
+-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
++        uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
++                                   ? m_activeRdram
++                                   : m_runtime.memory().getRDRAM();
+@@ -1173,0 +1189,9 @@ namespace ps2_syscalls
++    bool invokeEeRpcServer(uint8_t *rdram,
++                           PS2Runtime *runtime,
++                           uint32_t serverAddr,
++                           uint32_t rpcNum,
++                           const void *sendData,
++                           size_t sendSize,
++                           void *recvData,
++                           size_t recvSize,
++                           size_t &replySize);
+@@ -1178 +1202,3 @@ bool PS2IopHostAdapter::lookupEeRpcServer(uint32_t sid, uint32_t &server, uint32
+-    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
++    uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
++                               ? m_activeRdram
++                               : m_runtime.memory().getRDRAM();
+@@ -1181,0 +1208,62 @@ bool PS2IopHostAdapter::lookupEeRpcServer(uint32_t sid, uint32_t &server, uint32
++bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
++                                        uint32_t rpcNum,
++                                        const void *sendData,
++                                        size_t sendSize,
++                                        void *recvData,
++                                        size_t recvSize,
++                                        size_t &replySize)
++{
++    replySize = 0u;
++    if (m_postSifCommands.load(std::memory_order_acquire) && ps2x::iop::onIopThread())
++    {
++        auto call = std::make_shared<PostedEeRpcCall>();
++        call->serverAddr = serverAddr;
++        call->rpcNum = rpcNum;
++        if (sendData && sendSize != 0u)
++        {
++            const auto *bytes = static_cast<const uint8_t *>(sendData);
++            call->sendData.assign(bytes, bytes + sendSize);
++        }
++        call->recvSize = recvSize;
++
++        bool wake = false;
++        {
++            std::lock_guard<std::mutex> lock(m_postMutex);
++            m_postedRpcCalls.push_back(call);
++            if (!m_postWakeQueued)
++            {
++                m_postWakeQueued = true;
++                wake = true;
++            }
++        }
++        if (wake)
++            m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
++
++        std::unique_lock<std::mutex> callLock(call->mutex);
++        call->cv.wait_for(callLock, std::chrono::milliseconds(250), [&]()
++                          { return call->done || !m_postSifCommands.load(std::memory_order_acquire); });
++        if (!call->done || !call->ok)
++            return false;
++        if (recvData && recvSize != 0u && !call->replyData.empty())
++        {
++            const size_t count = std::min(recvSize, call->replyData.size());
++            std::memcpy(recvData, call->replyData.data(), count);
++            replySize = count;
++        }
++        return true;
++    }
++
++    uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
++                               ? m_activeRdram
++                               : m_runtime.memory().getRDRAM();
++    return ps2_syscalls::invokeEeRpcServer(rdram,
++                                           &m_runtime,
++                                           serverAddr,
++                                           rpcNum,
++                                           sendData,
++                                           sendSize,
++                                           recvData,
++                                           recvSize,
++                                           replySize);
++}
++
+@@ -1191,0 +1280 @@ void PS2IopHostAdapter::setPostSifCommands(bool enable)
++    {
+@@ -1192,0 +1282,18 @@ void PS2IopHostAdapter::setPostSifCommands(bool enable)
++        return;
++    }
++    if (g_postAdapter.load(std::memory_order_acquire) == this)
++    {
++        g_postAdapter.store(nullptr, std::memory_order_release);
++    }
++    std::vector<std::shared_ptr<PostedEeRpcCall>> pendingCalls;
++    {
++        std::lock_guard<std::mutex> lock(m_postMutex);
++        pendingCalls.swap(m_postedRpcCalls);
++    }
++    for (const auto &call : pendingCalls)
++    {
++        std::lock_guard<std::mutex> callLock(call->mutex);
++        call->done = true;
++        call->ok = false;
++        call->cv.notify_all();
++    }
+@@ -1198,0 +1306 @@ void PS2IopHostAdapter::drainPosted()
++    std::vector<std::shared_ptr<PostedEeRpcCall>> rpcBatch;
+@@ -1201,0 +1310 @@ void PS2IopHostAdapter::drainPosted()
++        rpcBatch.swap(m_postedRpcCalls);
+@@ -1206,0 +1316,22 @@ void PS2IopHostAdapter::drainPosted()
++    for (const auto &call : rpcBatch)
++    {
++        std::vector<uint8_t> reply(call->recvSize, 0u);
++        size_t replySize = 0u;
++        const bool ok = ps2_syscalls::invokeEeRpcServer(rdram,
++                                                        &m_runtime,
++                                                        call->serverAddr,
++                                                        call->rpcNum,
++                                                        call->sendData.empty() ? nullptr : call->sendData.data(),
++                                                        call->sendData.size(),
++                                                        reply.empty() ? nullptr : reply.data(),
++                                                        reply.size(),
++                                                        replySize);
++        reply.resize(std::min(replySize, reply.size()));
++        {
++            std::lock_guard<std::mutex> callLock(call->mutex);
++            call->replyData = std::move(reply);
++            call->ok = ok;
++            call->done = true;
++        }
++        call->cv.notify_one();
++    }
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index db8538b..5d75154 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -5,0 +6 @@
++#include <condition_variable>
+@@ -7,0 +9 @@
++#include <memory>
+@@ -97,0 +100,7 @@ public:
++    bool callEeRpcServer(uint32_t serverAddr,
++                         uint32_t rpcNum,
++                         const void *sendData,
++                         size_t sendSize,
++                         void *recvData,
++                         size_t recvSize,
++                         size_t &replySize) override;
+@@ -116,0 +126,13 @@ private:
++    struct PostedEeRpcCall
++    {
++        uint32_t serverAddr = 0u;
++        uint32_t rpcNum = 0u;
++        std::vector<uint8_t> sendData;
++        size_t recvSize = 0u;
++        std::vector<uint8_t> replyData;
++        bool ok = false;
++        bool done = false;
++        std::mutex mutex;
++        std::condition_variable cv;
++    };
++
+@@ -120,0 +143 @@ private:
++    std::vector<std::shared_ptr<PostedEeRpcCall>> m_postedRpcCalls;
+diff --git a/ps2xRuntime/src/lib/ps2_rom_device.cpp b/ps2xRuntime/src/lib/ps2_rom_device.cpp
+index a72105b..f1b1449 100644
+--- a/ps2xRuntime/src/lib/ps2_rom_device.cpp
++++ b/ps2xRuntime/src/lib/ps2_rom_device.cpp
+@@ -57,0 +58,38 @@ namespace
++
++    char tryDeriveRegionFromBootName(std::string_view bootName) noexcept
++    {
++        // Strip path/device prefix (cdrom0:\, /, :) and optional ;1 version suffix.
++        if (const size_t sep = bootName.find_last_of("/\\:"); sep != std::string_view::npos)
++            bootName.remove_prefix(sep + 1u);
++        while (!bootName.empty() && std::isspace(static_cast<unsigned char>(bootName.front())))
++            bootName.remove_prefix(1u);
++        if (bootName.size() < 4u)
++            return '\0';
++
++        char prefix[4];
++        for (size_t i = 0u; i < 4u; ++i)
++        {
++            const unsigned char ch = static_cast<unsigned char>(bootName[i]);
++            if (!std::isalpha(ch))
++                return '\0';
++            prefix[i] = static_cast<char>(std::toupper(ch));
++        }
++        const std::string_view code(prefix, 4u);
++        if (code == "SCUS" || code == "SLUS" || code == "PBPX")
++            return 'A';
++        if (code == "SLES" || code == "SCES" || code == "SLED" || code == "SCED" || code == "PCPX")
++            return 'E';
++        if (code == "SLPS" || code == "SCPS" || code == "SLPM" || code == "SCPM" || code == "PAPX")
++            return 'J';
++        if (code == "SLKA" || code == "SCKA")
++            return 'K';
++        if (code == "SLAJ" || code == "SCAJ")
++            return 'H';
++        return '\0';
++    }
++}
++
++char PS2RomDevice::deriveRegionFromBootName(std::string_view bootName) noexcept
++{
++    const char region = tryDeriveRegionFromBootName(bootName);
++    return region != '\0' ? region : 'A';
+@@ -71 +109,3 @@ void PS2RomDevice::registerProfile(PS2RomProfile profile)
+-bool PS2RomDevice::configure(const ps2x::iop::GameIdentity &identity, std::string *error)
++bool PS2RomDevice::configure(const ps2x::iop::GameIdentity &identity,
++                             std::string *error,
++                             std::string_view fallbackBootName)
+@@ -77,0 +118,11 @@ bool PS2RomDevice::configure(const ps2x::iop::GameIdentity &identity, std::strin
++    // Update base ROMVER region byte from disc boot identity before explicit profiles mount.
++    char region = tryDeriveRegionFromBootName(identity.elfName);
++    if (region == '\0' && !fallbackBootName.empty())
++        region = tryDeriveRegionFromBootName(fallbackBootName);
++    if (region != '\0')
++    {
++        auto it = m_files.find(normalizePath("ROMVER"));
++        if (it != m_files.end() && it->second.size() > 4u)
++            it->second[4u] = static_cast<uint8_t>(region);
++    }
++
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index da4c9c6..4093df7 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1288,0 +1289,44 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
++    std::string discBootName;
++    if (const auto disc = ps2GetSharedDiscImage(); disc && disc->isOpen())
++    {
++        ps2x::iop::DiscFileEntry entry{};
++        if (disc->findFile("SYSTEM.CNF", entry, 0) && !entry.isDirectory && entry.size > 0u && entry.size <= 4096u)
++        {
++            const uint32_t sectorSize = ps2x::iop::Ps2DiscImage::kSectorSize;
++            const uint32_t sectors = (entry.size + sectorSize - 1u) / sectorSize;
++            std::vector<uint8_t> buf(static_cast<size_t>(sectors) * sectorSize, 0u);
++            if (disc->readSectors(entry.lbn, sectors, buf.data()))
++            {
++                const std::string_view text(reinterpret_cast<const char *>(buf.data()), entry.size);
++                size_t pos = 0u;
++                while (pos < text.size())
++                {
++                    size_t end = text.find('\n', pos);
++                    if (end == std::string_view::npos)
++                        end = text.size();
++                    std::string_view line = text.substr(pos, end - pos);
++                    pos = end + 1u;
++                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
++                        line.remove_suffix(1u);
++                    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
++                        line.remove_prefix(1u);
++                    if (line.size() >= 5u &&
++                        std::toupper(static_cast<unsigned char>(line[0])) == 'B' &&
++                        std::toupper(static_cast<unsigned char>(line[1])) == 'O' &&
++                        std::toupper(static_cast<unsigned char>(line[2])) == 'O' &&
++                        std::toupper(static_cast<unsigned char>(line[3])) == 'T' &&
++                        line[4] == '2')
++                    {
++                        if (const size_t eq = line.find('='); eq != std::string_view::npos)
++                        {
++                            std::string_view value = line.substr(eq + 1u);
++                            while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
++                                value.remove_prefix(1u);
++                            discBootName.assign(value);
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++    }
+@@ -1290 +1334 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+-    if (!m_romDevice.configure(identity, &romError))
++    if (!m_romDevice.configure(identity, &romError, discBootName))
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+index 6974254..670b30f 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+@@ -3,0 +4 @@
++#include <bit>
+@@ -9,0 +11,17 @@ namespace
++    // VUops.cpp fp_max/fp_min: reverse magnitude order on the negative half.
++    uint32_t vuOrderKey(float value)
++    {
++        const uint32_t bits = std::bit_cast<uint32_t>(value);
++        return bits & 0x80000000u ? ~bits : (bits ^ 0x80000000u);
++    }
++
++    float vuMaxFloat(float fs, float ft)
++    {
++        return vuOrderKey(fs) >= vuOrderKey(ft) ? fs : ft;
++    }
++
++    float vuMinFloat(float fs, float ft)
++    {
++        return vuOrderKey(fs) <= vuOrderKey(ft) ? fs : ft;
++    }
++
+@@ -102 +120 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-        float bc = broadcast(vt, op & 3);
++        const float bc = m_state.vf[ft][op & 3];
+@@ -104 +122 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-            result[c] = (vs[c] > bc) ? vs[c] : bc;
++            result[c] = vuMaxFloat(m_state.vf[fs][c], bc);
+@@ -113 +131 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-        float bc = broadcast(vt, op & 3);
++        const float bc = m_state.vf[ft][op & 3];
+@@ -115 +133 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-            result[c] = (vs[c] < bc) ? vs[c] : bc;
++            result[c] = vuMinFloat(m_state.vf[fs][c], bc);
+@@ -137 +155 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-            result[c] = (vs[c] > i) ? vs[c] : i;
++            result[c] = vuMaxFloat(m_state.vf[fs][c], m_state.i);
+@@ -147 +165 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-            result[c] = (vs[c] < i) ? vs[c] : i;
++            result[c] = vuMinFloat(m_state.vf[fs][c], m_state.i);
+@@ -207 +225 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-            result[c] = (vs[c] > vt[c]) ? vs[c] : vt[c];
++            result[c] = vuMaxFloat(m_state.vf[fs][c], m_state.vf[ft][c]);
+@@ -229 +247 @@ void VU1Interpreter::execUpper(uint32_t instr)
+-            result[c] = (vs[c] < vt[c]) ? vs[c] : vt[c];
++            result[c] = vuMinFloat(m_state.vf[fs][c], m_state.vf[ft][c]);
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index 69e7991..a627ba8 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -9,0 +10 @@
++#include "ps2x/iop/ps2_cdvd.h"
+@@ -1380,0 +1382,183 @@ void register_ps2_runtime_io_tests()
++
++        tc.Run("PS2RomDevice derives ROMVER region from disc boot identity and honors explicit profiles", [](TestCase &t)
++        {
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLUS_211.80"), 'A', "SLUS maps to A");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SCUS_971.29"), 'A', "SCUS maps to A");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLES_541.23"), 'E', "SLES maps to E");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPS_256.01"), 'J', "SLPS maps to J");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPM_662.75"), 'J', "SLPM maps to J");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'K', "SLKA maps to K");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLAJ_250.01"), 'H', "SLAJ maps to H");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("cdrom0:\\SLPM_662.75;1"), 'J', "cdrom0 prefix stripped");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("unknown.elf"), 'A', "unknown prefix defaults to A");
++
++            PS2RomDevice rom;
++            std::vector<uint8_t> romver;
++            t.IsTrue(rom.configure({"SLES_500.01", 0u, 0u}), "configure SLES");
++            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read SLES ROMVER");
++            t.Equals(static_cast<char>(romver[4]), 'E', "SLES updates ROMVER region byte to E");
++
++            t.IsTrue(rom.configure({"SLPM_600.01", 0u, 0u}), "configure SLPM");
++            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read SLPM ROMVER");
++            t.Equals(static_cast<char>(romver[4]), 'J', "SLPM updates ROMVER region byte to J");
++
++            // Fallback boot name from SYSTEM.CNF applies when elfName has no standard prefix.
++            t.IsTrue(rom.configure({"boot.elf", 0u, 0u}, nullptr, "cdrom0:\\SLKA_250.01;1"), "configure fallback boot name");
++            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read fallback ROMVER");
++            t.Equals(static_cast<char>(romver[4]), 'K', "fallback disc boot name sets ROMVER region K");
++
++            // Explicit profile must still win over derived region!
++            PS2RomProfile explicitProfile;
++            explicitProfile.id = "region-override-test";
++            explicitProfile.provider = "test-extension";
++            explicitProfile.matcher.elfName = "SLES_999.99";
++            explicitProfile.files["ROMVER"] = {'0', '2', '2', '0', 'J', 'C', '2', '0', '0', '6', '0', '2', '1', '0'};
++            PS2RomDevice::registerProfile(std::move(explicitProfile));
++            t.IsTrue(rom.configure({"SLES_999.99", 0u, 0u}), "configure explicit override");
++            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read overridden ROMVER");
++            t.Equals(static_cast<char>(romver[4]), 'J', "explicit ROM profile must override derived region");
++        });
++
++        tc.Run("EE sceCdRM, sceCdRI, and JST sceCdReadClock reply with valid retail formats", [](TestCase &t)
++        {
++            TestContext test;
++            constexpr uint32_t kModelAddr = GUEST_BUFFER_AREA_START;
++            constexpr uint32_t kIdAddr = GUEST_BUFFER_AREA_START + 0x20u;
++            constexpr uint32_t kStatusAddr = GUEST_BUFFER_AREA_START + 0x40u;
++            constexpr uint32_t kClockAddr = GUEST_BUFFER_AREA_START + 0x60u;
++
++            std::memset(test.rdram.data() + kModelAddr, 0xCC, 16u);
++            std::memset(test.rdram.data() + kIdAddr, 0xCC, 8u);
++            writeGuestU32(test.rdram.data(), kStatusAddr, 0xDEADBEEFu);
++
++            clearContext(test.ctx);
++            setRegU32(test.ctx, 4, kModelAddr);
++            setRegU32(test.ctx, 5, kStatusAddr);
++            ps2_stubs::sceCdRM(test.rdram.data(), &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRM should succeed");
++            t.Equals(readGuestU32(test.rdram.data(), kStatusAddr), 0u, "sceCdRM status should be 0");
++            t.Equals(std::memcmp(test.rdram.data() + kModelAddr, ps2x::iop::kCdModel, sizeof(ps2x::iop::kCdModel)), 0,
++                     "sceCdRM should write SCPH-39001 NUL-padded");
++
++            writeGuestU32(test.rdram.data(), kStatusAddr, 0xDEADBEEFu);
++            clearContext(test.ctx);
++            setRegU32(test.ctx, 4, kIdAddr);
++            setRegU32(test.ctx, 5, kStatusAddr);
++            ps2_stubs::sceCdRI(test.rdram.data(), &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRI should succeed");
++            t.Equals(readGuestU32(test.rdram.data(), kStatusAddr), 0u, "sceCdRI status should be 0");
++            t.Equals(std::memcmp(test.rdram.data() + kIdAddr, ps2x::iop::kCdConsoleId.data(), ps2x::iop::kCdConsoleId.size()), 0,
++                     "sceCdRI should write 8 zero bytes");
++
++            clearContext(test.ctx);
++            setRegU32(test.ctx, 4, kClockAddr);
++            ps2_stubs::sceCdReadClock(test.rdram.data(), &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdReadClock should succeed");
++            t.Equals(static_cast<uint32_t>(test.rdram[kClockAddr + 0u]), 0u, "clock status byte must be 0");
++            t.Equals(static_cast<uint32_t>(test.rdram[kClockAddr + 4u]), 0u, "clock pad byte must be 0");
++        });
++
++        tc.Run("EE SifCallRpc accepts Scratchpad 0x70000000 buffers and guards overlapping NOWAIT calls", [](TestCase &t)
++        {
++            TestContext test;
++            t.IsTrue(test.runtime.memory().initialize(), "initialize runtime memory");
++            uint8_t *rdram = test.runtime.memory().getRDRAM();
++            uint8_t *scratch = test.runtime.memory().getScratchpad();
++            ps2SetScratchpadHostPtr(scratch);
++            struct ClearScratch { ~ClearScratch() { ps2SetScratchpadHostPtr(nullptr); } } clearScratch;
++
++            constexpr uint32_t kQdAddr = 0x00028000u;
++            constexpr uint32_t kSdAddr = 0x00028100u;
++            constexpr uint32_t kSdFuncAddr = 0x00028180u;
++            constexpr uint32_t kClientAddr = 0x00028200u;
++            constexpr uint32_t kServerBufAddr = 0x00028300u;
++            constexpr uint32_t kSid = 0x20000555u;
++            constexpr uint32_t kSidFunc = 0x20000556u;
++            constexpr uint32_t kSpSend = 0x70000100u;
++            constexpr uint32_t kSpRecv = 0x70000200u;
++            constexpr uint32_t kStack = 0x00080000u;
++
++            SifInitRpc(rdram, &test.ctx, &test.runtime);
++            setRegU32(test.ctx, 4, kQdAddr);
++            setRegU32(test.ctx, 5, 1u);
++            SifSetRpcQueue(rdram, &test.ctx, &test.runtime);
++
++            setRegU32(test.ctx, 29, kStack);
++            writeGuestU32(rdram, kStack + 0x10u, 0u);
++            writeGuestU32(rdram, kStack + 0x14u, 0u);
++            writeGuestU32(rdram, kStack + 0x18u, kQdAddr);
++            setRegU32(test.ctx, 4, kSdAddr);
++            setRegU32(test.ctx, 5, kSid);
++            setRegU32(test.ctx, 6, 0u);
++            setRegU32(test.ctx, 7, kServerBufAddr);
++            SifRegisterRpc(rdram, &test.ctx, &test.runtime);
++
++            // Second EE server with a live callback for IOP -> EE callEeRpcServer verification.
++            test.runtime.registerFunction(0x00123000u, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *) {
++                const uint32_t buf = ::getRegU32(ctx, 5);
++                const uint32_t inWord = readGuestU32(ram, buf);
++                writeGuestU32(ram, buf, inWord ^ 0xA5A5A5A5u);
++                setRegU32(*ctx, 2, buf);
++                ctx->pc = ::getRegU32(ctx, 31);
++            });
++            setRegU32(test.ctx, 4, kSdFuncAddr);
++            setRegU32(test.ctx, 5, kSidFunc);
++            setRegU32(test.ctx, 6, 0x00123000u);
++            setRegU32(test.ctx, 7, kServerBufAddr);
++            SifRegisterRpc(rdram, &test.ctx, &test.runtime);
++
++            setRegU32(test.ctx, 4, kClientAddr);
++            setRegU32(test.ctx, 5, kSid);
++            setRegU32(test.ctx, 6, 0u);
++            SifBindRpc(rdram, &test.ctx, &test.runtime);
++
++            // Seed Scratchpad send buffer and invoke SifCallRpc with Scratchpad send & recv buffers!
++            const uint32_t magic = 0x12345678u;
++            std::memcpy(scratch + 0x100u, &magic, sizeof(magic));
++            std::memset(scratch + 0x200u, 0, 4u);
++            setRegU32(test.ctx, 4, kClientAddr);
++            setRegU32(test.ctx, 5, 1u);
++            setRegU32(test.ctx, 6, 1u); // NOWAIT
++            setRegU32(test.ctx, 7, kSpSend);
++            setRegU32(test.ctx, 8, 4u);
++            setRegU32(test.ctx, 9, kSpRecv);
++            setRegU32(test.ctx, 10, 4u);
++            setRegU32(test.ctx, 11, 0u);
++            setRegU32(test.ctx, 29, kStack);
++            writeGuestU32(rdram, kStack + 0x00u, 0u);
++            SifCallRpc(rdram, &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 0, "SifCallRpc with Scratchpad send/recv should succeed");
++            t.Equals(readGuestU32(rdram, kServerBufAddr), magic, "Scratchpad send buffer copied into server buf");
++            uint32_t recvWord = 0u;
++            std::memcpy(&recvWord, scratch + 0x200u, sizeof(recvWord));
++            t.Equals(recvWord, magic, "Scratchpad recv buffer received echoed payload");
++
++            // Overlapping NOWAIT call on the same clientPtr must stay busy cleanly.
++            setRegU32(test.ctx, 4, kClientAddr);
++            SifCheckStatRpc(rdram, &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 1, "first NOWAIT call marks client busy");
++
++            setRegU32(test.ctx, 4, kClientAddr);
++            setRegU32(test.ctx, 5, 2u);
++            setRegU32(test.ctx, 6, 1u); // second overlapping NOWAIT
++            setRegU32(test.ctx, 7, kSpSend);
++            setRegU32(test.ctx, 8, 4u);
++            setRegU32(test.ctx, 9, kSpRecv);
++            setRegU32(test.ctx, 10, 4u);
++            setRegU32(test.ctx, 11, 0u);
++            SifCallRpc(rdram, &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 0, "overlapping NOWAIT SifCallRpc should succeed");
++
++            setRegU32(test.ctx, 4, kClientAddr);
++            SifCheckStatRpc(rdram, &test.ctx, &test.runtime);
++            t.Equals(getRegS32(&test.ctx, 2), 1, "client remains busy after overlapping NOWAIT");
++
++            // Test PS2IopHostAdapter::callEeRpcServer directly (IOP -> EE path).
++            PS2IopHostAdapter host(test.runtime);
++            uint32_t outWord = 0u;
++            size_t replySize = 0u;
++            t.IsTrue(host.callEeRpcServer(kSdFuncAddr, 9u, &magic, sizeof(magic), &outWord, sizeof(outWord), replySize),
++                     "PS2IopHostAdapter::callEeRpcServer should invoke EE server function");
++            t.Equals(replySize, sizeof(outWord), "EE server reply size mismatch");
++            t.Equals(outWord, magic ^ 0xA5A5A5A5u, "EE server transformed reply mismatch");
++        });
+diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
+index 0754b69..c2098f4 100644
+--- a/ps2xTest/src/ps2_vu1_tests.cpp
++++ b/ps2xTest/src/ps2_vu1_tests.cpp
+@@ -1,0 +2 @@
++#include "ps2_runtime_macros.h"
+@@ -1714,0 +1716,73 @@ void register_ps2_vu1_tests()
++
++        tc.Run("VU MAX/MINI opcodes and SIMD macros compare raw sign-magnitude integer bits", [](TestCase &t)
++        {
++            const auto fromBits = [](uint32_t bits) {
++                float f = 0.0f;
++                std::memcpy(&f, &bits, sizeof(f));
++                return f;
++            };
++            const auto toBits = [](float f) {
++                uint32_t bits = 0u;
++                std::memcpy(&bits, &f, sizeof(bits));
++                return bits;
++            };
++
++            struct PairCase
++            {
++                uint32_t a;
++                uint32_t b;
++                uint32_t expectedMax;
++                uint32_t expectedMin;
++                const char *label;
++            };
++            const PairCase cases[] = {
++                {0x7FFFFFFFu, 0x7F800001u, 0x7FFFFFFFu, 0x7F800001u, "exp=255 positive values"},
++                {0xFFFFFFFFu, 0xBF800000u, 0xBF800000u, 0xFFFFFFFFu, "exp=255 negative vs -1.0"},
++                {0x00000000u, 0x80000000u, 0x00000000u, 0x80000000u, "+0.0 vs -0.0"},
++                {0x80000000u, 0x00000000u, 0x00000000u, 0x80000000u, "-0.0 vs +0.0"},
++                {0x00000001u, 0x00000000u, 0x00000001u, 0x00000000u, "+denormal vs +0.0"},
++                {0x80000001u, 0x80000000u, 0x80000000u, 0x80000001u, "-denormal vs -0.0"},
++                {0xBF800000u, 0xC0000000u, 0xBF800000u, 0xC0000000u, "-1.0 vs -2.0"},
++                {0x7F800001u, 0x7F800001u, 0x7F800001u, 0x7F800001u, "identical exp=255 tie"},
++            };
++
++            // Verify ps2_vu_max_ps / ps2_vu_min_ps macros in ps2_runtime_macros.h.
++            for (const PairCase &c : cases)
++            {
++                const __m128 va = _mm_set1_ps(fromBits(c.a));
++                const __m128 vb = _mm_set1_ps(fromBits(c.b));
++                alignas(16) float maxOut[4]{};
++                alignas(16) float minOut[4]{};
++                _mm_store_ps(maxOut, ps2_vu_max_ps(va, vb));
++                _mm_store_ps(minOut, ps2_vu_min_ps(va, vb));
++                t.Equals(toBits(maxOut[0]), c.expectedMax, c.label);
++                t.Equals(toBits(minOut[0]), c.expectedMin, c.label);
++            }
++
++            // Verify all 6 VU1Interpreter upper opcodes: MAX, MINI, MAXbc, MINIbc, MAXi, MINIi.
++            Vu1Fixture fx;
++            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
++
++            auto runUpperPair = [&](uint8_t op, uint32_t aBits, uint32_t bBits, bool useI) -> uint32_t {
++                std::memset(fx.code, 0, 64u);
++                writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpper(op, 0x8u, 2u, 1u, 3u));
++                VU1Interpreter vu1;
++                vu1.state().vf[1][0] = fromBits(aBits);
++                vu1.state().vf[2][0] = fromBits(bBits);
++                vu1.state().vf[2][1] = fromBits(bBits);
++                if (useI)
++                    vu1.state().i = fromBits(bBits);
++                vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 5u);
++                return toBits(vu1.state().vf[3][0]);
++            };
++
++            for (const PairCase &c : cases)
++            {
++                t.Equals(runUpperPair(0x2Bu, c.a, c.b, false), c.expectedMax, "VU1 MAX raw bits");
++                t.Equals(runUpperPair(0x2Fu, c.a, c.b, false), c.expectedMin, "VU1 MINI raw bits");
++                t.Equals(runUpperPair(0x11u, c.a, c.b, false), c.expectedMax, "VU1 MAXy raw bits");
++                t.Equals(runUpperPair(0x15u, c.a, c.b, false), c.expectedMin, "VU1 MINIy raw bits");
++                t.Equals(runUpperPair(0x1Du, c.a, c.b, true), c.expectedMax, "VU1 MAXi raw bits");
++                t.Equals(runUpperPair(0x1Fu, c.a, c.b, true), c.expectedMin, "VU1 MINIi raw bits");
++            }
++        });

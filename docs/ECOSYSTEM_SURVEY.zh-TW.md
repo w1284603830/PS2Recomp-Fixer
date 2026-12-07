@@ -189,3 +189,24 @@ Play! 是 HLE BIOS 的模擬器，其 IOP 函式庫 HLE 可作為解譯路線的
 | 2Tie/mh1j | `3bc790783e` | 2026-11-08 |
 | ps2dev/ps2sdk | `0c36f32d9a` | 2026-11-11 |
 | jpd002/Play- | `1f27232772` | 2026-10-24 |
+
+## 2026-12-07 補充 — exoteric33/ps2-native-recomp
+
+11 月的表格記錄 `0cc2658`（2026-11-11，共 232 個追蹤檔案）。12 月 6 日的 HEAD 為 `f6d3068`，共 351 個檔案。
+依原調查的程式與腳本副檔名計算，另計根目錄的 `CMakeLists.txt`，共 332 檔、106,783 行非空白程式與腳本（約 10.7 萬行）。[兩版差異](https://github.com/exoteric33/ps2-native-recomp/compare/0cc2658...f6d3068)
+
+- **光碟工具。** 新增的 `recomp/chdunpack/` 是自含、多執行緒的 C++ CHD v5 解包器。`tools/ps2_disc_toolkit/` 可讀取
+  ISO、BIN+CUE、CSO 和 CHD。單檔封裝支援直接儲存的 `PS2PACK1` 與分塊壓縮的 `PS2PACK2`。[解包器](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/recomp/chdunpack/chdunpack.cpp) · [光碟工具](https://github.com/exoteric33/ps2-native-recomp/tree/f6d3068/tools/ps2_disc_toolkit)
+- **EE 與 VU。** 新增的 R5900 EE 解譯器 `runtime/src/interp.cpp` 可接手尚未翻譯的程式碼，並可用 `PS2_INTERP_RANGE`
+  指定解譯的位址範圍，以二分法定位差異。核心新增 `LoadExecPS2`、`ExecPS2` 的客體程式接續執行。EE／VU 即時編譯在
+  11 月已有實作，這次 EE 編譯器可重用先前翻譯的映像。[派發](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/dispatch.cpp) · [核心](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/kernel.cpp) · [EE 即時編譯](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/ee_live.cpp)
+- **記憶卡。** 兩版都透過 SIO2 裝置 `0x81` 模擬 8 MiB 的原始 `.ps2` 記憶卡，支援逐頁 ECC 驗證、寫入落盤後原子替換
+  （POSIX 使用 `fsync`）、備份輪替與檔案鎖。12 月新增唯讀的 FAT 與目錄讀取器，可從卡片載入程式和 IOP 映像。
+  [SIO2](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/iop/sio2.cpp) · [記憶卡檔案系統](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/iop/mcfs.cpp)
+- **補丁、音訊與主機控制。** `scripts/pnach.py` 與 `host/stretch.cpp` 在 11 月版即已存在（於 `f6d3068` 逐位元組相同）：
+  前者可下載 PCSX2 `.pnach` 並靜態修補 ELF（包含擴展 BSS 對應區段與增設 code cave），後者實作無外部相依的 WSOLA 音訊時間伸縮。
+  12 月新增的 `pace.hpp`、`stick_map.hpp`、`hide_home.hpp` 分別處理畫面節奏、類比搖桿映射與記錄中的家目錄遮蔽。
+  [補丁工具](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/scripts/pnach.py) · [音訊](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/host/stretch.cpp) · [兩版差異](https://github.com/exoteric33/ps2-native-recomp/compare/0cc2658...f6d3068)
+- **圖形與相容性。** 實驗性的 GPU 路徑 `hwdraw.cpp` 有擴充。上游記載此路徑在部分場景會耗盡記憶體，作者對照的每個場景也都是
+  PCSX2 較快。**62 款遊戲可執行到已測進度、35 款開箱可跑、54/55 個 `ps2autotests` 輸出與主機一致，均為上游作者自述。**
+  本次調查只核對原始碼。[GPU 實作](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/runtime/src/gs/gpu/hwdraw.cpp) · [作者測試紀錄](https://github.com/exoteric33/ps2-native-recomp/blob/f6d3068/README.md)

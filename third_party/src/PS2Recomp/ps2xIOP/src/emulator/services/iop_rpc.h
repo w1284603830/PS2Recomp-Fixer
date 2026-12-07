@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -48,9 +49,17 @@ namespace ps2x::iop::detail
     public:
         IopRpcBridge(IopHost &host, IopMemory &memory, IopKernel &kernel) noexcept;
 
+        struct CompletionCallback
+        {
+            uint32_t function = 0u;
+            uint32_t gp = 0u;
+            uint32_t argument = 0u;
+        };
+
         void reset();
         [[nodiscard]] bool dispatchSifManImport(uint16_t ordinal, IopCpuState &cpu);
         [[nodiscard]] bool dispatchSifCmdImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
+        [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request, IopGuestExecutor &executor);
         void onSifTransfer(const SifTransfer &transfer);
         void removeServersInRange(uint32_t base, uint32_t size);
@@ -107,6 +116,7 @@ namespace ps2x::iop::detail
         bool m_sifInitialized = false;
         std::unordered_set<uint32_t> m_boundEeSids; // [DoD] for logging the first IOP->EE bind per SID
         bool m_warnedCallRpc = false;
+        std::optional<CompletionCallback> m_pendingCallback;
         std::unordered_map<uint32_t, int> m_queueThreads;                 // queue data address -> serving thread
         std::unordered_map<uint32_t, std::deque<uint64_t>> m_queuedByQueue; // queue data address -> waiting calls
         std::unordered_map<uint64_t, QueuedCall> m_queuedCalls;

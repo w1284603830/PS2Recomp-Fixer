@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -52,6 +53,8 @@ namespace ps2x::iop
         // The fifth argument is carried in $t0 by the EE n32 ABI
         std::array<uint32_t, 5> arguments{};
     };
+
+    class Ps2DiscImage;
 
     class IopHost
     {
@@ -102,6 +105,7 @@ namespace ps2x::iop
             (void)frames;
         }
 
+        virtual std::shared_ptr<Ps2DiscImage> sharedDiscImage() const { return nullptr; }
         virtual std::string hostPath(HostPathKind kind) const = 0;
         virtual std::string translateGuestPath(std::string_view path) const = 0;
         virtual uint64_t openHostFile(std::string_view path) = 0;
@@ -142,6 +146,26 @@ namespace ps2x::iop
         {
             (void)sid;
             server = buff = cbuff = 0u;
+            return false;
+        }
+
+        // IOP client -> EE server RPC call (sceSifCallRpc, sifcmd ordinal 16).
+        // Default keeps hosts that do not emulate EE-side RPC servers source-compatible.
+        virtual bool callEeRpcServer(uint32_t serverAddr,
+                                     uint32_t rpcNum,
+                                     const void *sendData,
+                                     size_t sendSize,
+                                     void *recvData,
+                                     size_t recvSize,
+                                     size_t &replySize)
+        {
+            (void)serverAddr;
+            (void)rpcNum;
+            (void)sendData;
+            (void)sendSize;
+            (void)recvData;
+            (void)recvSize;
+            replySize = 0u;
             return false;
         }
 

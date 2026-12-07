@@ -1,5 +1,6 @@
 #include "ps2_iop_host.h"
 #include "ps2_iop_post.h"
+#include "ps2_disc.h"
 #include "ps2x/iop/iop_subsystem.h"
 
 #include "ps2_runtime.h"
@@ -9,18 +10,20 @@
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
 #include "ps2_host_backend.h"
-#include "ps2_output_resampler.h"
+#include "ps2_audio_stretch_bridge.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -116,6 +119,11 @@ namespace
             return trace != nullptr && *trace != '\0';
         }();
         return on;
+    }
+
+    double steadySeconds()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     uint64_t dodSteadyNs()
@@ -338,13 +346,8 @@ namespace
         return true;
     }();
 
-    // [DoD] Host output of the emulated SPU2 (ran-j/PS2Recomp#308 plays it through PS2AudioBackend; kept here so the
-    // runtime header every generated file includes does not change). The IOP thread queues 48 kHz stereo; raylib's
-    // audio thread plays it from a ring. Playback starts with 100 ms queued, which absorbs a stall of the game (a
-    // shader compile, a slow frame) up to that long; an underrun fades the last sample out over 5 ms instead of
-    // cutting to zero (the click), waits for 100 ms again and fades back in. A backlog over 300 ms drops the oldest
-    // audio down to 150 ms.
-    // DOD_SPU2_WAV=<file> also records the output; DOD_SPU2_STATS=1 prints level, queue and glitch counts every 5 s.
+    // [Fixer] The IOP producer feeds the host resampler and WSOLA pipe. The device callback
+    // consumes the pipe. Opting out selects the original ring, 100 ms priming and 5 ms fades.
     class DodSpu2Output
     {
     public:
@@ -372,13 +375,28 @@ namespace
                     return;
                 if (!IsAudioDeviceReady())
                     return;
+                if (ps2sound::stretchEnabled())
+                    m_stretch.emplace();
+                const char *linear = std::getenv("DOD_AUDIO_LINEAR");
+                m_linearOutput = linear && linear[0] == '1';
+                static std::FILE *const outputRecording = []() -> std::FILE * {
+                    const char *path = std::getenv("DOD_SPU2_OUT_WAV");
+                    return path && *path ? std::fopen(path, "wb") : nullptr;
+                }();
+                m_outWav = outputRecording;
                 m_opened = true;
                 SetAudioStreamBufferSizeDefault(1024);
                 m_stream = LoadAudioStream(kRate, 16, 2);
                 s_active.store(this);
                 SetAudioStreamCallback(m_stream, &DodSpu2Output::callback);
                 PlayAudioStream(m_stream);
-                std::fprintf(stderr, "[spu2] host audio stream opened (48 kHz stereo)\n");
+                std::fprintf(stderr, "[spu2] host audio stream opened (48 kHz stereo, stretch=%s)\n", m_stretch ? "on" : "off");
+            }
+            if (m_stretch)
+            {
+                m_stretch->push(m_resampler, samples, frames, steadySeconds(), m_linearOutput,
+                                [this](int16_t left, int16_t right) { recordOut(left, right); });
+                return;
             }
             std::lock_guard<std::mutex> lock(m_mutex);
             // Drift: the game's clock and the sound card's never run at exactly the same rate (with the vsync lock the
@@ -393,27 +411,8 @@ namespace
                 const double off = (static_cast<double>(m_queued) - static_cast<double>(kPrimeFrames)) / kRate;
                 step = 1.0 + std::clamp(off * 0.1, -0.005, 0.005);
             }
-            static const bool linearOutput = []() { const char *v = std::getenv("DOD_AUDIO_LINEAR"); return v && v[0] == '1'; }();
-            if (!linearOutput)
-                for (size_t i = 0; i < frames; ++i)
-                    m_resampler.push(samples[i * 2u], samples[i * 2u + 1u], step,
-                                     [this](int16_t left, int16_t right) { pushFrame(left, right); });
-            else
-            for (size_t i = 0; i < frames; ++i)
-            {
-                const int32_t left = samples[i * 2u];
-                const int32_t right = samples[i * 2u + 1u];
-                while (m_resamplePos < 1.0)
-                {
-                    const double t = m_resamplePos;
-                    pushFrame(static_cast<int16_t>(std::lround(m_prevLeft + (left - m_prevLeft) * t)),
-                              static_cast<int16_t>(std::lround(m_prevRight + (right - m_prevRight) * t)));
-                    m_resamplePos += step;
-                }
-                m_resamplePos -= 1.0;
-                m_prevLeft = left;
-                m_prevRight = right;
-            }
+            m_resampler.process(samples, frames, step, m_linearOutput,
+                                [this](int16_t left, int16_t right) { pushFrame(left, right); });
             if (m_queued > kMaxFrames)
             {
                 const size_t drop = m_queued - kTargetFrames;
@@ -448,8 +447,23 @@ namespace
                 StopAudioStream(m_stream);
                 UnloadAudioStream(m_stream);
             }
+            // [Fixer] The IOP producer has stopped and unloading has synchronized with the last callback.
+            m_stretch.reset();
+            m_resampler = {};
+            m_read = m_queued = 0u;
+            m_primed = false;
+            m_fadeIn = m_underruns = m_drops = 0u;
+            m_lastLeft = m_lastRight = 0;
+            m_traceLastCallback = m_traceMaxGap = m_traceStatusAt = 0.0;
+            m_traceLastFrames = m_traceCallbacks = 0u;
             m_opened = false;
+            if (m_outWav)
+                std::fflush(m_outWav);
             finishRecording();
+            m_wavBytes = 0u;
+            m_statFrames = 0u;
+            m_peak = 0;
+            m_sumSquares = 0.0;
         }
 
     private:
@@ -464,6 +478,9 @@ namespace
                 std::memset(out, 0, static_cast<size_t>(frames) * 4u);
                 return;
             }
+            if (self->m_stretch)
+                self->m_stretch->pipe.render(out, frames, steadySeconds());
+            else
             {
                 std::lock_guard<std::mutex> lock(self->m_mutex);
                 self->fill(out, frames);
@@ -534,16 +551,9 @@ namespace
             ++m_traceCallbacks;
             if (t - m_traceStatusAt >= 1.0)
             {
-                size_t queued;
-                uint32_t underruns, drops;
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    queued = m_queued;
-                    underruns = m_underruns;
-                    drops = m_drops;
-                }
-                g_dodAudioTrace.event("status: queue %zu ms, %u callbacks (longest gap %.1f ms), output underruns %u, drops %u",
-                                      queued * 1000u / kRate, m_traceCallbacks, m_traceMaxGap * 1000.0, underruns, drops);
+                const auto status = outputStatus();
+                g_dodAudioTrace.event("status: queue %zu ms, %u callbacks (longest gap %.1f ms), output underruns %" PRIu64 ", drops %" PRIu64 "%s",
+                                      status.queueMs, m_traceCallbacks, m_traceMaxGap * 1000.0, status.underruns, status.drops, status.tempo);
                 m_traceStatusAt = t;
                 m_traceCallbacks = 0u;
                 m_traceMaxGap = 0.0;
@@ -567,14 +577,10 @@ namespace
         // DOD_SPU2_OUT_WAV=<file>: raw 48 kHz stereo 16-bit of what goes into the host queue (after resampling).
         void recordOut(int16_t left, int16_t right)
         {
-            static std::FILE *const file = []() -> std::FILE * {
-                const char *path = std::getenv("DOD_SPU2_OUT_WAV");
-                return path && *path ? std::fopen(path, "wb") : nullptr;
-            }();
-            if (file)
+            if (m_outWav)
             {
                 const int16_t frame[2] = {left, right};
-                std::fwrite(frame, sizeof(frame), 1, file);
+                std::fwrite(frame, sizeof(frame), 1, m_outWav);
             }
         }
 
@@ -625,6 +631,29 @@ namespace
             m_wav = nullptr;
         }
 
+        struct OutputStatus
+        {
+            size_t queueMs;
+            uint64_t underruns, drops;
+            char tempo[32]{};
+        };
+
+        OutputStatus outputStatus()
+        {
+            if (m_stretch)
+            {
+                const auto &pipe = m_stretch->pipe;
+                const auto counts = pipe.stats();
+                OutputStatus status{static_cast<size_t>(std::max(0.0, pipe.queued_ms())), counts.dry, counts.dropped};
+                const double tempo = pipe.tempo();
+                if (tempo < 0.995)
+                    std::snprintf(status.tempo, sizeof(status.tempo), ", tempo %.2f", tempo);
+                return status;
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return {m_queued * 1000u / kRate, m_underruns, m_drops};
+        }
+
         void stats(const int16_t *samples, size_t frames)
         {
             static const bool enabled = []() { const char *v = std::getenv("DOD_SPU2_STATS"); return v && v[0] == '1'; }();
@@ -640,13 +669,9 @@ namespace
             if (m_statFrames >= kRate * 5u)
             {
                 const double rms = std::sqrt(m_sumSquares / static_cast<double>(m_statFrames * 2u));
-                size_t queued;
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    queued = m_queued;
-                }
-                std::fprintf(stderr, "[spu2] %zu frames: peak %d rms %.0f, queued %zu ms, underruns %u, drops %u\n",
-                             m_statFrames, m_peak, rms, queued * 1000u / kRate, m_underruns, m_drops);
+                const auto status = outputStatus();
+                std::fprintf(stderr, "[spu2] %zu frames: peak %d rms %.0f, queued %zu ms, underruns %" PRIu64 ", drops %" PRIu64 "%s\n",
+                             m_statFrames, m_peak, rms, status.queueMs, status.underruns, status.drops, status.tempo);
                 m_statFrames = 0u;
                 m_peak = 0;
                 m_sumSquares = 0.0;
@@ -662,9 +687,9 @@ namespace
         bool m_opened = false;
         uint32_t m_fadeIn = 0u;
         ps2audio::OutputResampler m_resampler;
-        double m_resamplePos = 0.0;  // linear output (DOD_AUDIO_LINEAR): position between the previous input frame and the next one
-        int32_t m_prevLeft = 0;
-        int32_t m_prevRight = 0;
+        std::optional<ps2sound::StretchBridge> m_stretch;
+        bool m_linearOutput = false;
+        std::FILE *m_outWav = nullptr;
         int32_t m_lastLeft = 0;
         int32_t m_lastRight = 0;
         AudioStream m_stream{};
@@ -708,6 +733,7 @@ PS2IopHostAdapter::PS2IopHostAdapter(PS2Runtime &runtime)
 
 PS2IopHostAdapter::~PS2IopHostAdapter()
 {
+    setPostSifCommands(false);
     g_dodSpu2Output.close(); // the IOP thread has stopped; the audio device closes after this
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     for (auto &[handle, file] : m_hostFiles)
@@ -737,22 +763,32 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
     {
         return false;
     }
-    if (size == 0)
-    {
-        begin = getMemPtr(rdram, address);
-        return begin != nullptr;
-    }
-    if (size - 1 > std::numeric_limits<uint32_t>::max() - address)
+    uint32_t offset = 0u;
+    bool scratch = false;
+    if (!ps2ResolveGuestPointer(address, offset, scratch))
     {
         return false;
     }
-    uint8_t *const first = getMemPtr(rdram, address);
-    uint8_t *const last = getMemPtr(rdram, address + static_cast<uint32_t>(size - 1));
-    if (!first || !last || last < first || static_cast<size_t>(last - first) != size - 1)
+    const size_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+    if (size > limit || offset > limit - size)
     {
         return false;
     }
-    begin = first;
+    if (scratch)
+    {
+        uint8_t *scratchpad = ps2GetScratchpadHostPtr();
+        if (!scratchpad)
+        {
+            scratchpad = m_runtime.memory().getScratchpad();
+        }
+        if (!scratchpad)
+        {
+            return false;
+        }
+        begin = scratchpad + offset;
+        return true;
+    }
+    begin = rdram + offset;
     return true;
 }
 
@@ -787,7 +823,9 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t 
     }
     if (size != 0)
     {
-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+        uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                                   ? m_activeRdram
+                                   : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::writeGuest", nullptr);
         std::memcpy(destination, source, size);
     }
@@ -803,7 +841,9 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
     }
     if (size != 0)
     {
-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+        uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                                   ? m_activeRdram
+                                   : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::zeroGuest", nullptr);
         std::memset(destination, 0, size);
     }
@@ -899,6 +939,11 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
                                             receive.size);
 }
 
+std::shared_ptr<ps2x::iop::Ps2DiscImage> PS2IopHostAdapter::sharedDiscImage() const
+{
+    return ps2GetSharedDiscImage();
+}
+
 std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
 {
     const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
@@ -907,7 +952,10 @@ std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
     case ps2x::iop::HostPathKind::CdRoot:
         return paths.cdRoot.string();
     case ps2x::iop::HostPathKind::CdImage:
-        return paths.cdImage.string();
+    {
+        const auto utf8 = paths.cdImage.u8string();
+        return {utf8.begin(), utf8.end()};
+    }
     case ps2x::iop::HostPathKind::HostRoot:
         return paths.hostRoot.string();
     case ps2x::iop::HostPathKind::MemoryCardRoot:
@@ -1138,12 +1186,85 @@ bool PS2IopHostAdapter::invokeGuestFunction(uint64_t callToken,
 namespace ps2_syscalls
 {
     bool findEeRpcServer(uint8_t *rdram, uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff);
+    bool invokeEeRpcServer(uint8_t *rdram,
+                           PS2Runtime *runtime,
+                           uint32_t serverAddr,
+                           uint32_t rpcNum,
+                           const void *sendData,
+                           size_t sendSize,
+                           void *recvData,
+                           size_t recvSize,
+                           size_t &replySize);
 }
 
 bool PS2IopHostAdapter::lookupEeRpcServer(uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff) const
 {
-    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+    uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                               ? m_activeRdram
+                               : m_runtime.memory().getRDRAM();
     return ps2_syscalls::findEeRpcServer(rdram, sid, server, buff, cbuff);
+}
+
+bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
+                                        uint32_t rpcNum,
+                                        const void *sendData,
+                                        size_t sendSize,
+                                        void *recvData,
+                                        size_t recvSize,
+                                        size_t &replySize)
+{
+    replySize = 0u;
+    if (m_postSifCommands.load(std::memory_order_acquire) && ps2x::iop::onIopThread())
+    {
+        auto call = std::make_shared<PostedEeRpcCall>();
+        call->serverAddr = serverAddr;
+        call->rpcNum = rpcNum;
+        if (sendData && sendSize != 0u)
+        {
+            const auto *bytes = static_cast<const uint8_t *>(sendData);
+            call->sendData.assign(bytes, bytes + sendSize);
+        }
+        call->recvSize = recvSize;
+
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lock(m_postMutex);
+            m_postedRpcCalls.push_back(call);
+            if (!m_postWakeQueued)
+            {
+                m_postWakeQueued = true;
+                wake = true;
+            }
+        }
+        if (wake)
+            m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
+
+        std::unique_lock<std::mutex> callLock(call->mutex);
+        call->cv.wait_for(callLock, std::chrono::milliseconds(250), [&]()
+                          { return call->done || !m_postSifCommands.load(std::memory_order_acquire); });
+        if (!call->done || !call->ok)
+            return false;
+        if (recvData && recvSize != 0u && !call->replyData.empty())
+        {
+            const size_t count = std::min(recvSize, call->replyData.size());
+            std::memcpy(recvData, call->replyData.data(), count);
+            replySize = count;
+        }
+        return true;
+    }
+
+    uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                               ? m_activeRdram
+                               : m_runtime.memory().getRDRAM();
+    return ps2_syscalls::invokeEeRpcServer(rdram,
+                                           &m_runtime,
+                                           serverAddr,
+                                           rpcNum,
+                                           sendData,
+                                           sendSize,
+                                           recvData,
+                                           recvSize,
+                                           replySize);
 }
 
 namespace
@@ -1156,21 +1277,64 @@ void PS2IopHostAdapter::setPostSifCommands(bool enable)
 {
     m_postSifCommands.store(enable, std::memory_order_release);
     if (enable)
+    {
         g_postAdapter.store(this, std::memory_order_release);
+        return;
+    }
+    if (g_postAdapter.load(std::memory_order_acquire) == this)
+    {
+        g_postAdapter.store(nullptr, std::memory_order_release);
+    }
+    std::vector<std::shared_ptr<PostedEeRpcCall>> pendingCalls;
+    {
+        std::lock_guard<std::mutex> lock(m_postMutex);
+        pendingCalls.swap(m_postedRpcCalls);
+    }
+    for (const auto &call : pendingCalls)
+    {
+        std::lock_guard<std::mutex> callLock(call->mutex);
+        call->done = true;
+        call->ok = false;
+        call->cv.notify_all();
+    }
 }
 
 void PS2IopHostAdapter::drainPosted()
 {
     // EE thread. Commands posted while this runs get their own wake-up event.
     std::vector<PostedSifCommand> batch;
+    std::vector<std::shared_ptr<PostedEeRpcCall>> rpcBatch;
     {
         std::lock_guard<std::mutex> lock(m_postMutex);
         batch.swap(m_posted);
+        rpcBatch.swap(m_postedRpcCalls);
         m_postWakeQueued = false;
     }
     uint8_t *const rdram = m_runtime.memory().getRDRAM();
     for (const PostedSifCommand &command : batch)
         (void)ps2_stubs::dispatchSifCommand(rdram, &m_runtime, command.commandId, command.packet.data(), command.packet.size());
+    for (const auto &call : rpcBatch)
+    {
+        std::vector<uint8_t> reply(call->recvSize, 0u);
+        size_t replySize = 0u;
+        const bool ok = ps2_syscalls::invokeEeRpcServer(rdram,
+                                                        &m_runtime,
+                                                        call->serverAddr,
+                                                        call->rpcNum,
+                                                        call->sendData.empty() ? nullptr : call->sendData.data(),
+                                                        call->sendData.size(),
+                                                        reply.empty() ? nullptr : reply.data(),
+                                                        reply.size(),
+                                                        replySize);
+        reply.resize(std::min(replySize, reply.size()));
+        {
+            std::lock_guard<std::mutex> callLock(call->mutex);
+            call->replyData = std::move(reply);
+            call->ok = ok;
+            call->done = true;
+        }
+        call->cv.notify_one();
+    }
 }
 
 void ps2IopDrainPosted(PS2Runtime &runtime)

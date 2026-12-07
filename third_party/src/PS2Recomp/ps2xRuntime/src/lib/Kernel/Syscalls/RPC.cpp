@@ -150,6 +150,12 @@ namespace ps2_syscalls
             return runtime->eeScheduler().signalSemaphore(static_cast<int>(semaId), true) >= 0;
         }
 
+        uint32_t g_rpcNowaitNextToken = 1u;
+        // Per-client active NOWAIT token so overlapping calls on the same client cannot clear each other prematurely.
+        std::unordered_map<uint32_t, uint32_t> g_rpcNowaitTokenByClient;
+        std::unordered_map<uint32_t, uint32_t> g_rpcNowaitClientByToken;
+        uint32_t g_rpcOverlapWarnCount = 0u;
+
     } // namespace
 
     void SifStopModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -234,6 +240,10 @@ namespace ps2_syscalls
         {
             g_rpc_servers.clear();
             g_rpc_clients.clear();
+            g_rpcNowaitTokenByClient.clear();
+            g_rpcNowaitClientByToken.clear();
+            g_rpcNowaitNextToken = 1u;
+            g_rpcOverlapWarnCount = 0u;
             g_rpc_next_id = 1;
             g_rpc_packet_index = 0;
             g_rpc_server_index = 0;
@@ -359,14 +369,24 @@ namespace ps2_syscalls
         // between polls, and those sleeps are when its ADX file threads get to read the disc.
         constexpr uint32_t kRpcNowaitTrampoline = 0x00001020u; // unused kernel-area address for a native function
         constexpr uint16_t kRpcNowaitTicks = 1u;
-        std::unordered_set<uint32_t> g_rpcNowaitPending; // client addresses, guarded by g_rpc_mutex
 
         // Native alarm handlers: like any guest function they end by returning to $ra.
         void rpcNowaitTrampoline(uint8_t *, R5900Context *ctx, PS2Runtime *)
         {
+            const uint32_t token = getRegU32(ctx, 6);
             {
                 std::lock_guard<std::mutex> lock(g_rpc_mutex);
-                g_rpcNowaitPending.erase(getRegU32(ctx, 6));
+                const auto it = g_rpcNowaitClientByToken.find(token);
+                if (it != g_rpcNowaitClientByToken.end())
+                {
+                    const uint32_t clientPtr = it->second;
+                    g_rpcNowaitClientByToken.erase(it);
+                    const auto active = g_rpcNowaitTokenByClient.find(clientPtr);
+                    if (active != g_rpcNowaitTokenByClient.end() && active->second == token)
+                    {
+                        g_rpcNowaitTokenByClient.erase(active);
+                    }
+                }
             }
             ctx->pc = getRegU32(ctx, 31);
         }
@@ -428,6 +448,10 @@ namespace ps2_syscalls
         const auto looksLikeGuestPointer = [](uint32_t value)
         {
             if (value == 0u)
+            {
+                return true;
+            }
+            if (ps2IsScratchpadAddress(value))
             {
                 return true;
             }
@@ -542,12 +566,20 @@ namespace ps2_syscalls
         client->hdr.mode = mode;
 
         uint32_t sid = 0u;
+        bool overlapping = false;
         {
             std::lock_guard<std::mutex> lock(g_rpc_mutex);
             auto &state = g_rpc_clients[clientPtr];
+            overlapping = state.activeDepth != 0u || g_rpcNowaitTokenByClient.count(clientPtr) != 0u;
+            ++state.activeDepth;
             state.busy = true;
             state.last_rpc = rpcNum;
             sid = state.sid;
+            if ((mode & kSifRpcModeNowait) == 0u)
+            {
+                // A blocking call on this client supersedes any prior NOWAIT pending alarm state.
+                g_rpcNowaitTokenByClient.erase(clientPtr);
+            }
             if (sid != 0u)
             {
                 const auto serverIt = g_rpc_servers.find(sid);
@@ -557,6 +589,13 @@ namespace ps2_syscalls
                     client->server = serverIt->second.sd_ptr;
                 }
             }
+        }
+        if (overlapping && g_rpcOverlapWarnCount < 16u)
+        {
+            ++g_rpcOverlapWarnCount;
+            RUNTIME_LOG("[SifCallRpc] overlapping call on busy client=0x" << std::hex << clientPtr
+                                                                          << " sid=0x" << sid
+                                                                          << " fno=0x" << rpcNum << std::dec);
         }
 
         const uint32_t serverPtr = client->server;
@@ -680,7 +719,12 @@ namespace ps2_syscalls
             {
                 {
                     std::lock_guard<std::mutex> lock(g_rpc_mutex);
-                    g_rpc_clients[clientPtr].busy = false;
+                    auto &state = g_rpc_clients[clientPtr];
+                    if (state.activeDepth > 0u)
+                    {
+                        --state.activeDepth;
+                    }
+                    state.busy = state.activeDepth != 0u;
                 }
                 SifRpcDebugEvent event = makeRpcDebugEvent("CallRpc", &base, runtime);
                 event.clientPtr = clientPtr;
@@ -781,14 +825,26 @@ namespace ps2_syscalls
             }
             EeScheduler &ee = runtime->eeScheduler();
             ee.bindMainContextForSyscall(*ctx, rdram);
+            uint32_t token = 0u;
             {
                 std::lock_guard<std::mutex> lock(g_rpc_mutex);
-                g_rpcNowaitPending.insert(clientPtr);
+                token = g_rpcNowaitNextToken++;
+                if (token == 0u)
+                {
+                    token = g_rpcNowaitNextToken++;
+                }
+                g_rpcNowaitTokenByClient[clientPtr] = token;
+                g_rpcNowaitClientByToken[token] = clientPtr;
             }
-            if (ee.setAlarm(kRpcNowaitTicks, kRpcNowaitTrampoline, clientPtr, getRegU32(ctx, 28), 0u) < 0)
+            if (ee.setAlarm(kRpcNowaitTicks, kRpcNowaitTrampoline, token, getRegU32(ctx, 28), 0u) < 0)
             {
                 std::lock_guard<std::mutex> lock(g_rpc_mutex);
-                g_rpcNowaitPending.erase(clientPtr);
+                g_rpcNowaitClientByToken.erase(token);
+                const auto active = g_rpcNowaitTokenByClient.find(clientPtr);
+                if (active != g_rpcNowaitTokenByClient.end() && active->second == token)
+                {
+                    g_rpcNowaitTokenByClient.erase(active);
+                }
             }
         }
     }
@@ -923,6 +979,110 @@ namespace ps2_syscalls
         return true;
     }
 
+    bool invokeEeRpcServer(uint8_t *rdram,
+                           PS2Runtime *runtime,
+                           uint32_t serverAddr,
+                           uint32_t rpcNum,
+                           const void *sendData,
+                           size_t sendSize,
+                           void *recvData,
+                           size_t recvSize,
+                           size_t &replySize)
+    {
+        replySize = 0u;
+        if (!rdram || !runtime || serverAddr == 0u)
+        {
+            return false;
+        }
+        t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(
+            getMemPtr(rdram, serverAddr, sizeof(t_SifRpcServerData)));
+        if (!sd || sd->func == 0u || !runtime->hasFunction(sd->func))
+        {
+            return false;
+        }
+
+        const uint32_t func = sd->func;
+        const uint32_t buf = sd->buf;
+        if (sendSize != 0u)
+        {
+            if (!sendData || buf == 0u)
+            {
+                return false;
+            }
+            uint8_t *dstBuf = getMemPtr(rdram, buf, sendSize);
+            if (!dstBuf)
+            {
+                return false;
+            }
+            ps2TraceGuestRangeWrite(rdram, buf, static_cast<uint32_t>(sendSize), "IOP->EE RPC send", nullptr);
+            std::memcpy(dstBuf, sendData, sendSize);
+        }
+
+        sd->rpc_number = static_cast<int>(rpcNum);
+        sd->size = static_cast<int>(sendSize);
+        sd->rsize = static_cast<int>(recvSize);
+
+        R5900Context callCtx = runtime->cpu();
+        callCtx.pc = func;
+        SET_GPR_U32(&callCtx, 4, rpcNum);
+        SET_GPR_U32(&callCtx, 5, buf);
+        SET_GPR_U32(&callCtx, 6, static_cast<uint32_t>(sendSize));
+        SET_GPR_U32(&callCtx, 7, 0u);
+        uint32_t stackTop = runtime->eeScheduler().currentThreadId() > 0
+                                ? runtime->eeScheduler().invocationStackTop()
+                                : 0u;
+        if (stackTop == 0u)
+        {
+            stackTop = getRegU32(&callCtx, 29);
+        }
+        if (stackTop == 0u)
+        {
+            stackTop = PS2_RAM_SIZE - 0x400u;
+        }
+        SET_GPR_U32(&callCtx, 29, stackTop);
+        SET_GPR_U32(&callCtx, 31, 0u);
+
+        for (uint32_t hop = 0u; hop < 64u && callCtx.pc != 0u && runtime->hasFunction(callCtx.pc); ++hop)
+        {
+            const PS2Runtime::RecompiledFunction fn = runtime->lookupFunction(callCtx.pc);
+            if (!fn)
+            {
+                break;
+            }
+            const uint32_t prevPc = callCtx.pc;
+            fn(rdram, &callCtx, runtime);
+            if (callCtx.pc == prevPc)
+            {
+                break;
+            }
+        }
+
+        uint32_t resultPtr = getRegU32(&callCtx, 2);
+        if (resultPtr == 0u)
+        {
+            resultPtr = buf;
+        }
+        if (recvData && recvSize != 0u && resultPtr != 0u)
+        {
+            uint32_t offset = 0u;
+            bool scratch = false;
+            if (ps2ResolveGuestPointer(resultPtr, offset, scratch))
+            {
+                const size_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+                const size_t avail = offset < limit ? std::min(recvSize, limit - offset) : 0u;
+                if (avail != 0u)
+                {
+                    if (const uint8_t *src = getConstMemPtr(rdram, resultPtr, avail))
+                    {
+                        std::memcpy(recvData, src, avail);
+                        replySize = avail;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     void SifCheckStatRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t clientPtr = getRegU32(ctx, 4);
@@ -933,7 +1093,7 @@ namespace ps2_syscalls
             setReturnS32(ctx, 0);
             return;
         }
-        setReturnS32(ctx, (it->second.busy || g_rpcNowaitPending.count(clientPtr) != 0u) ? 1 : 0);
+        setReturnS32(ctx, (it->second.busy || g_rpcNowaitTokenByClient.count(clientPtr) != 0u) ? 1 : 0);
     }
 
     void SifSetRpcQueue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

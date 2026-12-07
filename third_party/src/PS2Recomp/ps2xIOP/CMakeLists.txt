@@ -5,6 +5,14 @@ project(ps2xIOP LANGUAGES CXX)
 option(PS2X_IOP_BUILD_TESTS "Build ps2xIOP emulator smoke tests" OFF)
 
 add_library(ps2_iop STATIC
+    src/disc/ps2_disc_image.cpp
+    src/disc/chd_reader.cpp
+    src/disc/chd_inflate.cpp
+    src/disc/chd_codecs.cpp
+    src/disc/chd_flac.cpp
+    src/disc/chd_zstd.cpp
+    src/sio2/ps2_mc_card.cpp
+    src/sio2/ps2_mcfs.cpp
     src/ps2_path.cpp
     src/iop_module_manager.cpp
     src/iop_subsystem.cpp
@@ -16,6 +24,7 @@ add_library(ps2_iop STATIC
     src/emulator/core/iop_spu2.cpp
     src/emulator/services/iop_module_loader.cpp
     src/emulator/services/iop_rpc.cpp
+    src/emulator/services/ps2_romdir.cpp
     src/emulator/imports/iop_cdvd.cpp
     src/emulator/imports/iop_heaplib.cpp
     src/emulator/imports/iop_imports.cpp
@@ -27,6 +36,7 @@ add_library(ps2_iop STATIC
     src/emulator/imports/iop_sysmem.cpp
     src/emulator/imports/iop_timrman.cpp
     src/emulator/imports/iop_vblank.cpp
+    src/modules/cdvdfsv.cpp
     src/modules/dbcman.cpp
     src/modules/libsd.cpp
     src/modules/mcserv.cpp
@@ -41,6 +51,14 @@ target_include_directories(ps2_iop
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+
+if(NOT WIN32)
+    target_compile_definitions(ps2_iop PRIVATE _FILE_OFFSET_BITS=64)
+endif()
+
+if(MSVC)
+    target_compile_options(ps2_iop PUBLIC /utf-8)
+endif()
 
 add_library(ps2x::iop ALIAS ps2_iop)
 
@@ -74,6 +92,20 @@ if(PS2X_IOP_BUILD_TESTS)
     target_include_directories(ps2_iop_mailbox_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME ps2_iop_mailbox_tests COMMAND ps2_iop_mailbox_tests)
 
+    add_executable(ps2_iop_sif_dma_intr_tests tests/iop_sif_dma_intr_tests.cpp)
+    target_link_libraries(ps2_iop_sif_dma_intr_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_sif_dma_intr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_sif_dma_intr_tests COMMAND ps2_iop_sif_dma_intr_tests)
+
+    add_executable(ps2_iop_sio2_mc_tests tests/iop_sio2_mc_tests.cpp)
+    target_link_libraries(ps2_iop_sio2_mc_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_sio2_mc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_sio2_mc_tests COMMAND ps2_iop_sio2_mc_tests)
+
+    add_executable(ps2_iop_sif_cdvd_romdir_tests tests/iop_sif_cdvd_romdir_tests.cpp)
+    target_link_libraries(ps2_iop_sif_cdvd_romdir_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_sif_cdvd_romdir_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_sif_cdvd_romdir_tests COMMAND ps2_iop_sif_cdvd_romdir_tests)
 endif()
 
 install(TARGETS ps2_iop
