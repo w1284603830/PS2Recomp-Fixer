@@ -149,6 +149,26 @@ namespace ps2x::iop
             return false;
         }
 
+        // IOP client -> EE server RPC call (sceSifCallRpc, sifcmd ordinal 16).
+        // Default keeps hosts that do not emulate EE-side RPC servers source-compatible.
+        virtual bool callEeRpcServer(uint32_t serverAddr,
+                                     uint32_t rpcNum,
+                                     const void *sendData,
+                                     size_t sendSize,
+                                     void *recvData,
+                                     size_t recvSize,
+                                     size_t &replySize)
+        {
+            (void)serverAddr;
+            (void)rpcNum;
+            (void)sendData;
+            (void)sendSize;
+            (void)recvData;
+            (void)recvSize;
+            replySize = 0u;
+            return false;
+        }
+
         virtual void log(LogLevel level, std::string_view message) = 0;
     };
 }

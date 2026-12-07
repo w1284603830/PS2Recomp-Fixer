@@ -733,6 +733,7 @@ PS2IopHostAdapter::PS2IopHostAdapter(PS2Runtime &runtime)
 
 PS2IopHostAdapter::~PS2IopHostAdapter()
 {
+    setPostSifCommands(false);
     g_dodSpu2Output.close(); // the IOP thread has stopped; the audio device closes after this
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     for (auto &[handle, file] : m_hostFiles)
@@ -762,22 +763,32 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
     {
         return false;
     }
-    if (size == 0)
-    {
-        begin = getMemPtr(rdram, address);
-        return begin != nullptr;
-    }
-    if (size - 1 > std::numeric_limits<uint32_t>::max() - address)
+    uint32_t offset = 0u;
+    bool scratch = false;
+    if (!ps2ResolveGuestPointer(address, offset, scratch))
     {
         return false;
     }
-    uint8_t *const first = getMemPtr(rdram, address);
-    uint8_t *const last = getMemPtr(rdram, address + static_cast<uint32_t>(size - 1));
-    if (!first || !last || last < first || static_cast<size_t>(last - first) != size - 1)
+    const size_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+    if (size > limit || offset > limit - size)
     {
         return false;
     }
-    begin = first;
+    if (scratch)
+    {
+        uint8_t *scratchpad = ps2GetScratchpadHostPtr();
+        if (!scratchpad)
+        {
+            scratchpad = m_runtime.memory().getScratchpad();
+        }
+        if (!scratchpad)
+        {
+            return false;
+        }
+        begin = scratchpad + offset;
+        return true;
+    }
+    begin = rdram + offset;
     return true;
 }
 
@@ -812,7 +823,9 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t 
     }
     if (size != 0)
     {
-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+        uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                                   ? m_activeRdram
+                                   : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::writeGuest", nullptr);
         std::memcpy(destination, source, size);
     }
@@ -828,7 +841,9 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
     }
     if (size != 0)
     {
-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+        uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                                   ? m_activeRdram
+                                   : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::zeroGuest", nullptr);
         std::memset(destination, 0, size);
     }
@@ -1171,12 +1186,85 @@ bool PS2IopHostAdapter::invokeGuestFunction(uint64_t callToken,
 namespace ps2_syscalls
 {
     bool findEeRpcServer(uint8_t *rdram, uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff);
+    bool invokeEeRpcServer(uint8_t *rdram,
+                           PS2Runtime *runtime,
+                           uint32_t serverAddr,
+                           uint32_t rpcNum,
+                           const void *sendData,
+                           size_t sendSize,
+                           void *recvData,
+                           size_t recvSize,
+                           size_t &replySize);
 }
 
 bool PS2IopHostAdapter::lookupEeRpcServer(uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff) const
 {
-    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+    uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                               ? m_activeRdram
+                               : m_runtime.memory().getRDRAM();
     return ps2_syscalls::findEeRpcServer(rdram, sid, server, buff, cbuff);
+}
+
+bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
+                                        uint32_t rpcNum,
+                                        const void *sendData,
+                                        size_t sendSize,
+                                        void *recvData,
+                                        size_t recvSize,
+                                        size_t &replySize)
+{
+    replySize = 0u;
+    if (m_postSifCommands.load(std::memory_order_acquire) && ps2x::iop::onIopThread())
+    {
+        auto call = std::make_shared<PostedEeRpcCall>();
+        call->serverAddr = serverAddr;
+        call->rpcNum = rpcNum;
+        if (sendData && sendSize != 0u)
+        {
+            const auto *bytes = static_cast<const uint8_t *>(sendData);
+            call->sendData.assign(bytes, bytes + sendSize);
+        }
+        call->recvSize = recvSize;
+
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lock(m_postMutex);
+            m_postedRpcCalls.push_back(call);
+            if (!m_postWakeQueued)
+            {
+                m_postWakeQueued = true;
+                wake = true;
+            }
+        }
+        if (wake)
+            m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
+
+        std::unique_lock<std::mutex> callLock(call->mutex);
+        call->cv.wait_for(callLock, std::chrono::milliseconds(250), [&]()
+                          { return call->done || !m_postSifCommands.load(std::memory_order_acquire); });
+        if (!call->done || !call->ok)
+            return false;
+        if (recvData && recvSize != 0u && !call->replyData.empty())
+        {
+            const size_t count = std::min(recvSize, call->replyData.size());
+            std::memcpy(recvData, call->replyData.data(), count);
+            replySize = count;
+        }
+        return true;
+    }
+
+    uint8_t *const rdram = (m_activeRdram && !ps2x::iop::onIopThread())
+                               ? m_activeRdram
+                               : m_runtime.memory().getRDRAM();
+    return ps2_syscalls::invokeEeRpcServer(rdram,
+                                           &m_runtime,
+                                           serverAddr,
+                                           rpcNum,
+                                           sendData,
+                                           sendSize,
+                                           recvData,
+                                           recvSize,
+                                           replySize);
 }
 
 namespace
@@ -1189,21 +1277,64 @@ void PS2IopHostAdapter::setPostSifCommands(bool enable)
 {
     m_postSifCommands.store(enable, std::memory_order_release);
     if (enable)
+    {
         g_postAdapter.store(this, std::memory_order_release);
+        return;
+    }
+    if (g_postAdapter.load(std::memory_order_acquire) == this)
+    {
+        g_postAdapter.store(nullptr, std::memory_order_release);
+    }
+    std::vector<std::shared_ptr<PostedEeRpcCall>> pendingCalls;
+    {
+        std::lock_guard<std::mutex> lock(m_postMutex);
+        pendingCalls.swap(m_postedRpcCalls);
+    }
+    for (const auto &call : pendingCalls)
+    {
+        std::lock_guard<std::mutex> callLock(call->mutex);
+        call->done = true;
+        call->ok = false;
+        call->cv.notify_all();
+    }
 }
 
 void PS2IopHostAdapter::drainPosted()
 {
     // EE thread. Commands posted while this runs get their own wake-up event.
     std::vector<PostedSifCommand> batch;
+    std::vector<std::shared_ptr<PostedEeRpcCall>> rpcBatch;
     {
         std::lock_guard<std::mutex> lock(m_postMutex);
         batch.swap(m_posted);
+        rpcBatch.swap(m_postedRpcCalls);
         m_postWakeQueued = false;
     }
     uint8_t *const rdram = m_runtime.memory().getRDRAM();
     for (const PostedSifCommand &command : batch)
         (void)ps2_stubs::dispatchSifCommand(rdram, &m_runtime, command.commandId, command.packet.data(), command.packet.size());
+    for (const auto &call : rpcBatch)
+    {
+        std::vector<uint8_t> reply(call->recvSize, 0u);
+        size_t replySize = 0u;
+        const bool ok = ps2_syscalls::invokeEeRpcServer(rdram,
+                                                        &m_runtime,
+                                                        call->serverAddr,
+                                                        call->rpcNum,
+                                                        call->sendData.empty() ? nullptr : call->sendData.data(),
+                                                        call->sendData.size(),
+                                                        reply.empty() ? nullptr : reply.data(),
+                                                        reply.size(),
+                                                        replySize);
+        reply.resize(std::min(replySize, reply.size()));
+        {
+            std::lock_guard<std::mutex> callLock(call->mutex);
+            call->replyData = std::move(reply);
+            call->ok = ok;
+            call->done = true;
+        }
+        call->cv.notify_one();
+    }
 }
 
 void ps2IopDrainPosted(PS2Runtime &runtime)

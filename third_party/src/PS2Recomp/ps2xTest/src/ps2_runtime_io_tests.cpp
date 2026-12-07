@@ -7,6 +7,7 @@
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
 #include "ps2_host_os.h"
+#include "ps2x/iop/ps2_cdvd.h"
 #include "runtime/ee_scheduler.h"
 
 #include <filesystem>
@@ -1377,6 +1378,189 @@ void register_ps2_runtime_io_tests()
             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
                      "sceCdRead should copy sector data from the configured image");
             ps2ChangeCdImage({});
+        });
+
+        tc.Run("PS2RomDevice derives ROMVER region from disc boot identity and honors explicit profiles", [](TestCase &t)
+        {
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLUS_211.80"), 'A', "SLUS maps to A");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SCUS_971.29"), 'A', "SCUS maps to A");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLES_541.23"), 'E', "SLES maps to E");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPS_256.01"), 'J', "SLPS maps to J");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPM_662.75"), 'J', "SLPM maps to J");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'K', "SLKA maps to K");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLAJ_250.01"), 'H', "SLAJ maps to H");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("cdrom0:\\SLPM_662.75;1"), 'J', "cdrom0 prefix stripped");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("unknown.elf"), 'A', "unknown prefix defaults to A");
+
+            PS2RomDevice rom;
+            std::vector<uint8_t> romver;
+            t.IsTrue(rom.configure({"SLES_500.01", 0u, 0u}), "configure SLES");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read SLES ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'E', "SLES updates ROMVER region byte to E");
+
+            t.IsTrue(rom.configure({"SLPM_600.01", 0u, 0u}), "configure SLPM");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read SLPM ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'J', "SLPM updates ROMVER region byte to J");
+
+            // Fallback boot name from SYSTEM.CNF applies when elfName has no standard prefix.
+            t.IsTrue(rom.configure({"boot.elf", 0u, 0u}, nullptr, "cdrom0:\\SLKA_250.01;1"), "configure fallback boot name");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read fallback ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'K', "fallback disc boot name sets ROMVER region K");
+
+            // Explicit profile must still win over derived region!
+            PS2RomProfile explicitProfile;
+            explicitProfile.id = "region-override-test";
+            explicitProfile.provider = "test-extension";
+            explicitProfile.matcher.elfName = "SLES_999.99";
+            explicitProfile.files["ROMVER"] = {'0', '2', '2', '0', 'J', 'C', '2', '0', '0', '6', '0', '2', '1', '0'};
+            PS2RomDevice::registerProfile(std::move(explicitProfile));
+            t.IsTrue(rom.configure({"SLES_999.99", 0u, 0u}), "configure explicit override");
+            t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read overridden ROMVER");
+            t.Equals(static_cast<char>(romver[4]), 'J', "explicit ROM profile must override derived region");
+        });
+
+        tc.Run("EE sceCdRM, sceCdRI, and JST sceCdReadClock reply with valid retail formats", [](TestCase &t)
+        {
+            TestContext test;
+            constexpr uint32_t kModelAddr = GUEST_BUFFER_AREA_START;
+            constexpr uint32_t kIdAddr = GUEST_BUFFER_AREA_START + 0x20u;
+            constexpr uint32_t kStatusAddr = GUEST_BUFFER_AREA_START + 0x40u;
+            constexpr uint32_t kClockAddr = GUEST_BUFFER_AREA_START + 0x60u;
+
+            std::memset(test.rdram.data() + kModelAddr, 0xCC, 16u);
+            std::memset(test.rdram.data() + kIdAddr, 0xCC, 8u);
+            writeGuestU32(test.rdram.data(), kStatusAddr, 0xDEADBEEFu);
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kModelAddr);
+            setRegU32(test.ctx, 5, kStatusAddr);
+            ps2_stubs::sceCdRM(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRM should succeed");
+            t.Equals(readGuestU32(test.rdram.data(), kStatusAddr), 0u, "sceCdRM status should be 0");
+            t.Equals(std::memcmp(test.rdram.data() + kModelAddr, ps2x::iop::kCdModel, sizeof(ps2x::iop::kCdModel)), 0,
+                     "sceCdRM should write SCPH-39001 NUL-padded");
+
+            writeGuestU32(test.rdram.data(), kStatusAddr, 0xDEADBEEFu);
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kIdAddr);
+            setRegU32(test.ctx, 5, kStatusAddr);
+            ps2_stubs::sceCdRI(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRI should succeed");
+            t.Equals(readGuestU32(test.rdram.data(), kStatusAddr), 0u, "sceCdRI status should be 0");
+            t.Equals(std::memcmp(test.rdram.data() + kIdAddr, ps2x::iop::kCdConsoleId.data(), ps2x::iop::kCdConsoleId.size()), 0,
+                     "sceCdRI should write 8 zero bytes");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kClockAddr);
+            ps2_stubs::sceCdReadClock(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdReadClock should succeed");
+            t.Equals(static_cast<uint32_t>(test.rdram[kClockAddr + 0u]), 0u, "clock status byte must be 0");
+            t.Equals(static_cast<uint32_t>(test.rdram[kClockAddr + 4u]), 0u, "clock pad byte must be 0");
+        });
+
+        tc.Run("EE SifCallRpc accepts Scratchpad 0x70000000 buffers and guards overlapping NOWAIT calls", [](TestCase &t)
+        {
+            TestContext test;
+            t.IsTrue(test.runtime.memory().initialize(), "initialize runtime memory");
+            uint8_t *rdram = test.runtime.memory().getRDRAM();
+            uint8_t *scratch = test.runtime.memory().getScratchpad();
+            ps2SetScratchpadHostPtr(scratch);
+            struct ClearScratch { ~ClearScratch() { ps2SetScratchpadHostPtr(nullptr); } } clearScratch;
+
+            constexpr uint32_t kQdAddr = 0x00028000u;
+            constexpr uint32_t kSdAddr = 0x00028100u;
+            constexpr uint32_t kSdFuncAddr = 0x00028180u;
+            constexpr uint32_t kClientAddr = 0x00028200u;
+            constexpr uint32_t kServerBufAddr = 0x00028300u;
+            constexpr uint32_t kSid = 0x20000555u;
+            constexpr uint32_t kSidFunc = 0x20000556u;
+            constexpr uint32_t kSpSend = 0x70000100u;
+            constexpr uint32_t kSpRecv = 0x70000200u;
+            constexpr uint32_t kStack = 0x00080000u;
+
+            SifInitRpc(rdram, &test.ctx, &test.runtime);
+            setRegU32(test.ctx, 4, kQdAddr);
+            setRegU32(test.ctx, 5, 1u);
+            SifSetRpcQueue(rdram, &test.ctx, &test.runtime);
+
+            setRegU32(test.ctx, 29, kStack);
+            writeGuestU32(rdram, kStack + 0x10u, 0u);
+            writeGuestU32(rdram, kStack + 0x14u, 0u);
+            writeGuestU32(rdram, kStack + 0x18u, kQdAddr);
+            setRegU32(test.ctx, 4, kSdAddr);
+            setRegU32(test.ctx, 5, kSid);
+            setRegU32(test.ctx, 6, 0u);
+            setRegU32(test.ctx, 7, kServerBufAddr);
+            SifRegisterRpc(rdram, &test.ctx, &test.runtime);
+
+            // Second EE server with a live callback for IOP -> EE callEeRpcServer verification.
+            test.runtime.registerFunction(0x00123000u, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *) {
+                const uint32_t buf = ::getRegU32(ctx, 5);
+                const uint32_t inWord = readGuestU32(ram, buf);
+                writeGuestU32(ram, buf, inWord ^ 0xA5A5A5A5u);
+                setRegU32(*ctx, 2, buf);
+                ctx->pc = ::getRegU32(ctx, 31);
+            });
+            setRegU32(test.ctx, 4, kSdFuncAddr);
+            setRegU32(test.ctx, 5, kSidFunc);
+            setRegU32(test.ctx, 6, 0x00123000u);
+            setRegU32(test.ctx, 7, kServerBufAddr);
+            SifRegisterRpc(rdram, &test.ctx, &test.runtime);
+
+            setRegU32(test.ctx, 4, kClientAddr);
+            setRegU32(test.ctx, 5, kSid);
+            setRegU32(test.ctx, 6, 0u);
+            SifBindRpc(rdram, &test.ctx, &test.runtime);
+
+            // Seed Scratchpad send buffer and invoke SifCallRpc with Scratchpad send & recv buffers!
+            const uint32_t magic = 0x12345678u;
+            std::memcpy(scratch + 0x100u, &magic, sizeof(magic));
+            std::memset(scratch + 0x200u, 0, 4u);
+            setRegU32(test.ctx, 4, kClientAddr);
+            setRegU32(test.ctx, 5, 1u);
+            setRegU32(test.ctx, 6, 1u); // NOWAIT
+            setRegU32(test.ctx, 7, kSpSend);
+            setRegU32(test.ctx, 8, 4u);
+            setRegU32(test.ctx, 9, kSpRecv);
+            setRegU32(test.ctx, 10, 4u);
+            setRegU32(test.ctx, 11, 0u);
+            setRegU32(test.ctx, 29, kStack);
+            writeGuestU32(rdram, kStack + 0x00u, 0u);
+            SifCallRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "SifCallRpc with Scratchpad send/recv should succeed");
+            t.Equals(readGuestU32(rdram, kServerBufAddr), magic, "Scratchpad send buffer copied into server buf");
+            uint32_t recvWord = 0u;
+            std::memcpy(&recvWord, scratch + 0x200u, sizeof(recvWord));
+            t.Equals(recvWord, magic, "Scratchpad recv buffer received echoed payload");
+
+            // Overlapping NOWAIT call on the same clientPtr must stay busy cleanly.
+            setRegU32(test.ctx, 4, kClientAddr);
+            SifCheckStatRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "first NOWAIT call marks client busy");
+
+            setRegU32(test.ctx, 4, kClientAddr);
+            setRegU32(test.ctx, 5, 2u);
+            setRegU32(test.ctx, 6, 1u); // second overlapping NOWAIT
+            setRegU32(test.ctx, 7, kSpSend);
+            setRegU32(test.ctx, 8, 4u);
+            setRegU32(test.ctx, 9, kSpRecv);
+            setRegU32(test.ctx, 10, 4u);
+            setRegU32(test.ctx, 11, 0u);
+            SifCallRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "overlapping NOWAIT SifCallRpc should succeed");
+
+            setRegU32(test.ctx, 4, kClientAddr);
+            SifCheckStatRpc(rdram, &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "client remains busy after overlapping NOWAIT");
+
+            // Test PS2IopHostAdapter::callEeRpcServer directly (IOP -> EE path).
+            PS2IopHostAdapter host(test.runtime);
+            uint32_t outWord = 0u;
+            size_t replySize = 0u;
+            t.IsTrue(host.callEeRpcServer(kSdFuncAddr, 9u, &magic, sizeof(magic), &outWord, sizeof(outWord), replySize),
+                     "PS2IopHostAdapter::callEeRpcServer should invoke EE server function");
+            t.Equals(replySize, sizeof(outWord), "EE server reply size mismatch");
+            t.Equals(outWord, magic ^ 0xA5A5A5A5u, "EE server transformed reply mismatch");
         });
     });
 }

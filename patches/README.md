@@ -28,6 +28,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase1c_host_utils_202612
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase2b_runtime_disc_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3a_vu0_microvu_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3b_sio2_mc_2p_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4a_sif_cdvd_vu_20261207.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -43,3 +44,8 @@ the VU backend integration tests. The companion kzvu changes live in the separat
 Patch 20 (Phase 3B, Y2) adds two opt-in raw memory card slots, the read-only card filesystem reader, independent
 DualShock 2 input and rumble, and the IOP MMIO/DMA integration suite. The host runner examples and standalone
 durability tests live in the Fixer checkout.
+
+Patch 21 (Phase 4A, Y3) adds EE Scratchpad SIF buffer safety, IOP-to-EE `sceSifCallRpc` (sifcmd ordinal 16), per-client
+NOWAIT overlap tracking, JST UTC+9 clock rollover (`ps2_cdvd.h`), missing IOP `cdvdman` stream/control ordinals, the
+optional HLE `CDVDFSV` service, disc-region `rom0:ROMVER` derivation, the `IOPRP` ROMDIR diagnostic parser, and raw
+sign-magnitude integer comparison for `VU1Interpreter` `MAX`/`MINI` opcodes, plus the 9th IOP test suite.

@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "ps2_runtime_macros.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -1711,6 +1712,79 @@ void register_ps2_vu1_tests()
                      "reserved opcode should retain the diagnostic PC");
             t.Equals(vu1.state().vi[1], 0,
                      "instruction following a reserved opcode must not execute");
+        });
+
+        tc.Run("VU MAX/MINI opcodes and SIMD macros compare raw sign-magnitude integer bits", [](TestCase &t)
+        {
+            const auto fromBits = [](uint32_t bits) {
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(f));
+                return f;
+            };
+            const auto toBits = [](float f) {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &f, sizeof(bits));
+                return bits;
+            };
+
+            struct PairCase
+            {
+                uint32_t a;
+                uint32_t b;
+                uint32_t expectedMax;
+                uint32_t expectedMin;
+                const char *label;
+            };
+            const PairCase cases[] = {
+                {0x7FFFFFFFu, 0x7F800001u, 0x7FFFFFFFu, 0x7F800001u, "exp=255 positive values"},
+                {0xFFFFFFFFu, 0xBF800000u, 0xBF800000u, 0xFFFFFFFFu, "exp=255 negative vs -1.0"},
+                {0x00000000u, 0x80000000u, 0x00000000u, 0x80000000u, "+0.0 vs -0.0"},
+                {0x80000000u, 0x00000000u, 0x00000000u, 0x80000000u, "-0.0 vs +0.0"},
+                {0x00000001u, 0x00000000u, 0x00000001u, 0x00000000u, "+denormal vs +0.0"},
+                {0x80000001u, 0x80000000u, 0x80000000u, 0x80000001u, "-denormal vs -0.0"},
+                {0xBF800000u, 0xC0000000u, 0xBF800000u, 0xC0000000u, "-1.0 vs -2.0"},
+                {0x7F800001u, 0x7F800001u, 0x7F800001u, 0x7F800001u, "identical exp=255 tie"},
+            };
+
+            // Verify ps2_vu_max_ps / ps2_vu_min_ps macros in ps2_runtime_macros.h.
+            for (const PairCase &c : cases)
+            {
+                const __m128 va = _mm_set1_ps(fromBits(c.a));
+                const __m128 vb = _mm_set1_ps(fromBits(c.b));
+                alignas(16) float maxOut[4]{};
+                alignas(16) float minOut[4]{};
+                _mm_store_ps(maxOut, ps2_vu_max_ps(va, vb));
+                _mm_store_ps(minOut, ps2_vu_min_ps(va, vb));
+                t.Equals(toBits(maxOut[0]), c.expectedMax, c.label);
+                t.Equals(toBits(minOut[0]), c.expectedMin, c.label);
+            }
+
+            // Verify all 6 VU1Interpreter upper opcodes: MAX, MINI, MAXbc, MINIbc, MAXi, MINIi.
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            auto runUpperPair = [&](uint8_t op, uint32_t aBits, uint32_t bBits, bool useI) -> uint32_t {
+                std::memset(fx.code, 0, 64u);
+                writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpper(op, 0x8u, 2u, 1u, 3u));
+                VU1Interpreter vu1;
+                vu1.state().vf[1][0] = fromBits(aBits);
+                vu1.state().vf[2][0] = fromBits(bBits);
+                vu1.state().vf[2][1] = fromBits(bBits);
+                if (useI)
+                    vu1.state().i = fromBits(bBits);
+                vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 5u);
+                return toBits(vu1.state().vf[3][0]);
+            };
+
+            for (const PairCase &c : cases)
+            {
+                t.Equals(runUpperPair(0x2Bu, c.a, c.b, false), c.expectedMax, "VU1 MAX raw bits");
+                t.Equals(runUpperPair(0x2Fu, c.a, c.b, false), c.expectedMin, "VU1 MINI raw bits");
+                t.Equals(runUpperPair(0x11u, c.a, c.b, false), c.expectedMax, "VU1 MAXy raw bits");
+                t.Equals(runUpperPair(0x15u, c.a, c.b, false), c.expectedMin, "VU1 MINIy raw bits");
+                t.Equals(runUpperPair(0x1Du, c.a, c.b, true), c.expectedMax, "VU1 MAXi raw bits");
+                t.Equals(runUpperPair(0x1Fu, c.a, c.b, true), c.expectedMin, "VU1 MINIi raw bits");
+            }
         });
     });
 }

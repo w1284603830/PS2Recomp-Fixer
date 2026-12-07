@@ -55,6 +55,44 @@ namespace
         }
         return specificity;
     }
+
+    char tryDeriveRegionFromBootName(std::string_view bootName) noexcept
+    {
+        // Strip path/device prefix (cdrom0:\, /, :) and optional ;1 version suffix.
+        if (const size_t sep = bootName.find_last_of("/\\:"); sep != std::string_view::npos)
+            bootName.remove_prefix(sep + 1u);
+        while (!bootName.empty() && std::isspace(static_cast<unsigned char>(bootName.front())))
+            bootName.remove_prefix(1u);
+        if (bootName.size() < 4u)
+            return '\0';
+
+        char prefix[4];
+        for (size_t i = 0u; i < 4u; ++i)
+        {
+            const unsigned char ch = static_cast<unsigned char>(bootName[i]);
+            if (!std::isalpha(ch))
+                return '\0';
+            prefix[i] = static_cast<char>(std::toupper(ch));
+        }
+        const std::string_view code(prefix, 4u);
+        if (code == "SCUS" || code == "SLUS" || code == "PBPX")
+            return 'A';
+        if (code == "SLES" || code == "SCES" || code == "SLED" || code == "SCED" || code == "PCPX")
+            return 'E';
+        if (code == "SLPS" || code == "SCPS" || code == "SLPM" || code == "SCPM" || code == "PAPX")
+            return 'J';
+        if (code == "SLKA" || code == "SCKA")
+            return 'K';
+        if (code == "SLAJ" || code == "SCAJ")
+            return 'H';
+        return '\0';
+    }
+}
+
+char PS2RomDevice::deriveRegionFromBootName(std::string_view bootName) noexcept
+{
+    const char region = tryDeriveRegionFromBootName(bootName);
+    return region != '\0' ? region : 'A';
 }
 
 PS2RomDevice::PS2RomDevice()
@@ -68,12 +106,25 @@ void PS2RomDevice::registerProfile(PS2RomProfile profile)
     profileRegistry().push_back(std::move(profile));
 }
 
-bool PS2RomDevice::configure(const ps2x::iop::GameIdentity &identity, std::string *error)
+bool PS2RomDevice::configure(const ps2x::iop::GameIdentity &identity,
+                             std::string *error,
+                             std::string_view fallbackBootName)
 {
     m_files.clear();
     m_activeProfile.clear();
     m_activeProvider.clear();
     mountBaseProfile();
+
+    // Update base ROMVER region byte from disc boot identity before explicit profiles mount.
+    char region = tryDeriveRegionFromBootName(identity.elfName);
+    if (region == '\0' && !fallbackBootName.empty())
+        region = tryDeriveRegionFromBootName(fallbackBootName);
+    if (region != '\0')
+    {
+        auto it = m_files.find(normalizePath("ROMVER"));
+        if (it != m_files.end() && it->second.size() > 4u)
+            it->second[4u] = static_cast<uint8_t>(region);
+    }
 
     std::vector<PS2RomProfile> profiles;
     {

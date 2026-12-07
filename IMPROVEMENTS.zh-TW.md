@@ -353,3 +353,23 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
 
 一號手把保留鍵盤操作。第二支 SDL 或 raylib 手把具有獨立的按鍵、搖桿、模式及震動輸出。
 無視窗測試可設 `PS2_PAD2_CONNECTED=1` 模擬接上中立狀態的二號手把。`PS2_PAD_LOG=1` 可依埠記錄命令及按鍵、模式變化。
+
+## 29. Phase 4A SIF 完整性、CDVD/CDVDFSV/ROMVER/ROMDIR 與 VU MAX/MIN 修正（Y3，2026-12-07）
+
+- **SIF 完整性與 Scratchpad 邊界安全**：`PS2IopHostAdapter::guestRange` 與 EE `SifCallRpc` 接受合法的 EE Scratchpad 位址範圍
+  （`[0x70000000, 0x70004000)` 與 `0xF0000000` 別名），並嚴格拒絕跨過 16 KiB 邊界的區間。實作 IOP `sifcmd` #16
+  （`sceSifCallRpc`）經 `IopHost::callEeRpcServer` 呼叫 EE 端已註冊之 RPC 伺服器（同步模式於 EE 執行緒直接執行，多執行緒
+  IOP 模式透過 posted-work 佇列與條件變數安全轉交 EE 執行緒，並在關閉時安全喚醒），回寫回覆資料並排程 `endFunc(endParam)`。
+  未綁定時 `sceSifBindRpc` 會清除過期的 `buff`/`cbuff`/`server`；EE `SifCallRpc` 改以每客戶端 NOWAIT token 與重疊深度計數，
+  避免重疊呼叫彼此誤清狀態。
+- **CDVD / CDVDFSV / ROMVER / IOPRP ROMDIR**：新增共用純函式 `ps2x::iop::formatPs2ClockJst`（完整 UTC+9 日本時間跨日、
+  月底、閏年與跨年進位），統一套用於 EE `sceCdReadClock`、IOP `cdvdman` #24/#51 與 `CDVDFSV`。補齊 IOP `cdvdman`
+  串流（`56..61`）、`sceCdTrayReq`、`sceCdStop`、`sceCdRI`、`sceCdRM`、`sceCdPause`、`sceCdBreak`、`sceCdGetReadPos`、
+  `sceCdPowerOff`、`sceCdPOffCallback` 與遺漏之 `sceCdSC` 控制碼，以及 EE `sceCdRM`／`sceCdRI`。新增選用 HLE `CDVDFSV`
+  服務（`0x80000592..59C`，僅於載入 `CDVDFSV` 且未由實體 IRX 接手時生效），具分塊記憶體上限保護、DVD9 雙層搜尋與
+  `(banks - 1) * (buf / banks)` 之 `sceCdStStat`。`PS2RomDevice` 依標準 Sony 區碼前綴（若 ELF 無前綴則退回光碟 `SYSTEM.CNF`
+  之 `BOOT2`）決定預設 `rom0:ROMVER` 區域位元，且顯式 ROM profile 仍優先覆寫。新增 `ps2x::iop::romdir` 診斷解析器，
+  於 `sceSifRebootIop`／`sceSifResetIop` 記錄 `IOPRP` 模組清單與 `IOPBTCONF`。
+- **VU1 直譯器 `MAX`／`MINI` 整數符號大小比較**：六個 `VU1Interpreter` 指令（`MAXbc`、`MINIbc`、`MAXi`、`MINIi`、
+  `MAX`、`MINI`）改以未正規化的原始 32 位元符號大小整數順序比較，與硬體及 `ps2_vu_max_ps`／`ps2_vu_min_ps` 一致，正確處理
+  exponent=255、次正規數、`+0.0`/`-0.0` 與雙負數比較。

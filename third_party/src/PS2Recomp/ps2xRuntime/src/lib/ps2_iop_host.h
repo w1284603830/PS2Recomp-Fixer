@@ -3,8 +3,10 @@
 #include "ps2x/iop/iop_host.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -95,6 +97,13 @@ public:
                              uint32_t *resultAddress) override;
     bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize) override;
     bool lookupEeRpcServer(uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff) const override;
+    bool callEeRpcServer(uint32_t serverAddr,
+                         uint32_t rpcNum,
+                         const void *sendData,
+                         size_t sendSize,
+                         void *recvData,
+                         size_t recvSize,
+                         size_t &replySize) override;
 
     void log(ps2x::iop::LogLevel level, std::string_view message) override;
 
@@ -114,10 +123,24 @@ private:
         std::vector<uint8_t> packet;
     };
 
+    struct PostedEeRpcCall
+    {
+        uint32_t serverAddr = 0u;
+        uint32_t rpcNum = 0u;
+        std::vector<uint8_t> sendData;
+        size_t recvSize = 0u;
+        std::vector<uint8_t> replyData;
+        bool ok = false;
+        bool done = false;
+        std::mutex mutex;
+        std::condition_variable cv;
+    };
+
     PS2Runtime &m_runtime;
     std::atomic<bool> m_postSifCommands{false};
     std::mutex m_postMutex;
     std::vector<PostedSifCommand> m_posted;
+    std::vector<std::shared_ptr<PostedEeRpcCall>> m_postedRpcCalls;
     bool m_postWakeQueued = false;
     std::recursive_mutex m_callMutex;
     R5900Context *m_activeContext = nullptr;

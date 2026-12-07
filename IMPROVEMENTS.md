@@ -444,3 +444,26 @@ previous valid image even when scheduled backups are off.
 The first controller retains keyboard fallback. A second attached SDL or raylib gamepad supplies its own buttons,
 sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutral second pad for headless tests.
 `PS2_PAD_LOG=1` traces pad commands and mode or button changes by port.
+
+## 29. Phase 4A SIF completeness, CDVD/CDVDFSV/ROMVER/ROMDIR, and VU MAX/MIN (Y3, 2026-12-07)
+
+- **SIF completeness & Scratchpad safety**: `PS2IopHostAdapter::guestRange` and `SifCallRpc` now accept valid EE
+  Scratchpad spans (`[0x70000000, 0x70004000)` and its `0xF0000000` alias) while strictly rejecting cross-boundary
+  spans past 16 KiB. IOP `sifcmd` ordinal 16 (`sceSifCallRpc`) invokes registered EE RPC servers via
+  `IopHost::callEeRpcServer` (executing synchronously on the EE thread or marshalling safely through the posted-work
+  queue with shutdown-safe wakeup in threaded IOP mode), copies replies back into IOP RAM, and schedules `endFunc(endParam)`
+  completions. `sceSifBindRpc` clears stale `buff`/`cbuff`/`server` pointers when unbound, and EE `SifCallRpc` tracks
+  per-client NOWAIT tokens and active depth so overlapping calls cannot prematurely clear each other.
+- **CDVD / CDVDFSV / ROMVER / IOPRP ROMDIR**: Added `ps2x::iop::formatPs2ClockJst` (UTC+9 full date rollover across
+  day, month, leap-year, and year boundaries) shared across EE `sceCdReadClock`, IOP `cdvdman` ordinals 24/51, and
+  `CDVDFSV`. Implemented IOP `cdvdman` stream (`56..61`), `sceCdTrayReq`, `sceCdStop`, `sceCdRI`, `sceCdRM`,
+  `sceCdPause`, `sceCdBreak`, `sceCdGetReadPos`, `sceCdPowerOff`, `sceCdPOffCallback`, and missing `sceCdSC` controls,
+  plus EE `sceCdRM` / `sceCdRI`. Added optional HLE `CDVDFSV` service (`0x80000592..59C`, active only when `CDVDFSV`
+  is loaded without overriding guest-loaded IRXs) with chunked RAM-bounded sector reads, DVD9 layer search, and
+  `(banks - 1) * (buf / banks)` `sceCdStStat`. `PS2RomDevice` derives the base `rom0:ROMVER` region byte from standard
+  Sony boot prefixes (falling back to `SYSTEM.CNF` `BOOT2` when the ELF name has no prefix) before explicit profiles
+  override it. Added the `ps2x::iop::romdir` diagnostic parser to summarize `IOPRP` reboot images on `sceSifRebootIop`
+  / `sceSifResetIop`.
+- **VU1 interpreter `MAX` / `MINI` sign-magnitude bits**: All six `VU1Interpreter` `MAX`/`MINI` opcodes (`MAXbc`,
+  `MINIbc`, `MAXi`, `MINIi`, `MAX`, `MINI`) now compare raw unnormalized sign-magnitude integer bits, matching hardware
+  and `ps2_vu_max_ps`/`ps2_vu_min_ps` on exponent-255 values, denormals, signed zeros, and negative pairs.

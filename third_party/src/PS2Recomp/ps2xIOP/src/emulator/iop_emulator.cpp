@@ -445,9 +445,14 @@ namespace ps2x::iop::detail
                 // [DoD] sceSifRpcLoop serves requests on the calling thread (see IopRpcBridge::serviceRpcLoop).
                 if (call.ordinal == 22u && rpc.serviceRpcLoop(cpu, kernel.currentThreadId()))
                     return ImportDisposition::JumpToGuest;
-                return rpc.dispatchSifCmdImport(call.ordinal, cpu, totalCycles)
-                           ? ImportDisposition::Handled
-                           : ImportDisposition::Missing;
+                if (!rpc.dispatchSifCmdImport(call.ordinal, cpu, totalCycles))
+                    return ImportDisposition::Missing;
+                if (const auto callback = rpc.takeCompletionCallback())
+                {
+                    pendingGuestCallbacks.emplace(totalCycles,
+                        ScheduledGuestCallback{callback->function, callback->gp, callback->argument});
+                }
+                return ImportDisposition::Handled;
             }
             if (iequals(call.library, "intrman") && call.ordinal == 23u) // QueryIntrContext
             {

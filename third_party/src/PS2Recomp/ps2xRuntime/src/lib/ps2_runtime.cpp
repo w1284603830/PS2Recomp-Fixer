@@ -1286,8 +1286,52 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     identity.elfName = module.name;
     identity.entryPoint = m_cpuContext.pc;
     identity.crc32 = elfCrc32;
+    std::string discBootName;
+    if (const auto disc = ps2GetSharedDiscImage(); disc && disc->isOpen())
+    {
+        ps2x::iop::DiscFileEntry entry{};
+        if (disc->findFile("SYSTEM.CNF", entry, 0) && !entry.isDirectory && entry.size > 0u && entry.size <= 4096u)
+        {
+            const uint32_t sectorSize = ps2x::iop::Ps2DiscImage::kSectorSize;
+            const uint32_t sectors = (entry.size + sectorSize - 1u) / sectorSize;
+            std::vector<uint8_t> buf(static_cast<size_t>(sectors) * sectorSize, 0u);
+            if (disc->readSectors(entry.lbn, sectors, buf.data()))
+            {
+                const std::string_view text(reinterpret_cast<const char *>(buf.data()), entry.size);
+                size_t pos = 0u;
+                while (pos < text.size())
+                {
+                    size_t end = text.find('\n', pos);
+                    if (end == std::string_view::npos)
+                        end = text.size();
+                    std::string_view line = text.substr(pos, end - pos);
+                    pos = end + 1u;
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                        line.remove_suffix(1u);
+                    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                        line.remove_prefix(1u);
+                    if (line.size() >= 5u &&
+                        std::toupper(static_cast<unsigned char>(line[0])) == 'B' &&
+                        std::toupper(static_cast<unsigned char>(line[1])) == 'O' &&
+                        std::toupper(static_cast<unsigned char>(line[2])) == 'O' &&
+                        std::toupper(static_cast<unsigned char>(line[3])) == 'T' &&
+                        line[4] == '2')
+                    {
+                        if (const size_t eq = line.find('='); eq != std::string_view::npos)
+                        {
+                            std::string_view value = line.substr(eq + 1u);
+                            while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                                value.remove_prefix(1u);
+                            discBootName.assign(value);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     std::string romError;
-    if (!m_romDevice.configure(identity, &romError))
+    if (!m_romDevice.configure(identity, &romError, discBootName))
     {
         std::cerr << "[ROM0] failed to configure profile: " << romError << std::endl;
         return false;

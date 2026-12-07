@@ -29,6 +29,7 @@ namespace ps2x::iop::detail
         m_sifInitialized = true;
         m_boundEeSids.clear();
         m_warnedCallRpc = false;
+        m_pendingCallback.reset();
         m_queueThreads.clear();
         m_queuedByQueue.clear();
         m_queuedCalls.clear();
@@ -185,34 +186,131 @@ namespace ps2x::iop::detail
             constexpr uint64_t kReplyCycles = 0x4000u;
             const uint32_t client = cpu.gpr[4];
             const uint32_t sid = cpu.gpr[5];
-            uint32_t server = 0u, buff = 0u, cbuff = 0u;
-            if (client != 0u && m_memory.ownsRamRange(client, kClientSize))
+            if (client == 0u || !m_memory.ownsRamRange(client, kClientSize))
             {
-                if (m_host.lookupEeRpcServer(sid, server, buff, cbuff))
-                {
-                    m_memory.write32(client + 0x14u, buff);
-                    m_memory.write32(client + 0x18u, cbuff);
-                    if (m_boundEeSids.insert(sid).second)
-                    {
-                        char line[96];
-                        std::snprintf(line, sizeof(line), "[IOP] sceSifBindRpc sid=0x%08X -> EE server 0x%08X buff=0x%08X", sid, server, buff);
-                        m_host.log(LogLevel::Info, line);
-                    }
-                }
-                m_memory.write32(client + 0x24u, server);
+                setV0(static_cast<uint32_t>(-1));
+                return true;
             }
+            uint32_t server = 0u, buff = 0u, cbuff = 0u;
+            if (m_host.lookupEeRpcServer(sid, server, buff, cbuff))
+            {
+                m_memory.write32(client + 0x14u, buff);
+                m_memory.write32(client + 0x18u, cbuff);
+                if (m_boundEeSids.insert(sid).second)
+                {
+                    char line[96];
+                    std::snprintf(line, sizeof(line), "[IOP] sceSifBindRpc sid=0x%08X -> EE server 0x%08X buff=0x%08X", sid, server, buff);
+                    m_host.log(LogLevel::Info, line);
+                }
+            }
+            else
+            {
+                m_memory.write32(client + 0x14u, 0u);
+                m_memory.write32(client + 0x18u, 0u);
+            }
+            m_memory.write32(client + 0x24u, server);
             m_kernel.delayCurrentUntil(currentCycle + kReplyCycles, cpu);
             setV0(0);
             return true;
         }
-        case 16: // sceSifCallRpc (IOP client -> EE server): not emulated yet
-            if (!m_warnedCallRpc)
+        case 16: // sceSifCallRpc(client, rpcNum, mode, send, ssize, recv, rsize, endFunc, endParam)
+        {
+            constexpr uint32_t kClientSize = 0x28u;
+            constexpr uint64_t kReplyCycles = 0x4000u;
+            const uint32_t client = cpu.gpr[4];
+            const uint32_t rpcNum = cpu.gpr[5];
+            const uint32_t mode = cpu.gpr[6];
+            const uint32_t sendAddr = cpu.gpr[7];
+            const uint32_t sp = cpu.gpr[29];
+            if (client == 0u || !m_memory.ownsRamRange(client, kClientSize) ||
+                !m_memory.ownsRamRange(sp + 16u, 20u))
             {
-                m_warnedCallRpc = true;
-                m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to an EE server is not emulated");
+                setV0(static_cast<uint32_t>(-1));
+                return true;
             }
-            setV0(0);
+            const uint32_t server = m_memory.read32(client + 0x24u);
+            if (server == 0u)
+            {
+                setV0(static_cast<uint32_t>(-1));
+                return true;
+            }
+            const int32_t signedSendSize = static_cast<int32_t>(m_memory.read32(sp + 16u));
+            const uint32_t recvAddr = m_memory.read32(sp + 20u);
+            const int32_t signedRecvSize = static_cast<int32_t>(m_memory.read32(sp + 24u));
+            const uint32_t endFunc = m_memory.read32(sp + 28u);
+            const uint32_t endParam = m_memory.read32(sp + 32u);
+            if (signedSendSize < 0 || signedRecvSize < 0 ||
+                static_cast<uint32_t>(signedSendSize) > IopMemory::RamSize ||
+                static_cast<uint32_t>(signedRecvSize) > IopMemory::RamSize)
+            {
+                setV0(static_cast<uint32_t>(-1));
+                return true;
+            }
+            const uint32_t sendSize = static_cast<uint32_t>(signedSendSize);
+            const uint32_t recvSize = static_cast<uint32_t>(signedRecvSize);
+            std::vector<uint8_t> sendBytes;
+            if (sendSize != 0u)
+            {
+                if (sendAddr == 0u || !m_memory.ownsRamRange(sendAddr, sendSize))
+                {
+                    setV0(static_cast<uint32_t>(-1));
+                    return true;
+                }
+                sendBytes.resize(sendSize);
+                if (!m_memory.readRam(sendAddr, sendBytes.data(), sendBytes.size()))
+                {
+                    setV0(static_cast<uint32_t>(-1));
+                    return true;
+                }
+            }
+            std::vector<uint8_t> recvBytes;
+            if (recvSize != 0u)
+            {
+                if (recvAddr == 0u || !m_memory.ownsRamRange(recvAddr, recvSize))
+                {
+                    setV0(static_cast<uint32_t>(-1));
+                    return true;
+                }
+                recvBytes.resize(recvSize, 0u);
+            }
+            size_t replySize = 0u;
+            const bool called = m_host.callEeRpcServer(server,
+                                                       rpcNum,
+                                                       sendBytes.empty() ? nullptr : sendBytes.data(),
+                                                       sendBytes.size(),
+                                                       recvBytes.empty() ? nullptr : recvBytes.data(),
+                                                       recvBytes.size(),
+                                                       replySize);
+            if (!called)
+            {
+                if (!m_warnedCallRpc)
+                {
+                    m_warnedCallRpc = true;
+                    m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to EE server failed or was unhandled");
+                }
+                setV0(static_cast<uint32_t>(-1));
+                return true;
+            }
+            if (recvSize != 0u)
+            {
+                const size_t copySize = std::min(replySize, recvBytes.size());
+                if (copySize != 0u && !m_memory.writeRam(recvAddr, recvBytes.data(), copySize))
+                {
+                    setV0(static_cast<uint32_t>(-1));
+                    return true;
+                }
+            }
+            if (endFunc != 0u)
+            {
+                m_pendingCallback = CompletionCallback{endFunc, cpu.gpr[28], endParam};
+            }
+            if ((mode & 1u) == 0u)
+            {
+                m_kernel.delayCurrentUntil(currentCycle + kReplyCycles, cpu);
+            }
+            setV0(0u);
             return true;
+        }
         case 12: // sceSifSendCmd
         case 13: // isceSifSendCmd
         {
@@ -351,6 +449,13 @@ namespace ps2x::iop::detail
         default:
             return false;
         }
+    }
+
+    std::optional<IopRpcBridge::CompletionCallback> IopRpcBridge::takeCompletionCallback() noexcept
+    {
+        std::optional<CompletionCallback> pending = m_pendingCallback;
+        m_pendingCallback.reset();
+        return pending;
     }
 
     RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)

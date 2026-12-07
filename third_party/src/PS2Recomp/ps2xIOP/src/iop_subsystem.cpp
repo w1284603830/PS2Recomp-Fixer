@@ -102,6 +102,7 @@ namespace ps2x::iop
             coreServices.emplace_back(detail::createMcservService(host));
             coreServices.emplace_back(detail::createDbcmanService(host));
             coreServices.emplace_back(detail::createLibSdService(host));
+            coreServices.emplace_back(detail::createCdvdfsvService(host));
             refreshServiceModuleKeys();
             rebuildRoutes();
         }

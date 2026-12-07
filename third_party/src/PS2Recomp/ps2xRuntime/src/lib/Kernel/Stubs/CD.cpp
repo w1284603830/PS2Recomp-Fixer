@@ -3,6 +3,7 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 #include "../../ps2_disc.h"
+#include "ps2x/iop/ps2_cdvd.h"
 
 namespace ps2_stubs
 {
@@ -371,12 +372,44 @@ namespace ps2_stubs
 
     void sceCdRI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceCdRI", rdram, ctx, runtime);
+        (void)runtime;
+        const uint32_t bufAddr = getRegU32(ctx, 4);
+        const uint32_t statAddr = getRegU32(ctx, 5);
+        uint8_t *buf = bufAddr ? getMemPtr(rdram, bufAddr, ps2x::iop::kCdConsoleId.size()) : nullptr;
+        uint8_t *stat = statAddr ? getMemPtr(rdram, statAddr, sizeof(uint32_t)) : nullptr;
+        if (!buf || (statAddr && !stat))
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
+        std::memcpy(buf, ps2x::iop::kCdConsoleId.data(), ps2x::iop::kCdConsoleId.size());
+        if (stat)
+        {
+            const uint32_t zero = 0u;
+            std::memcpy(stat, &zero, sizeof(zero));
+        }
+        setReturnS32(ctx, 1);
     }
 
     void sceCdRM(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceCdRM", rdram, ctx, runtime);
+        (void)runtime;
+        const uint32_t bufAddr = getRegU32(ctx, 4);
+        const uint32_t statAddr = getRegU32(ctx, 5);
+        uint8_t *buf = bufAddr ? getMemPtr(rdram, bufAddr, sizeof(ps2x::iop::kCdModel)) : nullptr;
+        uint8_t *stat = statAddr ? getMemPtr(rdram, statAddr, sizeof(uint32_t)) : nullptr;
+        if (!buf || (statAddr && !stat))
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
+        std::memcpy(buf, ps2x::iop::kCdModel, sizeof(ps2x::iop::kCdModel));
+        if (stat)
+        {
+            const uint32_t zero = 0u;
+            std::memcpy(stat, &zero, sizeof(zero));
+        }
+        setReturnS32(ctx, 1);
     }
 
     void sceCdApplyNCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -550,31 +583,22 @@ namespace ps2_stubs
 
     void sceCdReadClock(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t clockAddr = getRegU32(ctx, 4);
-        uint8_t *clockData = getMemPtr(rdram, clockAddr);
+        (void)runtime;
+        const uint32_t clockAddr = getRegU32(ctx, 4);
+        uint8_t *clockData = clockAddr ? getMemPtr(rdram, clockAddr, 8u) : nullptr;
         if (!clockData)
         {
             setReturnS32(ctx, 0);
             return;
         }
 
-        std::time_t now = std::time(nullptr);
-        std::tm localTm{};
-#ifdef _WIN32
-        localtime_s(&localTm, &now);
-#else
-        localtime_r(&now, &localTm);
-#endif
-
-        // sceCdCLOCK format (BCD fields).
-        clockData[0] = 0;
-        clockData[1] = toBcd(static_cast<uint32_t>(localTm.tm_sec));
-        clockData[2] = toBcd(static_cast<uint32_t>(localTm.tm_min));
-        clockData[3] = toBcd(static_cast<uint32_t>(localTm.tm_hour));
-        clockData[4] = 0;
-        clockData[5] = toBcd(static_cast<uint32_t>(localTm.tm_mday));
-        clockData[6] = toBcd(static_cast<uint32_t>(localTm.tm_mon + 1));
-        clockData[7] = toBcd(static_cast<uint32_t>((localTm.tm_year + 1900) % 100));
+        uint8_t clock[8]{};
+        if (!ps2x::iop::formatPs2ClockJst(static_cast<int64_t>(std::time(nullptr)), clock))
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
+        std::memcpy(clockData, clock, sizeof(clock));
         setReturnS32(ctx, 1);
     }
 

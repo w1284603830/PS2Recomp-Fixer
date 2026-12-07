@@ -24,6 +24,7 @@ add_library(ps2_iop STATIC
     src/emulator/core/iop_spu2.cpp
     src/emulator/services/iop_module_loader.cpp
     src/emulator/services/iop_rpc.cpp
+    src/emulator/services/ps2_romdir.cpp
     src/emulator/imports/iop_cdvd.cpp
     src/emulator/imports/iop_heaplib.cpp
     src/emulator/imports/iop_imports.cpp
@@ -35,6 +36,7 @@ add_library(ps2_iop STATIC
     src/emulator/imports/iop_sysmem.cpp
     src/emulator/imports/iop_timrman.cpp
     src/emulator/imports/iop_vblank.cpp
+    src/modules/cdvdfsv.cpp
     src/modules/dbcman.cpp
     src/modules/libsd.cpp
     src/modules/mcserv.cpp
@@ -95,6 +97,11 @@ if(PS2X_IOP_BUILD_TESTS)
     target_link_libraries(ps2_iop_sio2_mc_tests PRIVATE ps2_iop)
     target_include_directories(ps2_iop_sio2_mc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME ps2_iop_sio2_mc_tests COMMAND ps2_iop_sio2_mc_tests)
+
+    add_executable(ps2_iop_sif_cdvd_romdir_tests tests/iop_sif_cdvd_romdir_tests.cpp)
+    target_link_libraries(ps2_iop_sif_cdvd_romdir_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_sif_cdvd_romdir_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_sif_cdvd_romdir_tests COMMAND ps2_iop_sif_cdvd_romdir_tests)
 endif()
 
 install(TARGETS ps2_iop
