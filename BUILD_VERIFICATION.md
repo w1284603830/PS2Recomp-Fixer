@@ -1,5 +1,28 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-07, Phases 0–4C upgrade bundle (`maint/20261207-fixer-upgrades`, merged into `main` at `229b895`):**
+full hardware, storage, disc, audio, SIO2, SIF/CDVD/VU, exploration, multi-ELF, and CI upgrade series
+([IMPROVEMENTS.md](IMPROVEMENTS.md) sections 20–31; upstream patches #14–#23). Windows/MSVC (VS 2022 Build Tools 17.14,
+CMake 3.31), tested on the merged tree with pinned dependencies:
+- `build_all.ps1 -Part kzvu` & `build_all.ps1 -Part ps2recomp`: exit 0 (`kzvu.lib`, `ps2_recomp`, `ps2_analyzer`,
+  `ps2_runtime`, `ps2EntryRunner`, and all test suites built cleanly with default SSE4.1 baseline, no `/arch:AVX2`).
+- `ps2x_tests`: **495 total, 471 passed, 24 reviewed historical exceptions, 0 new failures**.
+- IOP test suites: **9/9 passed** both inside `build_all.ps1` and in a clean standalone `ps2xIOP` build (`build/iop`,
+  MSVC `PUBLIC /utf-8`, zero `fetch_deps.ps1` downloads): `emulator`, `import`, `compatibility` (18/18),
+  `import_version` (6/6), `spu2`, `mailbox` (6/6), `sif_dma_intr` (10/10), `sio2_mc` (2/2), `sif_cdvd_romdir` (5/5).
+- GS cache tests: **45/45 passed**.
+- Boundary CTest (`build/boundaries`, Release with assertions): **89/89 passed** (CHD/zstd/inflate, ISO/BIN+CUE/CSO/CHD/DVD9
+  disc image, WSOLA audio stretch, VFS/encoding, memory/VAG, overlay registry, host utils, MC durability, SIO2 ECC/mcfs/2P).
+- Python offline suites (`python -m unittest discover -s tests -v`, `core.autocrlf=false`): **85 Windows-runnable tests
+  passed, 0 failed** (199 Linux `g++`/ASan/UBSan tests skipped on Windows and run in CI `headless`); includes
+  `test_upstream_patch.py` verifying all **23/23** ordered patches reproduce vendored `third_party/src/PS2Recomp/` byte
+  for byte, plus `test_disc_tools.py`, `test_pnach.py`, `test_explore_capture.py`, `test_ps2autotests.py`,
+  `test_build_test_gate.py`, and `test_new_port.py`.
+- GitHub Actions workflow `.github/workflows/neutral-base.yml` validated with PyYAML (4 jobs: `headless`, `windows-gs`,
+  `windows-boundaries`, `windows-iop`).
+- Limits: no commercial PS2 game was run on real hardware/GPU in this pass; the `g++`/UBSan/ASan suites and cloud
+  `windows-gs` job execute in GitHub Actions CI.
+
 **2026-11-27, capped IOP lead and the lazy VIF1 chain memo (`maint/20261127-iop-lead-vif-memo`, on `main` `10a8b76`):**
 two items from the DoD and Onimusha 3 trees ([IMPROVEMENTS.md](IMPROVEMENTS.md) section 19). Windows/MSVC (VS 2022 Build
 Tools), `build_all.ps1` with the pinned dependencies linked from another checkout, run on the tree with only the new test

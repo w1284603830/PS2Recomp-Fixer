@@ -1,8 +1,28 @@
 # Tool boundaries
 
-`new_port.py` starts a port: from a disc image or boot ELF it lays out a port folder outside this repository (boot ELF
-from SYSTEM.CNF, `recomp.toml`, `game.ini`, `port.json`, `PORT_STEPS.md`). It reads the image only and refuses an
-output folder inside the repository. Tests: `tests/test_new_port.py`.
+`new_port.py` starts a port: from a disc image (**ISO, BIN+CUE, CSO, CHD**) or boot ELF (with optional `--pnach`) it
+lays out a port folder outside this repository (boot ELF from `SYSTEM.CNF`, `recomp.toml`, `game.ini`, `port.json`,
+`PORT_STEPS.md`). It reads the image only and refuses an output folder inside the repository. Tests:
+`tests/test_new_port.py`.
+
+## Offline disc, patch, exploration, and autotest tools (2026-12-07)
+
+All tools below are game-neutral and require no third-party Python packages:
+
+- `tools/chdunpack/`: self-contained C++20 multithreaded CHD v5 unpacker (deflate, LZMA, Huffman, FLAC, Zstandard;
+  adapted from `exoteric33/ps2-native-recomp`, MIT; format specs from MAME/libchdr, BSD-3-Clause).
+- `tools/ps2_disc_toolkit/`: multi-format PS2 disc reader (`ISO`, `BIN+CUE`, `CSO v1/v2`, `CHD v5`), ISO9660/DVD9
+  inspector, extractor, verifier, and `PS2PACK1`/`PS2PACK2` single-file bundler (adapted from
+  `exoteric33/ps2-native-recomp`, MIT). Also backs `tools/iso_extract.py` and `tools/new_port.py`.
+- `tools/pnach.py`: PCSX2 `.pnach` parser, ELF CRC calculator, offline static ELF patcher (segment/BSS growth and code
+  caves), and runtime toggle list generator (adapted from `exoteric33/ps2-native-recomp`, MIT).
+- `tools/explore_capture.py`: headless exploration wrapper (`run` with timeout, `PS2_MISSES_FILE`,
+  `PS2_PAD_BOOT_SEQUENCE`, `PS2_RAM_DUMP*`), multi-run miss aggregator (`merge-misses` to text/JSON/TOML), and RAM
+  window inspector (`inspect-ram` with SHA-256, non-zero signature picker, MIPS prologue scan, and `[overlay]` TOML
+  output).
+- `tools/run_ps2autotests.py`: offline-first harness for `unknownbrackets/ps2autotests` (ISC, pinned commit
+  `97469ffbed8631277b94e28d01dabd702aa97ef3`; zero network activity unless `--fetch` is explicitly passed) with runtime
+  log stripping, unified diffing, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail`.
 
 General tools in this directory operate on caller-supplied source, maps, captures or archives. Hardware address
 labels in GIF/IO census tools describe PS2 registers. They are not a game's RAM layout. Run tools on copies and

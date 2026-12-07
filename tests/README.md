@@ -138,3 +138,14 @@ different RAM contents so the resident cache keeps changing hands. The same six 
 consults it only behind the inline range check, and that no shared source registers an image. The `PS2Runtime`
 integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` (suites `PS2Overlays`,
 `PS2RuntimeOverlays`, `PS2RecompilerOverlays`) in `build_all.ps1`. All images and addresses are synthetic.
+
+## 2026-12-07 offline tooling, disc, durability, audio, SIO2, and standalone IOP suites
+
+- **Offline Python suites (Windows & Linux, stdlib only)**:
+  - `test_disc_tools.py`: ISO, BIN+CUE, CSO v1/v2, CHD v5 (all codecs via `chdunpack`), DVD9 dual-layer, `ps2_disc_toolkit`, and `iso_extract.py`.
+  - `test_pnach.py`: `.pnach` parsing, PCSX2 ELF CRC across disc formats, static patching/caves, and runtime toggles.
+  - `test_explore_capture.py`: `explore_capture.py` `run` (timeout/env/RAM dumps), `merge-misses`, and `inspect-ram` MIPS prologue scanning.
+  - `test_ps2autotests.py`: `run_ps2autotests.py` log extraction, `PASS`/`DIFF`/`HANG`/`FAIL` classification, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail` (zero network access).
+  - `test_upstream_patch.py`: reverses and reapplies all **23** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
+- **Expanded CMake/CTest boundary suite (`build/boundaries`, 89 tests)**: adds `chd-zstd-frames`, `chd-inflate`, `chd-cli`, `disc-*` (6 cases), `audio-stretch-*` (3 cases), `host-*` (5 cases), `mc-*` (5 durability/locking cases), and `sio2-*` (5 ECC/mcfs/protocol/durability/2P pad cases).
+- **Standalone `ps2xIOP` CTest (`build/iop`, 9 suites, CI job `windows-iop`)**: builds `third_party/src/PS2Recomp/ps2xIOP` with `-DPS2X_IOP_BUILD_TESTS=ON` and zero external downloads, exercising all 9 IOP test executables including `ps2_iop_sio2_mc_tests` and `ps2_iop_sif_cdvd_romdir_tests`.

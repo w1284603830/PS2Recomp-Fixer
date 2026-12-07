@@ -1,182 +1,181 @@
-# PS2Recomp-Fixer：照 PCSX2 行為強化的 PS2Recomp 基底
+# PS2Recomp-Fixer：貼近 PCSX2 行為、可重用的 PS2Recomp 通用基底
 
 [English](README.md)
 
-這是 [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp)（commit `eb8688b`，PS2 靜態重編譯器）的分支。製作商業 PS2 遊戲《新鬼武者 DAWN OF DREAMS》完整 PC 移植時，順帶把它強化了：
+**PS2Recomp-Fixer** 是 PS2 靜態重編譯器 [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp)（commit `eb8688b`）的強化分支。最初在製作商業雙碟 3D PS2 遊戲《新鬼武者 DAWN OF DREAMS》完整 PC 移植時逐步補強了硬體模擬與核心修正，隨後拆出遊戲專屬邏輯完成通用化，並進一步整合與改寫了 PS2 重編譯／模擬器生態中經驗證的硬體、儲存、光碟、音訊、記憶卡、離線工具與 CI 能力。
 
-- 新鬼本身有兩張光碟，含 3D、CRI Sofdec／ADX 影片，以及跑在 IOP 上的音效驅動；所有房間與影片都用自動巡檢跑過。
-- 執行期、重編譯器與 IOP 共做了約 150 項修正，大多照 PCSX2 的行為修。
-- 補上了上游執行期缺少的硬體模擬。
+**本倉庫不含任何遊戲內容。** 這裡僅包含可重複使用的通用基底：靜態重編譯器、EE／IOP 執行期、PCSX2 GS 與 microVU 模組、離線光碟／補丁／探索工具與自動化回歸測試。要移植任何遊戲，請使用你自己合法取得的遊戲副本。
 
-**這個倉庫不含任何遊戲。** 它是可重複使用的基底：重編譯器、執行期、IOP 模擬、PCSX2 的 GS 與 VU 模組、工具和測試。要移植遊戲，請使用你自己合法取得的遊戲。
+**專案契約：讓任何移植者都能重用的遊戲中立基底。** 共用程式碼只實作客端硬體與主機服務；各遊戲／版本的位址、SDK／函式庫 ABI、overlay 與渲染例外必須由各移植專案明確配置。粒子邊緣等修正對每一款遊戲皆須獨立驗證。開發規範見 [AGENTS.md](AGENTS.md)，通用基底邊界核對見 [docs/REUSABLE_BASE.md](docs/REUSABLE_BASE.md)。
 
-**目標是讓任何移植者都能重用的通用基底。** 硬體與主機服務共用；遊戲／版本的位址、函式庫 ABI、渲染例外由各移植專案明確提供。粒子邊緣等修正對每一款遊戲都須獨立驗證。後續開發遵循 [AGENTS.md](AGENTS.md)，現況與來源核對見 [docs/REUSABLE_BASE.md](docs/REUSABLE_BASE.md)。
+---
 
-## 重點
+## 核心特性與重點
 
-- **PCSX2 硬體 GS**（DX11/DX12）包成 `pcsx2gs.dll`，在獨立執行緒餵資料。支援提高解析度、FXAA／SSAA、高清材質包非同步載入、獨佔／無邊框全螢幕。
-- **PCSX2 microVU** 透過 `kzvu` 跑 VU1（與 VU0 micro mode），取代按週期預算截斷的 VU1 直譯器。
-- **SPU2 模擬**：聲部、ADPCM、高斯插值、包絡、AutoDMA、殘響。在 IOP 上跑自己音效驅動的遊戲也有聲音。
-- **SIO2＋DualShock 2**（原版手把驅動直接在 IOP 上跑），SDL2 手把含震動。
-- **IPU**（IDEC/BDEC/VDEC/CSC）可播 libmpeg／Sofdec 影片；HLE MPEG 走 FFmpeg。
-- IOP 跑在獨立執行緒，臨界區與 RPC 行為照真機核心。
-- EE 核心：
-  - 執行緒優先度、Suspend／Wakeup 的回傳值修正；
-  - DI/EI 臨界區不被打斷，被遮罩的中斷保留狀態；
-  - NTSC 59.94 Hz 真實時間 VBlank；
-  - 中斷處理堆疊不再蓋掉遊戲堆疊。
-- DMA／VIF／GIF：VIF1 UNPACK 語義、chain CALL/RET 深度、IMAGE 續傳、D_ENABLE、CHCR/STR、SPR chain。
-- 重編譯器：MMI／FPU／VU0 巨集指令語義、64 位元分支比較、VU0 亂數指令。
-- 光碟：真實 ISO9660 LBN、雙層 DVD9、換盤。
-- 主機端：單一 deadline 限幀器；UTF-8 代碼頁，資料夾用任何文字命名都能執行。
-- 大量可選診斷（`PS2_*` 環境變數，原本的 `DOD_*` 名稱仍可用）與離線分析工具。
-- 重編譯器 `native = ["名稱@0x位址"]`：遊戲自己的函式與 runtime 要取代的 SDK 函式同名時，仍保留為重編譯碼；IOP `thmsgbx` 信箱；MCMAN 式記憶卡描述符；libpad 震動。
-- **選用功能，預設為屏蔽（關閉）狀態，如有需要可以使用**：F2 金手指面板（項目由各遊戲自己的 `cheats.ini` 提供）與 F3 修改器面板（各移植登錄自己的開關），見[下方](#選用金手指工具預設屏蔽)；本倉庫不附任何遊戲的金手指。
-- `tools/new_port.py`：從你的光碟映像建立移植資料夾，含開機 ELF、重編譯設定、`game.ini` 與接下來的確切指令。
-- 執行期載入的程式碼（overlay）：`ps2_recomp` 可直接吃原始映像與載入位址（`[overlay]`），runtime 依 RAM 裡目前的簽章派發到已登錄的映像；移植沒有登錄就完全不作用（[docs/GAME_PORTING.md](docs/GAME_PORTING.md) 第 6 節）。
+### 硬體模擬與執行精準度
+- **PCSX2 硬體 GS**（DX11／DX12）封裝為 `pcsx2gs.dll` 並於獨立執行緒執行，支援倍率提升、FXAA／SSAA、高清材質包非同步載入、獨佔／無邊框全螢幕，以及 DX11 級顯卡／內顯的 CPU 光柵備援。
+- **PCSX2 microVU 雙單元（VU1 與 VU0）**：透過 `kzvu`（`dodKzvuInstall`、`PS2_VU0_BACKEND=microvu|interp`）支援 VU1 與 VU0 micro mode，具獨立夾限、執行期 VU 記憶體所有權、可中斷續傳之 VIF0 MPG 上載、CPUID 保護的 AES-NI／AVX 選擇，以及 `VU1Interpreter` 的原始 32 位元符號大小整數 `MAX`／`MINI` 語義。
+- **SSE4.1 低階 CPU 基線**：預設建置移除 `/arch:AVX2`；所有 AVX／AVX2／AES-NI 路徑皆受執行期 CPUID 保護，確保無 AVX 的 SSE4.1 舊 CPU 也能穩定執行。
+- **SPU2 與主機音訊**：完整 IOP SPU2 聲部、ADPCM、高斯插值、包絡、AutoDMA、貼近 PCSX2 SSE 路徑的混響 FIR、64-tap windowed-sinc 主機重取樣（可用 `PS2_AUDIO_LINEAR=1` 退回線性），以及選用、零外部相依的 WSOLA 音訊時間伸縮器（`PS2_AUDIO_STRETCH=1`），減緩小幅掉幀造成的爆音。
+- **SIO2、雙人 DualShock 2 與高耐久記憶卡**：
+  - 原版 IOP 手把驅動直接執行，支援獨立雙人 DualShock 2 按鍵／類比搖桿映射與震動（無視窗雙人測試可設 `PS2_PAD2_CONNECTED=1`）。
+  - HLE 資料夾記憶卡具備暫存原子替換、作業系統同目錄鎖檔、UTF-8／Unicode 路徑與輪替備份（`ps2_host_os`）。
+  - 選用 SIO2 `0x81` 原始 8 MiB `.ps2` 記憶卡（`PS2_SIO2_MC0`／`PS2_SIO2_MC1`），使用查表法 ECC（無須 `POPCNT`）、原子落盤、損毀復原與輪替備份，並附獨立唯讀 `mcfs` 記憶卡檔案系統讀取器。
+- **IPU 與影片節奏**：硬體 IPU（`IDEC`／`BDEC`／`VDEC`／`CSC`）支援 `libmpeg`／Sofdec 播放，HLE MPEG 走 FFmpeg，並提供選用的畫面節奏控制（`PS2_PACE`）。
+- **EE 核心、多 ELF 與 Overlay**：
+  - 完整 EE 排程器：執行緒優先度、`Suspend`/`Wakeup` 回傳值、`DI`/`EI` 臨界區、被遮罩中斷保留、真實時間 NTSC 59.94 Hz VBlank、獨立中斷堆疊，以及多 ELF 系統呼叫 `LoadExecPS2`（`0x06`）與 `ExecPS2`（`0x07`）（先完整驗證 ELF 與拒絕 `rom0:` 才清除使用者 RAM、載入區段與封送 `argc`/`argv`）。
+  - 執行期動態程式碼覆蓋層（`ps2_overlays`、`ps2_recomp` `[overlay]` 模式），依 RAM 現場簽章動態派發。
+  - `native = ["名稱@0x位址"]` 選取器，保護與 SDK 同名的遊戲自訂函式不被替換。
+- **IOP、SIF 與光碟系統**：
+  - 獨立執行緒 IOP、核心臨界區、`thmsgbx` 信箱、統一 `sysmem`/`loadcore` 記憶體池、Scratchpad 邊界安全 SIF 傳輸、IOP 反向呼叫 EE `sceSifCallRpc`（`sifcmd` #16）、每客戶端 NOWAIT 重疊追蹤，以及 `IOPRP` ROMDIR 診斷解析。
+  - EE／IOP 共用執行期光碟讀取器（`Ps2DiscImage`），原生支援 **ISO、BIN+CUE、CSO v1/v2 與 CHD v5**（deflate／LZMA／Huffman／FLAC／Zstd）、雙層 **DVD9**、換碟、UTC+9 日本時間完整進位、選用 HLE `CDVDFSV`，以及依光碟開機前綴／`SYSTEM.CNF` 自動推導 `rom0:ROMVER` 區碼。
 
-完整清單：[IMPROVEMENTS.zh-TW.md](IMPROVEMENTS.zh-TW.md)（英文 [IMPROVEMENTS.md](IMPROVEMENTS.md)）。PS2Recomp 的逐行差異以[有順序的補丁組](patches/README.md)提供：對上游 `eb8688b` 先套用保留的基礎補丁，再依清單套用維護增量補丁；庫內源碼已包含整組修改。
+### 移植流程、探索與診斷工具
+- **零外部相依光碟與補丁工具組**：`tools/new_port.py`（支援 ISO／BIN+CUE／CSO／CHD 與 `--pnach`）、`tools/iso_extract.py`、`tools/chdunpack/`（C++20 多執行緒 CHD v5 解包器）、`tools/ps2_disc_toolkit/`（支援 `PS2PACK1`/`PS2PACK2` 封裝與檢驗）、`tools/pnach.py`（PCSX2 ELF CRC、離線 `.pnach` 套用與執行期開關匯出）。
+- **遺漏 PC 收集與無頭探索**：`PS2_MISSES_FILE`／`--misses` 去重紀錄遺漏重編譯目標 PC 並標註所屬 overlay、中立 `PS2_RAM_DUMP*` 別名，以及離線輔助工具 `tools/explore_capture.py`（`run`、`merge-misses`、`inspect-ram` 含 MIPS 函式序言掃描）。
+- **離線優先 `ps2autotests` 測試框架**：`tools/run_ps2autotests.py`（預設零網路、僅顯式 `--fetch` 下載鎖定版本的 `unknownbrackets/ps2autotests`），自動過濾執行期日誌、產生 unified diff、`--known-diff`、`--reclassify` 與 Markdown 摘要。
+- **選用金手指與修改器（預設屏蔽編出）**：F2 `cheats.ini` 面板（`-DPS2X_ENABLE_CHEAT_MENU=ON`）與 F3 移植自訂修改器（`-DPS2X_ENABLE_TRAINER=ON`），倉庫本身不附任何遊戲金手指。
+- **主機端最佳化**：UTF-8 程序代碼頁、日誌家目錄路徑隱碼（`ps2_hide_home.h`）、單一 deadline 限幀器，以及 `tools/perf/` 效能與 ISA 掃描腳本。
 
-## 目錄
+完整歷程清單：[IMPROVEMENTS.zh-TW.md](IMPROVEMENTS.zh-TW.md)（英文 [IMPROVEMENTS.md](IMPROVEMENTS.md)）。
+相對於上游 `eb8688b` 的逐行差異維持在 [patches/README.md](patches/README.md) 的 23 份有序補丁中（已全數套用於庫內源碼，並由自動化測試逐位元組驗證一致）。
+
+---
+
+## 借用與參考來源標註
+
+本倉庫整合、改寫或參考了多個開源 PS2 專案與公開規格。所有借用元件皆保留原始授權與出處；完整檔案級清冊與授權全文見 [THIRD_PARTY.md](THIRD_PARTY.md) 與 `docs/licenses/`。
+
+| 上游專案／公開規格 | 版本／參考來源 | 本專案借用／改寫範圍 | 授權 |
+|---|---|---|---|
+| **[ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp)** | `eb8688b`（另納入 PR #384 GIF FLG=3） | 靜態重編譯器（`ps2xRecomp`）、分析器（`ps2xAnalyzer`）、EE 執行期（`ps2xRuntime`）、IOP 模擬器（`ps2xIOP`）與 `ps2xTest`；以 `patches/` 下 23 份有序補丁維護所有擴充 | GPL-3.0 |
+| **[PCSX2/pcsx2](https://github.com/PCSX2/pcsx2)** | `2954ebe`、`646df006a4` | 硬體 GS（DX11／DX12）與 `common/`（`third_party/src/pcsx2gs/`）、microVU0／microVU1 核心（由 `kzvu` 編譯）、IPU MPEG-2 VLC 表（`ps2_ipu_vlc.h`）、SPU2 混響 FIR SSE 參考實作與硬體行為基準 | GPL-3.0-or-later |
+| **[drakolordx7/KillzoneRecomp](https://github.com/drakolordx7/KillzoneRecomp)** | `ext/kzvu` | 封裝 PCSX2 microVU 的靜態函式庫 `kzvu`（`third_party/src/kzvu/`，本倉庫進一步接通 microVU0 `kzvu0*` 並補上執行期 CPUID 保護）及註解引用之執行期修正 | GPL-3.0 |
+| **[thiagordsfx/urban-reign-recomp](https://github.com/thiagordsfx/urban-reign-recomp)** | `thirdparty/pcsx2`、`gs_pcsx2_backend.cpp` | `pcsx2gs.dll` C 介面與編譯架構（`third_party/src/pcsx2gs/pcsx2-gs/`）、執行期橋接層（`dod_pcsx2_gs.cpp`）及 IPU 整合譜系 | GPL-3.0 |
+| **AC5-Recomp**（經由 `urban-reign-recomp`） | `runtime/src/ps2_ipu.c`、`ps2_ipu_dct.inc` | IPU MPEG 解碼核心（`third_party/src/PS2Recomp/ps2xRuntime/src/lib/ipu/`） | Apache-2.0（與 GPL-3.0 相容） |
+| **[exoteric33/ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp)**（建基於 Samir Nuri 的 `ps2-web-recomp`） | `f6d3068`（2026-12-06） | 針對本專案 SSE4.1／C++20 基線改寫並整合：原子落盤／檔案鎖與記憶卡輪替備份（`ps2_host_os.{h,cpp}`、`MemoryCard.cpp`）；零相依 WSOLA 音訊伸縮器（`ps2_audio_stretch.{h,cpp}`）；`ps2_stick_map.h`、`ps2_hide_home.h`、`ps2_picture_pace.h`；離線 `tools/chdunpack/`、`tools/ps2_disc_toolkit/` 與 `tools/pnach.py`；執行期共用 `Ps2DiscImage` 編解碼與 ISO9660／DVD9 讀取器（`ps2xIOP/src/disc/`）；SIO2 原始 `.ps2` 記憶卡與 `mcfs`（`ps2xIOP/src/sio2/`）；`ps2_romdir.{h,cpp}` 與 HLE `cdvdfsv.cpp`；另參考其設計流程獨立實作 `PS2_MISSES_FILE`、`LoadExecPS2`/`ExecPS2` 與離線優先的 `tools/run_ps2autotests.py` | [MIT](docs/licenses/ps2-native-recomp-MIT.txt) |
+| **[MAME](https://github.com/mamedev/mame) 與 [libchdr](https://github.com/rtissera/libchdr)** | `chd.cpp` 格式規範 | `chdunpack`、`ps2_disc_toolkit` 與 `ps2xIOP/src/disc/` 採用之 CHD v5 結構、CD 分幀與 LZMA 字典格式規範 | [BSD-3-Clause](docs/licenses/MAME-libchdr-BSD-3-Clause.txt) |
+| **[unknownbrackets/maxcso](https://github.com/unknownbrackets/maxcso)** | `README_CSO.md` | CISO v1／v2 區塊索引與壓縮格式規範 | ISC |
+| **[unknownbrackets/ps2autotests](https://github.com/unknownbrackets/ps2autotests)** | `97469ffbed8631277b94e28d01dabd702aa97ef3` | 選用外部 PS2 硬體測試集，僅在顯式執行 `tools/run_ps2autotests.py --fetch` 時下載（不納入 git 倉庫） | ISC |
+| **[ps2dev/ps2sdk](https://github.com/ps2dev/ps2sdk)**、**[ps2dev/mymc](https://github.com/ps2dev/mymc)**、**[ps2tek](https://psi-rockin.github.io/ps2tek/)**、**ECMA-119／130** | 公開硬體與 SDK 規範 | `mcman`／ECC、`romimg`／ROMDIR、`libcdvd`、`thmsgbx`、SIF／SIO2 暫存器與 ISO9660／CD-ROM XA 規格參考 | AFL-2.0／公有領域／公開標準 |
+| **其他 PS2Recomp 社群移植專案** | 逐項標註於原始碼註解 | 交叉核對 `god-of-war-recomp`、`sotc-vibe-pc`、`godhand-recomp` 等專案之硬體行為發現 | 詳見原始碼註解 |
+
+> **刻意未從 `ps2-native-recomp` 借用的項目**：WebGPU compute GS（`hwdraw.cpp`）、執行期 EE DLL 編譯器（`ee_live.cpp`）、內聯軟浮點產生標頭、遞迴 `[[clang::musttail]]` 直譯器與寫死之遊戲序號清冊——以維持本專案的 PCSX2 DX11／DX12 GS、SSE4.1 低階硬體基線、精簡產生碼與遊戲中立契約。
+
+---
+
+## 目錄結構
 
 | 路徑 | 內容 |
 |---|---|
-| `third_party/src/PS2Recomp/` | 改進後的 PS2Recomp：`ps2xRecomp`（重編譯器）、`ps2xAnalyzer`、`ps2xRuntime`、`ps2xIOP`、`ps2xTest` |
-| `third_party/src/pcsx2gs/` | PCSX2 的 GS 包成 `pcsx2gs.dll`，C 介面在 `pcsx2-gs/include/pcsx2gs_api.h` |
-| `third_party/src/kzvu/` | PCSX2 microVU 做成的 `kzvu.lib`（來自 KillzoneRecomp） |
-| `fetch_deps.ps1` | 下載沒有修改、鎖定版本的相依（檢查 SHA256） |
-| `build_all.ps1` | 建置全部並跑測試 |
-| `tools/` | 重編譯流程腳本（函式表修正、跳轉表、同步產生碼、ISO 抽檔）；`tools/diag/` 是分析工具 |
-| `examples/generic_runner/main.cpp` | 不綁任何遊戲、由 `game.ini` 設定的通用入口：複製成你的 `main.cpp` 即可 |
-| `examples/dod_runner/main.cpp` | 原移植專案的遊戲入口（雙碟、高清影片、測試掛鉤），寫自己的入口時參考（不在建置內） |
-| `patches/` | 與上游 `eb8688b` 的差異 |
-| `docs/GAME_PORTING.md`、`docs/CHEATS.md`、`docs/TRAINER.md` | 各遊戲專用的值放在哪裡；選用的 F2 `cheats.ini` 金手指與 F3 修改器（英文，附中文摘要） |
-| `docs/ECOSYSTEM_SURVEY.zh-TW.md` | 相關重編譯／原生移植專案的調查：程式碼譜系、IOP 路線、VU、GS |
-| `docs/` | 原移植專案的開發記錄：每項修補的原因與驗證、建置筆記、上游測試判讀 |
+| `third_party/src/PS2Recomp/` | 強化後的 PS2Recomp（`ps2xRecomp`、`ps2xAnalyzer`、`ps2xRuntime`、可獨立建置的 `ps2xIOP`、`ps2xTest`） |
+| `third_party/src/pcsx2gs/` | PCSX2 硬體 GS 動態庫 `pcsx2gs.dll`（C 介面位於 `pcsx2-gs/include/pcsx2gs_api.h`） |
+| `third_party/src/kzvu/` | PCSX2 microVU0／microVU1 靜態庫 `kzvu.lib`（源自 KillzoneRecomp） |
+| `fetch_deps.ps1`、`third_party/sources.lock.json` | 下載未修改且鎖定 SHA256 的外部相依（`raylib`、`SDL2`、`ELFIO`、`fmt`、`rabbitizer`、`toml11`、`libdwarf`、`nlohmann/json`、PCSX2 `646df006a4`、FFmpeg） |
+| `build_all.ps1` | 依序建置 `kzvu`、`pcsx2gs`、`PS2Recomp` 並執行具名例外測試閘門 |
+| `tools/` | `new_port.py`、`iso_extract.py`、`chdunpack/`、`ps2_disc_toolkit/`、`pnach.py`、`explore_capture.py`、`run_ps2autotests.py`、`merge_stubs.py`、`sync_generated*.py`、`check_test_results.py`、`diag/`、`perf/`（[tools/README.md](tools/README.md)） |
+| `examples/generic_runner/main.cpp` | 由 `game.ini` 與 CLI 參數（含 `--misses`、`--iso`、`--elf`）驅動的遊戲中立通用入口 |
+| `examples/dod_runner/` | 原雙碟移植專案之參考入口與已隔離之歷史固定範圍腳本（預設不編譯） |
+| `patches/` | 從上游 `eb8688b` 重現 `third_party/src/PS2Recomp/` 的 23 份有序補丁（[patches/README.md](patches/README.md)） |
+| `tests/` | 離線 Python 單元測試、C++ 邊界測試套件（`build/boundaries`）與上游補丁逐位元組檢查（[tests/README.md](tests/README.md)） |
+| `docs/` | 移植指南（[GAME_PORTING.md](docs/GAME_PORTING.md)）、通用基底界線（[REUSABLE_BASE.md](docs/REUSABLE_BASE.md)）、回歸指南（[REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)）、跨裝置最佳化（[CROSS_DEVICE_OPTIMIZATION.zh-TW.md](docs/CROSS_DEVICE_OPTIMIZATION.zh-TW.md)）、生態調查（[ECOSYSTEM_SURVEY.zh-TW.md](docs/ECOSYSTEM_SURVEY.zh-TW.md)）、金手指／修改器說明、第三方授權與歷史開發筆記 |
 
-原始碼之間用相對路徑互相引用，請保持 `third_party/src/<模組>` 的結構。
+原始碼之間以相對路徑互參，請保持 `third_party/src/<模組>` 的目錄結構。
 
-## 需求
+---
 
-- Windows 10/11 x64；CPU 需支援 SSE4.1（PCSX2 GS 需要）
-- Visual Studio 2022，含「使用 C++ 的桌面開發」與「C++ CMake 工具」（實測 MSVC 19.44、CMake 3.31）
-- git、Windows PowerShell 5.1
-- Python 3.9 以上（建置測試的逐項結果檢查需要）
-- 約 2 GB 磁碟空間（相依加完整建置）
+## 環境需求
+
+- Windows 10／11 x64，CPU 支援 **SSE4.1**（不強制要求 AVX／AVX2）
+- Visual Studio 2022，安裝「使用 C++ 的桌面開發」與「C++ CMake 工具」（實測 MSVC 19.44、CMake 3.31）
+- `git` 與 Windows PowerShell 5.1
+- Python 3.9 以上（建置測試閘門 `tools/check_test_results.py` 與各離線工具／測試需要）
+- 約 2 GB 可用磁碟空間（供相依下載與完整建置）
+
+---
 
 ## 建置
 
-在 PowerShell 執行。不要用 Git Bash，它會把 `/DWIN32` 這類旗標改寫成路徑。
+請於 **PowerShell** 執行（不要用 Git Bash，它會把 `/DWIN32` 類旗標轉成路徑）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File fetch_deps.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1
 ```
 
-- `build_all.ps1` 依序建置：
-  1. `kzvu.lib`
-  2. `pcsx2gs.dll`
-  3. PS2Recomp：`ps2_recomp.exe`、`ps2_analyzer.exe`、`ps2_runtime.lib`、`ps2EntryRunner.exe` 與各測試程式
+`build_all.ps1` 依序建置 `kzvu.lib`、`pcsx2gs.dll` 與 PS2Recomp（`ps2_recomp.exe`、`ps2_analyzer.exe`、`ps2_runtime.lib`、`ps2EntryRunner.exe` 及測試程式），並依 suite／名稱／狀態驗證 `ps2x_tests` 具名歷史例外，以及全部 9 套 IOP 測試與 45 項 GS 快取測試。常用參數：`-BuildDir <資料夾>`、`-Part kzvu|gs|ps2recomp`、`-NoTests`、`-CheatMenu`、`-Trainer`。
 
-  建完後跑測試，輸出到 `build\`。
-- 主測試依 suite／名稱／狀態核對歷史例外；新失敗、空白／不完整報告會使建置失敗，需 Python 3.9 以上。
-- 參數：`-BuildDir <資料夾>`；只建一部分用 `-Part kzvu|gs|ps2recomp`；不跑測試加 `-NoTests`。
-- 這裡建出的 `ps2EntryRunner.exe` 用的是上游的通用 `src/main.cpp` 和空函式表，只證明執行期能連結。遊戲需要自己的產生碼和入口（見下節）。
+以下獨立測試無須先執行 `fetch_deps.ps1` 即可直接建置驗證：
+
+```powershell
+# 89 項儲存、編碼、光碟、WSOLA 音訊、主機工具、overlay 與 SIO2 記憶卡邊界測試
+cmake -S tests -B build/boundaries -G "Visual Studio 17 2022" -A x64
+cmake --build build/boundaries --config Release --parallel
+ctest --test-dir build/boundaries -C Release --output-on-failure
+
+# 全部 9 套獨立 ps2xIOP 模擬器／SIO2／CDVD／SIF／ROMDIR 測試
+cmake -S third_party/src/PS2Recomp/ps2xIOP -B build/iop -G "Visual Studio 17 2022" -A x64 -DPS2X_IOP_BUILD_TESTS=ON
+cmake --build build/iop --config Release --parallel
+ctest --test-dir build/iop -C Release --output-on-failure
+```
+
+`ps2EntryRunner.exe` 僅內含空函式表，用於確認執行期連結無誤；實際移植遊戲需要產生碼與專屬入口（見下節）。
+
+---
 
 ## 新移植快速開始
 
-```
-python -I tools/new_port.py --iso D:\games\MyGame.iso --out D:\ports\mygame --title "My Game"
+```powershell
+python -I tools/new_port.py --iso D:\games\MyGame.chd --out D:\ports\mygame --title "My Game"
 ```
 
-它會讀 SYSTEM.CNF、複製並檢查開機 ELF，寫出 `recomp.toml`（已建置 `ps2_analyzer` 時用它產生）、通用 runner 用的 `game.ini`，以及列出其餘指令的 `PORT_STEPS.md`。移植資料夾必須在本倉庫之外，遊戲檔案一律不提交。手動流程見下方。
+`tools/new_port.py` 支援 **ISO、BIN+CUE、CSO、CHD 或單獨 ELF**（可搭配 `--pnach <file.pnach>`），會自動讀取 `SYSTEM.CNF`、複製並檢驗開機 ELF，產生 `recomp.toml`、`game.ini` 與 `PORT_STEPS.md`。輸出資料夾必須位於本倉庫之外，遊戲檔案一律不提交。
+
+---
 
 ## 選用金手指工具（預設屏蔽）
 
-兩者預設都**不編入**（預設為屏蔽狀態）：不處理 F2／F3、不讀金手指檔、不寫遊戲記憶體。如有需要可以使用：
+兩者預設皆**不編入**：不攔截 F2／F3、不讀取金手指檔、不寫入客端記憶體。
 
 | 工具 | 開啟方式 | 文件 |
 |---|---|---|
-| F2 金手指：由遊戲自己的 `cheats.ini` 提供 RAM 金手指 | `-DPS2X_ENABLE_CHEAT_MENU=ON` 或 `build_all.ps1 -CheatMenu` | [docs/CHEATS.md](docs/CHEATS.md) |
-| F3 修改器：各移植為自己的程式碼掛鉤登錄開關／選項的面板（`ps2_trainer.h`） | `-DPS2X_ENABLE_TRAINER=ON` 或 `build_all.ps1 -Trainer` | [docs/TRAINER.md](docs/TRAINER.md) |
+| F2 金手指面板：由各遊戲自己的 `cheats.ini` 提供 RAM 金手指 | `-DPS2X_ENABLE_CHEAT_MENU=ON` 或 `build_all.ps1 -CheatMenu` | [docs/CHEATS.md](docs/CHEATS.md) |
+| F3 修改器面板：由各移植專案自訂登錄開關／選項（`ps2_trainer.h`） | `-DPS2X_ENABLE_TRAINER=ON` 或 `build_all.ps1 -Trainer` | [docs/TRAINER.md](docs/TRAINER.md) |
 
-修改器關閉時，移植裡的 `ps2trainer::on()`／`choice()` 會編譯成常數，等同原本的遊戲程式碼。
+---
 
 ## 移植一款遊戲
 
-1. 從光碟映像抽出開機 ELF 與 IRX：`python tools/iso_extract.py <iso> <輸出資料夾> <最大位元組>`
-2. 用 Ghidra 匯出函式表：`analyzeHeadless … -postScript ExportPS2Functions.java <toml> <csv>`（腳本在 `ps2xRecomp/tools/ghidra`）
-3. 依該遊戲 ELF 的載入區段、程式／資料範圍、間接呼叫與 switch 目標核對函式表。
-   `scan_code_pointers.py`、`fix_function_map.py`、`scan_jump_tables.py`、`find_missing_function_starts.py`
-   含固定參考遊戲範圍，已移至 `examples/dod_runner/tools/`；其他版本需先改用自己的範圍與驗證，見[工具邊界](tools/README.md)。
-4. 辨識 SDK 函式：`ps2_analyzer <elf> analyzer.toml`，再用 `merge_stubs.py` 合併。
-5. 重編譯：`ps2_recomp <設定.toml>`，把輸出放進 `ps2xRuntime/src/runner/` 與 `ps2xRuntime/include/`。`sync_generated*.py` 只複製有變的檔，避免全部重編。
-6. 寫該遊戲的 `ps2xRuntime/src/runner/main.cpp`：複製 `examples/generic_runner/main.cpp`（設定來自 `game.ini`，見 [docs/GAME_PORTING.md](docs/GAME_PORTING.md)），或從上游 `src/main.cpp`、`examples/dod_runner/main.cpp` 開始。要用這個基底的新增功能：
-   - `dodKzvuInstall(runtime, "microvu")`：VU1 用 PCSX2 microVU（不呼叫就用內建 VU1 直譯器）
-   - `dodpcsx2::configure("pcsx2", 倍率, 0, "gs 選項")`：PCSX2 GS 的倍率與選項。有 `pcsx2gs.dll` 時預設就用 PCSX2 GS。
-   - `runtime.replaceFunction(位址, …)`：替換或包裝遊戲函式
-7. 傳入該遊戲專用的值（[docs/GAME_PORTING.md](docs/GAME_PORTING.md)）：PCSX2 的逐遊戲 GS 修正放在 `gs_options`；遊戲的 libgraph 是原生執行時，再給 libgraph GParam 紀錄的位址（`gparam`，`sceGsSyncV` 使用）。IPU／MPEG／字型 HLE 也要用該遊戲已驗證的資料配置，並在成功 `loadELF` 後套用，不再沿用其他遊戲的地址。剩餘渲染專用假設見 [通用基底界線](docs/REUSABLE_BASE.md)。
-8. 執行檔旁要放：
-   - `pcsx2gs.dll`
-   - `resources\`（從 `pcsx2gs/pcsx2-gs/resources` 複製）
-   - `SDL2.dll`（`third_party/src/SDL2-2.30.9/lib/x64`）
-   - FFmpeg DLL（建置時自動複製）
-   - 你的遊戲檔案
+1. **抽取光碟檔案**（支援 ISO／BIN+CUE／CSO／CHD）：`python tools/iso_extract.py <光碟> <輸出資料夾> [最大位元組]`，或以 `tools/` 下之 `ps2_disc_toolkit` 檢驗與封裝。
+2. **選用靜態 `.pnach` 補丁**：使用 `python tools/pnach.py ...`（或透過 `tools/new_port.py --pnach`）。
+3. **建立函式表與辨識 SDK**：以 Ghidra（`ps2xRecomp/tools/ghidra/ExportPS2Functions.java`）匯出函式，依該遊戲 ELF 區段核對並用 `ps2_analyzer` + `tools/merge_stubs.py` 合併。原參考遊戲的固定範圍腳本已移至 `examples/dod_runner/tools/`，需改為目標遊戲自身範圍後使用（[tools/README.md](tools/README.md)）。
+4. **重編譯與同步**：執行 `ps2_recomp <設定.toml>`（動態覆蓋層或 `LoadExecPS2` 鏈結之次要 ELF 可用 `[overlay]` 模式），再以 `tools/sync_generated*.py` 同步進 `ps2xRuntime/src/runner/`。
+5. **探索與補齊遺漏目標 PC**：執行時加上 `--misses misses.txt`（或 `PS2_MISSES_FILE`），或用 `python tools/explore_capture.py run ...` 進行限時探索，以 `merge-misses --format toml` 彙整目標位址，並用 `inspect-ram --scan-mips` 檢視 RAM 傾印與產生 `[overlay]` 範本。
+6. **設定 `main.cpp` 與 `game.ini`**：複製 `examples/generic_runner/main.cpp`，依 [docs/GAME_PORTING.md](docs/GAME_PORTING.md) 傳入該遊戲專屬的 `gs_options`、`gparam`、成功 `loadELF` 後套用的 IPU／MPEG／字型設定、`dodKzvuInstall(runtime, "microvu")`，以及選用的 `PS2_VU0_BACKEND`、`PS2_AUDIO_STRETCH`、`PS2_PACE`、`PS2_SIO2_MC0`/`PS2_SIO2_MC1`。
+7. **部署必要檔案於執行檔旁**：`pcsx2gs.dll`、`resources\`（取自 `third_party/src/pcsx2gs/pcsx2-gs/resources`）、`SDL2.dll`（`third_party/src/SDL2-2.30.9/lib/x64`）、建置複製的 FFmpeg DLL，以及你合法取得的遊戲媒體。
 
-原移植專案用過的完整指令在 `docs/DoD_BUILD.md`。
+---
 
-## 測試
+## 測試與驗證
 
-2026-10-27 從乾淨狀態建置的結果，詳見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)：
+2026-12-07 於本地 Windows／MSVC `main` 分支之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
 
-| 測試 | 結果 |
+| 測試套件 | 結果（2026-12-07） |
 |---|---|
-| `ps2x_tests` | 421／446 通過。另外 25 項是已判讀的已知差異：測試期待上游的行為，而這個基底照硬體或 PCSX2 行為。清單與原因見 BUILD_VERIFICATION.md |
-| IOP 測試（5 個程式） | 全部通過 |
-| GS 快取測試 | 45／45 通過 |
+| `ps2x_tests`（`build_all.ps1`） | **495 項／471 通過／24 項既有具名例外／0 新增失敗** |
+| `ps2xIOP` 套件（整合與獨立 `build/iop`） | **9／9 全數通過**（emulator、imports、compat 18/18、import version 6/6、SPU2、mailbox 6/6、SIF DMA/intr 10/10、SIO2 MC/2P 2/2、SIF/CDVD/ROMDIR 5/5） |
+| GS 快取測試 | **45／45 通過** |
+| 邊界測試 CTest（`build/boundaries`） | **89／89 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P） |
+| 離線 Python 測試（`unittest discover -s tests`） | **85 項 Windows 可執行測試全過、0 失敗**（199 項 Linux `g++`／UBSan／ASan 測試由 CI `headless` 執行）；含 **23／23** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`） |
+| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試） |
 
-以上是歷史結果，不代表後續修改或其他遊戲已驗收。當前地址配置的無介面測試見 [tests/README.md](tests/README.md)，不能代替 Windows 建置與實際遊戲驗證。
+> **證據邊界聲明**：基底建置、合成單元測試與空 runner 通過僅代表共用機制正確，不能代替實際遊戲流程、畫面與聽感驗收，亦不保證其他顯卡或遊戲相容。各遊戲驗收請遵循 [docs/REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)（[English](docs/REGRESSION_TESTING.md)）、[docs/NEUTRAL_BASE_MIGRATION.md](docs/NEUTRAL_BASE_MIGRATION.md)、[docs/PARTICLE_EDGE_PROFILES.md](docs/PARTICLE_EDGE_PROFILES.md) 與 [docs/HOST_TIMING.md](docs/HOST_TIMING.md)。
 
-主機節奏補償、DXGI 佇列控制及 UI 圖集預解碼見 [HOST_TIMING.md](docs/HOST_TIMING.md)。額外排空等待、DXGI 上限與圖集清單需由各遊戲實測配置；未提供清單不會自動預載。既有 SPU2 混響精度保留，調校後仍須按下方指南驗證冷／熱載入、音畫同步、輸入與畫面，不能以單一顯卡結果宣稱所有遊戲通過。
-UI 預解碼這段差異最初是為**高清紋理移植**而做的優化；基底只提供共用載入機制，各遊戲自行提供素材、圖集清單與記憶體預算。
+---
 
-粒子邊緣修正預設關閉，需明確匹配遊戲、版本與 profile，不能僅因 HPO 相同而啟用。《夢之曙光》參數已隔離為選用參考配置，《鬼武者3》必須提供自己的配置與驗證。設定及驗證限制見 [PARTICLE_EDGE_PROFILES.md](docs/PARTICLE_EDGE_PROFILES.md)。
+## 作者與授權
 
-本次通用化已拆出固定遊戲標題、紋理排除、畫面比例、半行 GIF 與 CG 緩衝區判斷；遊戲專用片段與固定地址工具移至參考範例。
-新增獨立輸入讀取、可選 VBlank 提交時點、明確高清素材格式及多幀 Alpha／A-B 診斷。配置、遷移與檢測步驟見
-[通用化指南](docs/NEUTRAL_BASE_MIGRATION.md)，具體修改與分項驗證見[本次審查紀錄](docs/NEUTRAL_BASE_REVIEW_2026-11-05.md)。
-UI 預解碼仍標註為最初針對高清紋理移植所作的優化，各遊戲需提供自己的素材與驗證。
-
-《夢之曙光》參考入口的專屬配置、PR #8 前後功能差異、版本／ELF 確認與尚需單獨處理的歷史渲染邏輯，見
-[專屬適配說明](docs/DOD_RUNNER_PR8_ADAPTATION.md)。參考增強不會自動啟用，也不會寫回共用預設。
-
-### 完整回歸，以及如何依結果修正
-
-請依 [完整回歸指南](docs/REGRESSION_TESTING.zh-TW.md)（[English](docs/REGRESSION_TESTING.md)）建立各遊戲的測試計畫，流程整理自新鬼武者與鬼武者 3 的交接：
-
-- **區分證據層級。** 編譯成功、空 runner、靜態入口零缺失或房間巡檢，不等於遊戲通過。執行 `python -m unittest discover -s tests -v` 與建置內附測試，逐項檢查失敗名稱，不能只看 exit code 或數量；CTest 找到零個測試也不算通過。
-- **覆蓋自然遊玩。** 冷啟動 → 選單 → 新遊戲／原生讀檔 → 移動／戰鬥 → 切場，再涵蓋各章節、Boss、過場、存檔／退出重開讀檔、結局及可適用的二周目。原版與增強模式分開，並測 HUD／字型／粒子、音訊／時鐘、IOP／SIF、影片／靜圖與常用輸出設定。
-- **保留各作要求。** 新鬼需測兩碟、實際換碟及後續流程，支援合併映像時另測該模式。鬼武者 3 需檢查主 ELF／overlay 入口、房間、事件逐段與自然連播；強制跳房可能缺少沿用的 overlay 或劇情狀態。任一作的結果都不能代替其他遊戲。
-- **找第一個差異。** 固定 commit、實際啟動 EXE／DLL 雜湊、profile、存檔與被消費的輸入，以相同原生／參考狀態沿 EE → VIF／VU → GIF → GS 比較。音訊核對真實來源及編碼版本；相鄰幀 A/B 不等於凍結狀態，draw 套用也不等於畫面驗收。
-- **修正後驗證同一候選。** 分清硬體、ABI／遊戲配置、素材及測試工具的原因；地址與特殊渲染規則留在獨立 profile。補有意義的回歸案例，統一建置受影響元件，先重測失敗及相鄰路徑，再對驗收候選跑完整矩陣。並行負載下的欠載／卡死，先以單實例確認原因。
-- **如實記錄範圍。** 使用 `PASS`／`FAIL`／`BLOCKED`／`NOT_RUN`，分別記錄路徑確實執行與人工實看／對聽。保留未解失敗和版本證據，未測不得記通過。所有遊戲的粒子都需獨立適配驗證，兩個參考遊戲也一樣；發佈包不含遊戲資料或測試存檔。
-
-
-## 作者
-
-She39（原 PC 移植與這個基底）。
-
-## 授權
-
-GPL-3.0（`LICENSE`）。第三方程式碼的來源與授權見 [THIRD_PARTY.md](THIRD_PARTY.md)。
-
-致謝：
-
-- [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp)
-- [PCSX2](https://github.com/PCSX2/pcsx2)
-- [KillzoneRecomp](https://github.com/drakolordx7/KillzoneRecomp)（kzvu 與數個執行期修補）
-- [urban-reign-recomp](https://github.com/thiagordsfx/urban-reign-recomp)（PCSX2 GS 橋接、IPU 整合）
-- AC5-Recomp（IPU）
-- 原始碼註解中引用其發現的其他 PS2Recomp 衍生專案
+- **作者**：She39（原 PC 移植與 `PS2Recomp-Fixer` 基底）。
+- **授權**：**GNU General Public License v3.0**（`LICENSE`）。所有第三方元件、精確來源 commit 與授權條款詳見 [THIRD_PARTY.md](THIRD_PARTY.md) 與 `docs/licenses/`。
 
 本專案與 Sony Interactive Entertainment、Capcom、PCSX2 團隊無關。PlayStation 2 是 Sony Interactive Entertainment 的商標。
