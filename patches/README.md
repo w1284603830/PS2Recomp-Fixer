@@ -29,6 +29,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase2b_runtime_disc_2026
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3a_vu0_microvu_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3b_sio2_mc_2p_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4a_sif_cdvd_vu_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4b_misses_execps2_20261207.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -49,3 +50,8 @@ Patch 21 (Phase 4A, Y3) adds EE Scratchpad SIF buffer safety, IOP-to-EE `sceSifC
 NOWAIT overlap tracking, JST UTC+9 clock rollover (`ps2_cdvd.h`), missing IOP `cdvdman` stream/control ordinals, the
 optional HLE `CDVDFSV` service, disc-region `rom0:ROMVER` derivation, the `IOPRP` ROMDIR diagnostic parser, and raw
 sign-magnitude integer comparison for `VU1Interpreter` `MAX`/`MINI` opcodes, plus the 9th IOP test suite.
+
+Patch 22 (Phase 4B, Y4) adds `PS2_MISSES_FILE` / `PS2Runtime::setMissesFile` deduplicated missing-PC capture with
+overlay module attribution, neutral `PS2_RAM_DUMP*` environment aliases, and multi-ELF EE syscalls `0x06` (`LoadExecPS2`)
+and `0x07` (`ExecPS2`) backed by `EeScheduler::resetForExec`, plus their runtime tests. The companion offline helper
+`tools/explore_capture.py` and runner CLI `--misses` live in the Fixer checkout.

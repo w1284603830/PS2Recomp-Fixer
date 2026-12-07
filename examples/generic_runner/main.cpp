@@ -20,6 +20,7 @@
 //   ipu_iq       guest address of libipu's 80-byte IQ input (16-byte aligned) required for HLE sceIpuInit
 //   ipu_vq       guest address of libipu's 32-byte VQ input (16-byte aligned) required with ipu_iq
 //   ipu_d4_chcr  optional guest helper for D4_CHCR; 0 writes it directly     default: 0
+//   misses       optional output path for missing recompiled target PCs      default: off (or PS2_MISSES_FILE)
 //
 // Per-game GS settings (PCSX2's GameIndex.yaml fixes such as half_pixel_offset / native_scaling / blending) go in
 // gs_options; nothing is applied by default.
@@ -133,7 +134,7 @@ int main(int argc, char *argv[])
         {
             const std::string key = argv[i];
             const char *known[] = {"elf", "iso", "title", "window", "fullscreen", "renderer", "gs_scale",
-                                   "gs_options", "vu1", "volume", "rumble", "gparam", "ipu_iq", "ipu_vq", "ipu_d4_chcr"};
+                                   "gs_options", "vu1", "volume", "rumble", "gparam", "ipu_iq", "ipu_vq", "ipu_d4_chcr", "misses"};
             if (key.rfind("--", 0) != 0 || std::find(std::begin(known), std::end(known), key.substr(2)) == std::end(known))
             {
                 std::cerr << "unknown argument: " << key << std::endl;
@@ -214,6 +215,8 @@ int main(int argc, char *argv[])
         ps2x::iop::g_dodPadPollStateProvider = [](int port, uint8_t *data) { return dodReadHostPadInputForPoll(port, data, 32); };
 
         PS2Runtime runtime;
+        if (ini.count("misses") && !ini["misses"].empty())
+            runtime.setMissesFile(resolveFrom(exeDir, ini["misses"]));
         const std::string title = get("title", "PS2Recomp game");
         if (!runtime.initialize(title.c_str()))
         {

@@ -135,7 +135,9 @@
     X(GetThreadTLS)            \
     X(Copy)                    \
     X(GetEntryAddress)         \
-    X(RegisterExitHandler)
+    X(RegisterExitHandler)     \
+    X(LoadExecPS2)             \
+    X(ExecPS2)
 
 // Stubs
 #define PS2_STUB_LIST(X)                      \

@@ -1052,4 +1052,72 @@ namespace ps2_syscalls
 
         setReturnS32(ctx, 0);
     }
+
+    namespace
+    {
+        std::string readExecGuestString(const uint8_t *rdram, uint32_t addr, size_t maxBytes)
+        {
+            std::string out;
+            if (!rdram || addr == 0u)
+                return out;
+            for (size_t i = 0u; i < maxBytes; ++i)
+            {
+                const uint8_t *p = getConstMemPtr(rdram, addr + static_cast<uint32_t>(i));
+                if (!p || *p == 0u)
+                    break;
+                out.push_back(static_cast<char>(*p));
+            }
+            return out;
+        }
+
+        std::vector<std::string> readExecGuestArgs(const uint8_t *rdram, int32_t argc, uint32_t argvAddr)
+        {
+            std::vector<std::string> args;
+            if (!rdram || argc <= 0 || argvAddr == 0u)
+                return args;
+            constexpr int32_t kMaxArgc = 64;
+            const int32_t clamped = std::min(argc, kMaxArgc);
+            args.reserve(static_cast<size_t>(clamped));
+            for (int32_t i = 0; i < clamped; ++i)
+            {
+                const uint8_t *ptrSlot = getConstMemPtr(rdram, argvAddr + static_cast<uint32_t>(i) * 4u, 4u);
+                if (!ptrSlot)
+                    break;
+                uint32_t strAddr = 0u;
+                std::memcpy(&strAddr, ptrSlot, sizeof(strAddr));
+                if (strAddr == 0u)
+                    break;
+                args.push_back(readExecGuestString(rdram, strAddr, 512u));
+            }
+            return args;
+        }
+    }
+
+    // 0x06 LoadExecPS2(const char *filename, int argc, char **argv)
+    void LoadExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t pathAddr = getRegU32(ctx, 4);
+        const int32_t argc = static_cast<int32_t>(getRegU32(ctx, 5));
+        const uint32_t argvAddr = getRegU32(ctx, 6);
+        const std::string filename = readExecGuestString(rdram, pathAddr, 512u);
+        const std::vector<std::string> args = readExecGuestArgs(rdram, argc, argvAddr);
+        if (!runtime || !runtime->execPs2Elf(rdram, ctx, filename, args))
+        {
+            setReturnS32(ctx, -1);
+        }
+    }
+
+    // 0x07 ExecPS2(void *entry, void *gp, int argc, char **argv)
+    void ExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t entry = getRegU32(ctx, 4);
+        const uint32_t gp = getRegU32(ctx, 5);
+        const int32_t argc = static_cast<int32_t>(getRegU32(ctx, 6));
+        const uint32_t argvAddr = getRegU32(ctx, 7);
+        const std::vector<std::string> args = readExecGuestArgs(rdram, argc, argvAddr);
+        if (!runtime || !runtime->execPs2Entry(rdram, ctx, entry, gp, args))
+        {
+            setReturnS32(ctx, -1);
+        }
+    }
 }

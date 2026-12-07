@@ -1,0 +1,927 @@
+diff --git a/ps2xRuntime/include/ps2_call_list.h b/ps2xRuntime/include/ps2_call_list.h
+index b8130de..ef02ecc 100644
+--- a/ps2xRuntime/include/ps2_call_list.h
++++ b/ps2xRuntime/include/ps2_call_list.h
+@@ -138 +138,3 @@
+-    X(RegisterExitHandler)
++    X(RegisterExitHandler)     \
++    X(LoadExecPS2)             \
++    X(ExecPS2)
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 4c65d63..21ebbc1 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -361,0 +362,15 @@ public:
++    void setMissesFile(const std::filesystem::path &path);
++    [[nodiscard]] std::filesystem::path missesFile() const;
++    void flushMissesFile();
++
++    // Multi-ELF execution backing EE syscalls 0x06 (LoadExecPS2) and 0x07 (ExecPS2).
++    // Returns false without modifying EE RAM if the ELF cannot be read or fails validation.
++    bool execPs2Elf(uint8_t *rdram,
++                    R5900Context *ctx,
++                    std::string_view filename,
++                    const std::vector<std::string> &args);
++    bool execPs2Entry(uint8_t *rdram,
++                      R5900Context *ctx,
++                      uint32_t entry,
++                      uint32_t gp,
++                      const std::vector<std::string> &args);
+@@ -533,0 +549,14 @@ private:
++    struct RecordedMiss
++    {
++        uint32_t targetPc = 0u;
++        uint32_t callerRa = 0u;
++        uint32_t sourcePc = 0u;
++        std::string module;
++        uint64_t hits = 0u;
++    };
++    mutable std::mutex m_missesMutex;
++    std::atomic<bool> m_missesEnabled{false};
++    std::filesystem::path m_missesFilePath;
++    bool m_missesHeaderWritten = false;
++    std::unordered_map<std::string, RecordedMiss> m_recordedMisses;
++    void recordMissingTarget(const uint8_t *rdram, uint32_t targetPc, uint32_t callerRa, uint32_t sourcePc);
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index 553f5e0..92cbd43 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -280,0 +281,3 @@ public:
++    // Reset all user threads/sync objects/handlers for LoadExecPS2/ExecPS2 while preserving the monotonic clock.
++    // Throws EeDispatcherTransfer when invoked from executing guest code so the scheduler transitions directly.
++    void resetForExec(uint8_t *rdram, const R5900Context &nextContext);
+@@ -467,0 +471 @@ private:
++    uint64_t m_execGeneration = 0;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index a22cc90..87d26d7 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -608,0 +609,28 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
++void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
++{
++    const bool fromGuest = m_guestExecuting.load(std::memory_order_acquire);
++    const uint64_t savedCycle = m_eeCycle;
++    const uint64_t savedVsync = m_vsyncTick;
++    ++m_execGeneration;
++    reset(rdram, nextContext);
++    m_eeCycle = savedCycle;
++    m_vsyncTick = savedVsync;
++    m_runtime.memory().gs().vsyncTick.store(savedVsync, std::memory_order_release);
++    m_sliceEndCycle = savedCycle + kDefaultTimeSliceCycles;
++    {
++        std::lock_guard lock(m_eventMutex);
++        m_deadlines.clear();
++        updateNextDeadline();
++    }
++    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
++                  std::chrono::steady_clock::now() + dodVBlankHostPeriod(),
++                  EeEvent{EeEventType::VBlankStart, 0, 0});
++    publishSnapshot();
++    if (fromGuest)
++    {
++        m_guestExecuting.store(false, std::memory_order_release);
++        g_ps2GuestUnwinding = true;
++        throw EeDispatcherTransfer{};
++    }
++}
++
+@@ -865,0 +894,2 @@ void EeScheduler::run()
++        const int runningId = running->id;
++        const uint64_t startExecGeneration = m_execGeneration;
+@@ -918 +948,7 @@ void EeScheduler::run()
+-            dodVu0Save(context);
++            if (m_execGeneration == startExecGeneration)
++            {
++                if (GuestThread *stillAlive = thread(runningId))
++                {
++                    dodVu0Save(stillAlive->activeContext());
++                }
++            }
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Dispatcher.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Dispatcher.cpp
+index 121fcc7..fa1a477 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Dispatcher.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Dispatcher.cpp
+@@ -24,0 +25,6 @@ namespace ps2_syscalls
++        case 0x06:
++            LoadExecPS2(rdram, ctx, runtime);
++            return true;
++        case 0x07:
++            ExecPS2(rdram, ctx, runtime);
++            return true;
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+index 6df7a9e..a23a4de 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -1054,0 +1055,68 @@ namespace ps2_syscalls
++
++    namespace
++    {
++        std::string readExecGuestString(const uint8_t *rdram, uint32_t addr, size_t maxBytes)
++        {
++            std::string out;
++            if (!rdram || addr == 0u)
++                return out;
++            for (size_t i = 0u; i < maxBytes; ++i)
++            {
++                const uint8_t *p = getConstMemPtr(rdram, addr + static_cast<uint32_t>(i));
++                if (!p || *p == 0u)
++                    break;
++                out.push_back(static_cast<char>(*p));
++            }
++            return out;
++        }
++
++        std::vector<std::string> readExecGuestArgs(const uint8_t *rdram, int32_t argc, uint32_t argvAddr)
++        {
++            std::vector<std::string> args;
++            if (!rdram || argc <= 0 || argvAddr == 0u)
++                return args;
++            constexpr int32_t kMaxArgc = 64;
++            const int32_t clamped = std::min(argc, kMaxArgc);
++            args.reserve(static_cast<size_t>(clamped));
++            for (int32_t i = 0; i < clamped; ++i)
++            {
++                const uint8_t *ptrSlot = getConstMemPtr(rdram, argvAddr + static_cast<uint32_t>(i) * 4u, 4u);
++                if (!ptrSlot)
++                    break;
++                uint32_t strAddr = 0u;
++                std::memcpy(&strAddr, ptrSlot, sizeof(strAddr));
++                if (strAddr == 0u)
++                    break;
++                args.push_back(readExecGuestString(rdram, strAddr, 512u));
++            }
++            return args;
++        }
++    }
++
++    // 0x06 LoadExecPS2(const char *filename, int argc, char **argv)
++    void LoadExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t pathAddr = getRegU32(ctx, 4);
++        const int32_t argc = static_cast<int32_t>(getRegU32(ctx, 5));
++        const uint32_t argvAddr = getRegU32(ctx, 6);
++        const std::string filename = readExecGuestString(rdram, pathAddr, 512u);
++        const std::vector<std::string> args = readExecGuestArgs(rdram, argc, argvAddr);
++        if (!runtime || !runtime->execPs2Elf(rdram, ctx, filename, args))
++        {
++            setReturnS32(ctx, -1);
++        }
++    }
++
++    // 0x07 ExecPS2(void *entry, void *gp, int argc, char **argv)
++    void ExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t entry = getRegU32(ctx, 4);
++        const uint32_t gp = getRegU32(ctx, 5);
++        const int32_t argc = static_cast<int32_t>(getRegU32(ctx, 6));
++        const uint32_t argvAddr = getRegU32(ctx, 7);
++        const std::vector<std::string> args = readExecGuestArgs(rdram, argc, argvAddr);
++        if (!runtime || !runtime->execPs2Entry(rdram, ctx, entry, gp, args))
++        {
++            setReturnS32(ctx, -1);
++        }
++    }
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/System.h b/ps2xRuntime/src/lib/Kernel/Syscalls/System.h
+index c9b9991..75ded7d 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.h
+@@ -38,0 +39,2 @@ namespace ps2_syscalls
++    void LoadExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void ExecPS2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 4093df7..669919a 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -676,0 +677,4 @@ PS2Runtime::PS2Runtime()
++    if (const char *missesEnv = std::getenv("PS2_MISSES_FILE"); missesEnv && *missesEnv)
++    {
++        setMissesFile(std::filesystem::path(missesEnv));
++    }
+@@ -697,0 +702 @@ PS2Runtime::~PS2Runtime()
++    flushMissesFile();
+@@ -1631,0 +1637,393 @@ void PS2Runtime::resetMissingFunctionReportOnce()
++void PS2Runtime::setMissesFile(const std::filesystem::path &path)
++{
++    std::lock_guard<std::mutex> lock(m_missesMutex);
++    m_missesFilePath = path;
++    m_missesHeaderWritten = false;
++    m_recordedMisses.clear();
++    m_missesEnabled.store(!path.empty(), std::memory_order_release);
++}
++
++std::filesystem::path PS2Runtime::missesFile() const
++{
++    std::lock_guard<std::mutex> lock(m_missesMutex);
++    return m_missesFilePath;
++}
++
++void PS2Runtime::recordMissingTarget(const uint8_t *rdram, uint32_t targetPc, uint32_t callerRa, uint32_t sourcePc)
++{
++    constexpr size_t kMaxRecordedMisses = 16384u;
++    std::string moduleName = "-";
++    if (rdram && ps2_overlays::mayCover(targetPc))
++    {
++        const ps2_overlays::Lookup ovl = ps2_overlays::resolve(rdram, targetPc);
++        if (ovl.image && *ovl.image)
++        {
++            moduleName = ovl.image;
++        }
++    }
++
++    char keyBuf[96];
++    std::snprintf(keyBuf, sizeof(keyBuf), "%s:%08X", moduleName.c_str(), targetPc);
++    const std::string key(keyBuf);
++
++    std::lock_guard<std::mutex> lock(m_missesMutex);
++    if (m_missesFilePath.empty())
++    {
++        return;
++    }
++    const auto it = m_recordedMisses.find(key);
++    if (it != m_recordedMisses.end())
++    {
++        ++it->second.hits;
++        return;
++    }
++    if (m_recordedMisses.size() >= kMaxRecordedMisses)
++    {
++        return;
++    }
++
++    RecordedMiss entry{};
++    entry.targetPc = targetPc;
++    entry.callerRa = callerRa;
++    entry.sourcePc = sourcePc;
++    entry.module = std::move(moduleName);
++    entry.hits = 1u;
++    const auto [inserted, _] = m_recordedMisses.emplace(key, std::move(entry));
++
++    std::error_code ec;
++    if (m_missesFilePath.has_parent_path())
++    {
++        std::filesystem::create_directories(m_missesFilePath.parent_path(), ec);
++    }
++    std::ofstream out(m_missesFilePath, std::ios::binary | std::ios::app);
++    if (!out)
++    {
++        return;
++    }
++    if (!m_missesHeaderWritten)
++    {
++        out << "# target_pc caller_ra source_pc module hits\n";
++        m_missesHeaderWritten = true;
++    }
++    char line[192];
++    std::snprintf(line, sizeof(line),
++                  "0x%08X caller=0x%08X source=0x%08X module=%s hits=1\n",
++                  inserted->second.targetPc,
++                  inserted->second.callerRa,
++                  inserted->second.sourcePc,
++                  inserted->second.module.c_str());
++    out << line;
++    out.flush();
++}
++
++void PS2Runtime::flushMissesFile()
++{
++    if (!m_missesEnabled.load(std::memory_order_acquire))
++    {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(m_missesMutex);
++    if (m_missesFilePath.empty() || m_recordedMisses.empty())
++    {
++        return;
++    }
++    std::vector<const RecordedMiss *> sorted;
++    sorted.reserve(m_recordedMisses.size());
++    for (const auto &[_, rec] : m_recordedMisses)
++    {
++        sorted.push_back(&rec);
++    }
++    std::sort(sorted.begin(), sorted.end(), [](const RecordedMiss *a, const RecordedMiss *b)
++              {
++                  if (a->module != b->module)
++                      return a->module < b->module;
++                  return a->targetPc < b->targetPc;
++              });
++
++    std::error_code ec;
++    if (m_missesFilePath.has_parent_path())
++    {
++        std::filesystem::create_directories(m_missesFilePath.parent_path(), ec);
++    }
++    std::ofstream out(m_missesFilePath, std::ios::binary | std::ios::trunc);
++    if (!out)
++    {
++        return;
++    }
++    out << "# target_pc caller_ra source_pc module hits\n";
++    char line[224];
++    for (const RecordedMiss *rec : sorted)
++    {
++        std::snprintf(line, sizeof(line),
++                      "0x%08X caller=0x%08X source=0x%08X module=%s hits=%llu\n",
++                      rec->targetPc,
++                      rec->callerRa,
++                      rec->sourcePc,
++                      rec->module.c_str(),
++                      static_cast<unsigned long long>(rec->hits));
++        out << line;
++    }
++    out.flush();
++    m_missesHeaderWritten = true;
++}
++
++bool PS2Runtime::execPs2Elf(uint8_t *rdram,
++                            R5900Context *ctx,
++                            std::string_view filename,
++                            const std::vector<std::string> &args)
++{
++    if (!rdram || filename.empty())
++    {
++        return false;
++    }
++
++    // Reject rom0: console ROM executables (not present in a no-BIOS runtime).
++    if (filename.size() >= 5u &&
++        std::tolower(static_cast<unsigned char>(filename[0])) == 'r' &&
++        std::tolower(static_cast<unsigned char>(filename[1])) == 'o' &&
++        std::tolower(static_cast<unsigned char>(filename[2])) == 'm' &&
++        filename[3] == '0' && filename[4] == ':')
++    {
++        std::cerr << "[exec] LoadExecPS2 rejected console ROM target: " << filename << std::endl;
++        return false;
++    }
++
++    constexpr size_t kMaxExecElfBytes = PS2_RAM_SIZE;
++    std::vector<uint8_t> elfBytes;
++    bool loaded = false;
++
++    if (const auto disc = ps2GetSharedDiscImage(); disc && disc->isOpen())
++    {
++        ps2x::iop::DiscFileEntry entry{};
++        if (disc->findFile(filename, entry, 0) && !entry.isDirectory &&
++            entry.size >= sizeof(ElfHeader) && entry.size <= kMaxExecElfBytes)
++        {
++            const uint32_t sectorSize = ps2x::iop::Ps2DiscImage::kSectorSize;
++            const uint32_t sectors = (entry.size + sectorSize - 1u) / sectorSize;
++            elfBytes.resize(static_cast<size_t>(sectors) * sectorSize, 0u);
++            if (disc->readSectors(entry.lbn, sectors, elfBytes.data()))
++            {
++                elfBytes.resize(entry.size);
++                loaded = true;
++            }
++        }
++    }
++
++    if (!loaded)
++    {
++        const IoPaths &paths = getIoPaths();
++        const PS2VfsMounts mounts{paths.hostRoot, paths.cdRoot, paths.mcRoot};
++        std::filesystem::path hostPath;
++        if (m_vfs.resolveHostPath(filename, mounts, hostPath))
++        {
++            std::error_code ec;
++            const uint64_t size = std::filesystem::file_size(hostPath, ec);
++            if (!ec && size >= sizeof(ElfHeader) && size <= kMaxExecElfBytes)
++            {
++                std::ifstream in(hostPath, std::ios::binary);
++                if (in)
++                {
++                    elfBytes.resize(static_cast<size_t>(size));
++                    if (in.read(reinterpret_cast<char *>(elfBytes.data()), static_cast<std::streamsize>(size)))
++                    {
++                        loaded = true;
++                    }
++                }
++            }
++        }
++    }
++
++    if (!loaded || elfBytes.size() < sizeof(ElfHeader))
++    {
++        std::cerr << "[exec] LoadExecPS2 could not read ELF: " << filename << std::endl;
++        return false;
++    }
++
++    ElfHeader header{};
++    std::memcpy(&header, elfBytes.data(), sizeof(header));
++    if (header.magic != ELF_MAGIC || header.elf_class != 1u || header.endianness != 1u ||
++        header.machine != EM_MIPS || header.phentsize < sizeof(ProgramHeader) || header.phnum == 0u)
++    {
++        std::cerr << "[exec] LoadExecPS2 invalid PS2 ELF header: " << filename << std::endl;
++        return false;
++    }
++
++    const uint64_t phTableBytes = static_cast<uint64_t>(header.phnum) * static_cast<uint64_t>(header.phentsize);
++    if (header.phoff > elfBytes.size() || phTableBytes > elfBytes.size() - header.phoff)
++    {
++        std::cerr << "[exec] LoadExecPS2 truncated program headers: " << filename << std::endl;
++        return false;
++    }
++
++    struct ValidSegment
++    {
++        ProgramHeader ph{};
++        uint32_t physAddr = 0u;
++        bool scratch = false;
++    };
++    std::vector<ValidSegment> segments;
++    segments.reserve(header.phnum);
++
++    for (uint16_t i = 0u; i < header.phnum; ++i)
++    {
++        ProgramHeader ph{};
++        std::memcpy(&ph, elfBytes.data() + header.phoff + static_cast<size_t>(i) * header.phentsize, sizeof(ph));
++        if (ph.type != PT_LOAD || ph.memsz == 0u)
++            continue;
++        if (ph.filesz > ph.memsz)
++        {
++            std::cerr << "[exec] LoadExecPS2 segment filesz > memsz in " << filename << std::endl;
++            return false;
++        }
++        if (ph.offset > elfBytes.size() || ph.filesz > elfBytes.size() - ph.offset)
++        {
++            std::cerr << "[exec] LoadExecPS2 segment payload out of file bounds in " << filename << std::endl;
++            return false;
++        }
++
++        const bool scratch = ph.vaddr >= PS2_SCRATCHPAD_BASE &&
++                             ph.vaddr < (PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE);
++        uint32_t physAddr = 0u;
++        try
++        {
++            physAddr = m_memory.translateAddress(ph.vaddr);
++        }
++        catch (...)
++        {
++            return false;
++        }
++        const uint64_t regionSize = scratch ? static_cast<uint64_t>(PS2_SCRATCHPAD_SIZE)
++                                            : static_cast<uint64_t>(PS2_RAM_SIZE);
++        const uint64_t segEnd = static_cast<uint64_t>(physAddr) + static_cast<uint64_t>(ph.memsz);
++        if (segEnd > regionSize)
++        {
++            if (ph.filesz == 0u)
++                continue;
++            std::cerr << "[exec] LoadExecPS2 segment exceeds memory bounds in " << filename << std::endl;
++            return false;
++        }
++        segments.push_back(ValidSegment{ph, physAddr, scratch});
++    }
++
++    if (segments.empty() || header.entry == 0u || (header.entry & 3u) != 0u || header.entry >= PS2_RAM_SIZE)
++    {
++        std::cerr << "[exec] LoadExecPS2 found no valid segments or bad entry in " << filename << std::endl;
++        return false;
++    }
++
++    // Clear user EE RAM [0x00080000, PS2_RAM_SIZE) while keeping kernel space < 0x00080000 intact.
++    constexpr uint32_t kExecUserRamBase = 0x00080000u;
++    std::memset(rdram + kExecUserRamBase, 0, PS2_RAM_SIZE - kExecUserRamBase);
++
++    uint32_t maxLoadedRdramEnd = kGuestHeapDefaultBase;
++    for (const ValidSegment &seg : segments)
++    {
++        uint8_t *destBase = seg.scratch ? m_memory.getScratchpad() : rdram;
++        if (!destBase)
++            return false;
++        uint8_t *dest = destBase + seg.physAddr;
++        if (seg.ph.filesz != 0u)
++        {
++            std::memcpy(dest, elfBytes.data() + seg.ph.offset, seg.ph.filesz);
++        }
++        if (seg.ph.memsz > seg.ph.filesz)
++        {
++            std::memset(dest + seg.ph.filesz, 0, seg.ph.memsz - seg.ph.filesz);
++        }
++        if (!seg.scratch)
++        {
++            maxLoadedRdramEnd = std::max(maxLoadedRdramEnd, seg.physAddr + seg.ph.memsz);
++        }
++        if (seg.ph.flags & 0x1u)
++        {
++            const uint64_t execEnd = static_cast<uint64_t>(seg.ph.vaddr) + static_cast<uint64_t>(seg.ph.filesz);
++            if (execEnd <= std::numeric_limits<uint32_t>::max())
++            {
++                m_memory.registerCodeRegion(seg.ph.vaddr, static_cast<uint32_t>(execEnd));
++            }
++        }
++    }
++
++    const uint32_t paddedEnd = (maxLoadedRdramEnd > (PS2_RAM_SIZE - kGuestHeapSafetyPad))
++                                   ? PS2_RAM_SIZE
++                                   : (maxLoadedRdramEnd + kGuestHeapSafetyPad);
++    const uint32_t suggestedHeapBase = alignGuestHeapValue(paddedEnd, kGuestHeapDefaultAlignment);
++    {
++        std::lock_guard<std::mutex> lock(m_guestHeapMutex);
++        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
++        m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
++        m_guestHeapConfigured = false;
++        resetGuestHeapLocked(m_guestHeapSuggestedBase, hardLimit);
++    }
++
++    std::vector<std::string> fullArgs;
++    fullArgs.reserve(1u + args.size());
++    fullArgs.emplace_back(filename);
++    for (const std::string &a : args)
++        fullArgs.push_back(a);
++
++    std::cerr << "[exec] LoadExecPS2 loaded " << filename << " entry=0x" << std::hex << header.entry
++              << " argc=" << std::dec << fullArgs.size() << std::endl;
++    return execPs2Entry(rdram, ctx, header.entry, 0u, fullArgs);
++}
++
++bool PS2Runtime::execPs2Entry(uint8_t *rdram,
++                              R5900Context *ctx,
++                              uint32_t entry,
++                              uint32_t gp,
++                              const std::vector<std::string> &args)
++{
++    if (!rdram || entry == 0u || (entry & 3u) != 0u || entry >= PS2_RAM_SIZE)
++    {
++        return false;
++    }
++
++    // Kernel-reserved argument area (8 KiB) above native trampolines (0x1000) and well below SIF slots (0x78000).
++    constexpr uint32_t kExecArgvBase = 0x00002000u;
++    constexpr uint32_t kExecArgvLimit = 0x00004000u;
++    constexpr size_t kMaxArgs = 64u;
++    const size_t count = std::min(args.size(), kMaxArgs);
++    const uint32_t tableBytes = static_cast<uint32_t>((count + 1u) * sizeof(uint32_t));
++    std::memset(rdram + kExecArgvBase, 0, kExecArgvLimit - kExecArgvBase);
++
++    uint32_t strCursor = kExecArgvBase + tableBytes;
++    uint32_t writtenCount = 0u;
++    for (size_t i = 0u; i < count; ++i)
++    {
++        const size_t len = args[i].size() + 1u;
++        if (len > static_cast<size_t>(kExecArgvLimit - strCursor))
++            break;
++        std::memcpy(rdram + kExecArgvBase + writtenCount * 4u, &strCursor, sizeof(strCursor));
++        std::memcpy(rdram + strCursor, args[i].c_str(), len);
++        strCursor += static_cast<uint32_t>(len);
++        ++writtenCount;
++    }
++    const uint32_t nullTerminator = 0u;
++    std::memcpy(rdram + kExecArgvBase + writtenCount * 4u, &nullTerminator, sizeof(nullTerminator));
++
++    {
++        std::lock_guard<std::mutex> lock(m_eeKernelStateMutex);
++        m_eeExitHandlers.clear();
++        m_eeSyscallOverrides.clear();
++    }
++
++    R5900Context nextCtx{};
++    nextCtx.pc = entry;
++    SET_GPR_U32(&nextCtx, 4, writtenCount);
++    SET_GPR_U32(&nextCtx, 5, kExecArgvBase);
++    SET_GPR_U32(&nextCtx, 28, gp);
++    SET_GPR_U32(&nextCtx, 29, PS2_RAM_SIZE - 0x100u);
++    SET_GPR_U32(&nextCtx, 31, 0u);
++    m_cpuContext = nextCtx;
++    if (ctx)
++    {
++        *ctx = nextCtx;
++    }
++
++    if (m_eeScheduler)
++    {
++        m_eeScheduler->resetForExec(rdram, nextCtx);
++    }
++    return true;
++}
++
+@@ -1646,0 +2045,4 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
++    if (m_missesEnabled.load(std::memory_order_relaxed))
++    {
++        recordMissingTarget(rdram, targetPc, ra, sourcePc);
++    }
+@@ -1819 +2221,3 @@ static std::atomic<uint64_t> g_dodField{0};
+-static const bool g_dodRamDumpCallOn = std::getenv("DOD_RAM_DUMP_CALL") != nullptr && std::getenv("DOD_RAM_DUMP") != nullptr;
++static const bool g_dodRamDumpCallOn =
++    (std::getenv("PS2_RAM_DUMP_CALL") != nullptr || std::getenv("DOD_RAM_DUMP_CALL") != nullptr) &&
++    (std::getenv("PS2_RAM_DUMP") != nullptr || std::getenv("DOD_RAM_DUMP") != nullptr);
+@@ -1824,2 +2228,4 @@ static void dodRamDumpAtCall(uint8_t *rdram, uint32_t target)
+-        const char *v = std::getenv("DOD_RAM_DUMP_CALL");
+-        c.dir = std::getenv("DOD_RAM_DUMP");
++        const char *v = std::getenv("PS2_RAM_DUMP_CALL");
++        if (!v || !*v) v = std::getenv("DOD_RAM_DUMP_CALL");
++        c.dir = std::getenv("PS2_RAM_DUMP");
++        if (!c.dir || !*c.dir) c.dir = std::getenv("DOD_RAM_DUMP");
+@@ -1833 +2239,3 @@ static void dodRamDumpAtCall(uint8_t *rdram, uint32_t target)
+-        if (const char *r = std::getenv("DOD_RAM_DUMP_RANGE"))
++        const char *r = std::getenv("PS2_RAM_DUMP_RANGE");
++        if (!r || !*r) r = std::getenv("DOD_RAM_DUMP_RANGE");
++        if (r)
+@@ -3356,0 +3765 @@ void PS2Runtime::run()
++    flushMissesFile();
+diff --git a/ps2xTest/src/ps2_overlay_tests.cpp b/ps2xTest/src/ps2_overlay_tests.cpp
+index 1179711..eb3efeb 100644
+--- a/ps2xTest/src/ps2_overlay_tests.cpp
++++ b/ps2xTest/src/ps2_overlay_tests.cpp
+@@ -5,0 +6,2 @@
++#include "ps2_syscalls.h"
++#include "runtime/ee_scheduler.h"
+@@ -398,0 +401,300 @@ void register_ps2_overlay_tests()
++
++        tc.Run("setMissesFile deduplicates missing targets, tracks hit counts, and tags resident overlays", [](TestCase &t)
++        {
++            ps2_overlays::clear();
++            const std::filesystem::path dir = uniqueTempDir("ps2x-misses-file");
++            const std::filesystem::path missesPath = dir / "misses.txt";
++
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
++            uint8_t *rdram = runtime.memory().getRDRAM();
++            std::memcpy(rdram + kBase, kSigA, sizeof(kSigA));
++            t.IsTrue(ps2_overlays::registerImage(makeImage("ovl_miss", kBase, 0x100u, kSigA, 4u, kEntriesA, 2u)) ==
++                         ps2_overlays::Status::Ok, "overlay registers for miss attribution");
++
++            runtime.setMissingFunctionPolicy(PS2Runtime::MissingFunctionPolicy::ContinueToTarget);
++            runtime.setMissesFile(missesPath);
++            t.Equals(runtime.missesFile().string(), missesPath.string(), "missesFile getter reflects configured path");
++
++            R5900Context ctx{};
++            ctx.pc = 0x00110000u;
++            ctx.r[31] = _mm_set_epi64x(0, 0x00110008ll);
++            runtime.reportMissingFunction(rdram, &ctx, 0x00123456u, 0x00110000u,
++                                          PS2Runtime::GuestBranchKind::IndirectCall, "test");
++            runtime.reportMissingFunction(rdram, &ctx, 0x00123456u, 0x00110000u,
++                                          PS2Runtime::GuestBranchKind::IndirectCall, "test");
++
++            ctx.pc = 0x00110010u;
++            ctx.r[31] = _mm_set_epi64x(0, 0x00110018ll);
++            runtime.reportMissingFunction(rdram, &ctx, kBase + 0x30u, 0x00110010u,
++                                          PS2Runtime::GuestBranchKind::DirectCall, "test-ovl");
++
++            runtime.flushMissesFile();
++            const std::string text = readText(missesPath);
++            t.IsTrue(text.find("# target_pc caller_ra source_pc module hits\n") == 0u, "header is written");
++            t.IsTrue(text.find("0x00123456 caller=0x00110008 source=0x00110000 module=- hits=2\n") != std::string::npos,
++                     "repeated miss is deduplicated with updated hit count");
++            t.IsTrue(text.find("0x00400030 caller=0x00110018 source=0x00110010 module=ovl_miss hits=1\n") !=
++                         std::string::npos,
++                     "overlay miss is attributed to the resident overlay name");
++
++            // Disabling misses file must not create a new file.
++            const std::filesystem::path disabledPath = dir / "should_not_exist.txt";
++            runtime.setMissesFile({});
++            runtime.reportMissingFunction(rdram, &ctx, 0x00129998u, 0x00110020u,
++                                          PS2Runtime::GuestBranchKind::DirectJump, "disabled");
++            runtime.flushMissesFile();
++            t.IsFalse(std::filesystem::exists(disabledPath), "no file written when misses logging is disabled");
++
++            ps2_overlays::clear();
++            std::error_code ignored;
++            std::filesystem::remove_all(dir, ignored);
++        });
++
++        tc.Run("LoadExecPS2 loads validated ELF, clears user RAM, passes argc/argv, and rejects rom0/missing", [](TestCase &t)
++        {
++            ps2_overlays::clear();
++            const PS2Runtime::IoPaths savedPaths = PS2Runtime::getIoPaths();
++            const std::filesystem::path dir = uniqueTempDir("ps2x-loadexecps2");
++            const std::filesystem::path childElf = dir / "child.elf";
++
++            // Build a valid 32-bit little-endian MIPS PS2 ELF with one PT_LOAD (filesz=0x20, memsz=0x40).
++            constexpr uint32_t kChildBase = 0x00300000u;
++            constexpr uint32_t kChildEntry = 0x00300010u;
++            {
++                ELFIO::elfio writer;
++                writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
++                writer.set_type(ELFIO::ET_EXEC);
++                writer.set_machine(ELFIO::EM_MIPS);
++                writer.set_entry(kChildEntry);
++
++                ELFIO::section *text = writer.sections.add(".text");
++                text->set_type(ELFIO::SHT_PROGBITS);
++                text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
++                text->set_addr_align(4);
++                text->set_address(kChildBase);
++                char payload[0x20] = {};
++                std::memcpy(payload, "EXECELF1", 8u);
++                const uint32_t nopWord = 0x00000000u;
++                std::memcpy(payload + 0x10, &nopWord, 4u);
++                text->set_data(payload, sizeof(payload));
++
++                ELFIO::segment *seg = writer.segments.add();
++                seg->set_type(ELFIO::PT_LOAD);
++                seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
++                seg->set_virtual_address(kChildBase);
++                seg->set_physical_address(kChildBase);
++                seg->set_file_size(0x20u);
++                seg->set_memory_size(0x40u);
++                seg->add_section_index(text->get_index(), text->get_addr_align());
++                t.IsTrue(writer.save(childElf.string()), "child ELF written");
++            }
++
++            PS2Runtime::IoPaths ioPaths = savedPaths;
++            ioPaths.cdRoot = dir;
++            PS2Runtime::setIoPaths(ioPaths);
++
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
++            uint8_t *rdram = runtime.memory().getRDRAM();
++
++            // Write sentinels in kernel RAM, old user RAM, and child .bss range.
++            rdram[0x00004100u] = 0x5Au;
++            rdram[0x00200000u] = 0xA5u;
++            rdram[kChildBase + 0x28u] = 0xEEu;
++
++            // Reject rom0: and missing targets without clobbering EE RAM.
++            auto callLoadExecDirect = [&](const char *path) -> int32_t
++            {
++                constexpr uint32_t kPathAddr = 0x00190000u;
++                std::strcpy(reinterpret_cast<char *>(rdram + kPathAddr), path);
++                R5900Context ctx{};
++                ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kPathAddr));
++                ctx.r[5] = _mm_set_epi64x(0, 0);
++                ctx.r[6] = _mm_set_epi64x(0, 0);
++                ps2_syscalls::dispatchNumericSyscall(0x06u, rdram, &ctx, &runtime);
++                return static_cast<int32_t>(_mm_extract_epi32(ctx.r[2], 0));
++            };
++            t.Equals(callLoadExecDirect("rom0:OSDSYS"), -1, "rom0: target is rejected");
++            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "rejected rom0: preserves user RAM");
++            t.Equals(callLoadExecDirect("cdrom0:\\missing.elf;1"), -1, "missing ELF target is rejected");
++            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "rejected missing ELF preserves user RAM");
++
++            // Now test full transition inside EeScheduler::run() dispatching into child overlay.
++            struct ChildObserved
++            {
++                bool ran = false;
++                uint32_t argc = 0u;
++                std::vector<std::string> argv;
++                uint8_t kernelSentinel = 0u;
++                uint8_t oldUserByte = 0xFFu;
++                uint8_t bssByte = 0xFFu;
++            };
++            static ChildObserved g_childObs{};
++            g_childObs = {};
++
++            auto childEntryFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
++            {
++                g_childObs.ran = true;
++                g_childObs.argc = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[4], 0));
++                const uint32_t argvPtr = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[5], 0));
++                for (uint32_t i = 0u; i < g_childObs.argc && i < 8u; ++i)
++                {
++                    uint32_t strPtr = 0u;
++                    std::memcpy(&strPtr, mem + argvPtr + i * 4u, 4u);
++                    if (strPtr != 0u && strPtr < PS2_RAM_SIZE)
++                        g_childObs.argv.emplace_back(reinterpret_cast<const char *>(mem + strPtr));
++                }
++                g_childObs.kernelSentinel = mem[0x00004100u];
++                g_childObs.oldUserByte = mem[0x00200000u];
++                g_childObs.bssByte = mem[kChildBase + 0x28u];
++                ctx->pc = 0u;
++                rt->eeScheduler().requestStop();
++            };
++
++            static const uint8_t kChildSig[8] = {'E', 'X', 'E', 'C', 'E', 'L', 'F', '1'};
++            static const ps2_overlays::Entry kChildEntries[] = {{kChildEntry, +childEntryFn}};
++            t.IsTrue(ps2_overlays::registerImage(
++                         makeImage("child_elf_ovl", kChildBase, 0x40u, kChildSig, 8u, kChildEntries, 1u)) ==
++                         ps2_overlays::Status::Ok,
++                     "child ELF overlay registers");
++
++            constexpr uint32_t kBootEntry = 0x00100000u;
++            auto bootFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
++            {
++                constexpr uint32_t kScratch = 0x00180000u;
++                const char *path = "cdrom0:\\child.elf;1";
++                const char *arg0 = "--stage";
++                const char *arg1 = "demo";
++                const uint32_t pathAddr = kScratch;
++                const uint32_t arg0Addr = kScratch + 0x40u;
++                const uint32_t arg1Addr = kScratch + 0x80u;
++                const uint32_t argvAddr = kScratch + 0xC0u;
++                std::strcpy(reinterpret_cast<char *>(mem + pathAddr), path);
++                std::strcpy(reinterpret_cast<char *>(mem + arg0Addr), arg0);
++                std::strcpy(reinterpret_cast<char *>(mem + arg1Addr), arg1);
++                const uint32_t ptrs[3] = {arg0Addr, arg1Addr, 0u};
++                std::memcpy(mem + argvAddr, ptrs, sizeof(ptrs));
++
++                ctx->r[4] = _mm_set_epi64x(0, static_cast<int64_t>(pathAddr));
++                ctx->r[5] = _mm_set_epi64x(0, 2);
++                ctx->r[6] = _mm_set_epi64x(0, static_cast<int64_t>(argvAddr));
++                ps2_syscalls::dispatchNumericSyscall(0x06u, mem, ctx, rt);
++                // Should not return when LoadExecPS2 succeeds.
++                ctx->pc = 0u;
++                rt->eeScheduler().requestStop();
++            };
++
++            t.IsTrue(runtime.registerFunction(kBootEntry, +bootFn), "boot function registers");
++            R5900Context initCtx{};
++            initCtx.pc = kBootEntry;
++            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
++            runtime.eeScheduler().reset(rdram, initCtx);
++            runtime.eeScheduler().run();
++
++            t.IsTrue(g_childObs.ran, "child ELF entry executed after LoadExecPS2");
++            t.Equals(g_childObs.argc, 3u, "LoadExecPS2 prepends filename as argv[0]");
++            t.Equals(g_childObs.argv.size(), static_cast<size_t>(3u), "3 argv strings readable");
++            if (g_childObs.argv.size() == 3u)
++            {
++                t.Equals(g_childObs.argv[0], std::string("cdrom0:\\child.elf;1"), "argv[0] is ELF filename");
++                t.Equals(g_childObs.argv[1], std::string("--stage"), "argv[1] matches");
++                t.Equals(g_childObs.argv[2], std::string("demo"), "argv[2] matches");
++            }
++            t.Equals(static_cast<uint32_t>(g_childObs.kernelSentinel), 0x5Au, "kernel space < 0x80000 preserved");
++            t.Equals(static_cast<uint32_t>(g_childObs.oldUserByte), 0u, "old user RAM cleared");
++            t.Equals(static_cast<uint32_t>(g_childObs.bssByte), 0u, "child ELF .bss zero-initialized");
++
++            ps2_overlays::clear();
++            PS2Runtime::setIoPaths(savedPaths);
++            std::error_code ignored;
++            std::filesystem::remove_all(dir, ignored);
++        });
++
++        tc.Run("ExecPS2 resets threads and transfers control with gp and argc/argv", [](TestCase &t)
++        {
++            ps2_overlays::clear();
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
++            uint8_t *rdram = runtime.memory().getRDRAM();
++
++            constexpr uint32_t kCallerEntry = 0x00100100u;
++            constexpr uint32_t kTargetEntry = 0x00100200u;
++            constexpr uint32_t kTargetGp = 0x00123450u;
++
++            struct ExecObs
++            {
++                bool ran = false;
++                uint32_t gp = 0u;
++                uint32_t argc = 0u;
++                std::string arg0;
++                size_t threadCount = 0u;
++                uint64_t cycleAfter = 0u;
++            };
++            static ExecObs g_execObs{};
++            static uint64_t g_cycleBefore = 0u;
++            g_execObs = {};
++            g_cycleBefore = 0u;
++
++            auto callerFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
++            {
++                // Spawn a dormant extra thread to confirm resetForExec cleans up old threads.
++                EeThreadCreateParams spec{};
++                spec.entry = kCallerEntry;
++                spec.stack = 0x00170000u;
++                spec.stackSize = 0x1000u;
++                spec.gp = 0u;
++                spec.priority = 32;
++                (void)rt->eeScheduler().createThread(spec);
++                rt->eeScheduler().accountCycles(1000u);
++                rt->eeScheduler().publishSnapshot();
++                g_cycleBefore = rt->eeScheduler().snapshot().eeCycle;
++
++                constexpr uint32_t kArgStr = 0x00181000u;
++                constexpr uint32_t kArgv = 0x00181040u;
++                std::strcpy(reinterpret_cast<char *>(mem + kArgStr), "direct-arg");
++                const uint32_t ptrs[2] = {kArgStr, 0u};
++                std::memcpy(mem + kArgv, ptrs, sizeof(ptrs));
++
++                ctx->r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kTargetEntry));
++                ctx->r[5] = _mm_set_epi64x(0, static_cast<int64_t>(kTargetGp));
++                ctx->r[6] = _mm_set_epi64x(0, 1);
++                ctx->r[7] = _mm_set_epi64x(0, static_cast<int64_t>(kArgv));
++                ps2_syscalls::dispatchNumericSyscall(0x07u, mem, ctx, rt);
++                ctx->pc = 0u;
++                rt->eeScheduler().requestStop();
++            };
++
++            auto targetFn = [](uint8_t *mem, R5900Context *ctx, PS2Runtime *rt)
++            {
++                g_execObs.ran = true;
++                g_execObs.gp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[28], 0));
++                g_execObs.argc = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[4], 0));
++                const uint32_t argvPtr = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[5], 0));
++                uint32_t strPtr = 0u;
++                std::memcpy(&strPtr, mem + argvPtr, 4u);
++                if (strPtr != 0u && strPtr < PS2_RAM_SIZE)
++                    g_execObs.arg0 = reinterpret_cast<const char *>(mem + strPtr);
++                rt->eeScheduler().publishSnapshot();
++                const EeKernelSnapshot snap = rt->eeScheduler().snapshot();
++                g_execObs.threadCount = snap.threads.size();
++                g_execObs.cycleAfter = snap.eeCycle;
++                ctx->pc = 0u;
++                rt->eeScheduler().requestStop();
++            };
++
++            t.IsTrue(runtime.registerFunction(kCallerEntry, +callerFn), "caller registers");
++            t.IsTrue(runtime.registerFunction(kTargetEntry, +targetFn), "target registers");
++            R5900Context initCtx{};
++            initCtx.pc = kCallerEntry;
++            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
++            runtime.eeScheduler().reset(rdram, initCtx);
++            runtime.eeScheduler().run();
++
++            t.IsTrue(g_execObs.ran, "ExecPS2 target entry executed");
++            t.Equals(g_execObs.gp, kTargetGp, "ExecPS2 sets target $gp");
++            t.Equals(g_execObs.argc, 1u, "ExecPS2 passes argc");
++            t.Equals(g_execObs.arg0, std::string("direct-arg"), "ExecPS2 marshals argv strings");
++            t.Equals(g_execObs.threadCount, static_cast<size_t>(1u), "old threads are cleared by ExecPS2");
++            t.IsTrue(g_execObs.cycleAfter >= g_cycleBefore, "monotonic EE cycle is preserved across ExecPS2");
++        });

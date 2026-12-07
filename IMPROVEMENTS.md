@@ -467,3 +467,25 @@ sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutr
 - **VU1 interpreter `MAX` / `MINI` sign-magnitude bits**: All six `VU1Interpreter` `MAX`/`MINI` opcodes (`MAXbc`,
   `MINIbc`, `MAXi`, `MINIi`, `MAX`, `MINI`) now compare raw unnormalized sign-magnitude integer bits, matching hardware
   and `ps2_vu_max_ps`/`ps2_vu_min_ps` on exponent-255 values, denormals, signed zeros, and negative pairs.
+
+## 30. Phase 4B Missing-PC Capture, Headless Explore Helper, and Multi-ELF `LoadExecPS2` / `ExecPS2` (Y4, 2026-12-07)
+
+- **Deduplicated `PS2_MISSES_FILE` / `--misses` capture**: `PS2Runtime` now reads `PS2_MISSES_FILE` once at construction
+  (zero hot-path `getenv` or I/O overhead when unset) and exposes `setMissesFile`, `missesFile`, and `flushMissesFile`.
+  `examples/generic_runner` adds `--misses <path>` and the `misses` `game.ini` key. When a missing recompiled target PC
+  is hit, the runtime appends a first-seen line (`0x<pc> caller=0x<ra> source=0x<src> module=<overlay|-> hits=1`) immediately
+  so timed-out or crashed exploration runs keep every discovered PC, deduplicates up to 16,384 unique `(module, pc)`
+  entries, and writes a sorted summary with final hit counts on flush/shutdown.
+- **Neutral `PS2_RAM_DUMP*` aliases & offline `tools/explore_capture.py`**: `PS2_RAM_DUMP`, `PS2_RAM_DUMP_CALL`, and
+  `PS2_RAM_DUMP_RANGE` are accepted alongside legacy `DOD_RAM_DUMP*` env names. Added stdlib-only `tools/explore_capture.py`
+  with `run` (timeout-bounded runner launch with `PS2_MISSES_FILE`, optional `PS2_PAD_BOOT_SEQUENCE`, and RAM capture),
+  `merge-misses` (multi-run aggregation into text, JSON, or TOML `entry_points = [...]`), and `inspect-ram` (SHA-256,
+  non-zero signature slice selection, optional MIPS `addiu $sp` prologue scan, and `[overlay]` TOML skeleton output).
+- **Multi-ELF `LoadExecPS2` (`0x06`) and `ExecPS2` (`0x07`)**: Implemented `PS2Runtime::execPs2Elf`, `PS2Runtime::execPs2Entry`,
+  and `EeScheduler::resetForExec` (preserving monotonic `eeCycle`/`vsyncTick`, clearing stale threads/sync objects/handlers,
+  and guarding `catch (const EeDispatcherTransfer &)` with an exec-generation counter so VU0 save never touches destroyed
+  thread state). `LoadExecPS2` reads the target ELF from the shared disc image or VFS, validates ELF32 MIPS headers and
+  all `PT_LOAD` bounds before modifying EE RAM, rejects `rom0:` targets without clobbering RAM, clears user RAM
+  `[0x00080000, PS2_RAM_SIZE)`, loads segments and zeros `.bss`, resets the guest heap, marshals `argc`/`argv` into kernel
+  space `0x00002000..0x00004000`, preserves registered `ps2_overlays` so recompiled secondary ELFs dispatch seamlessly, and
+  transfers control to the new entry point. Both syscalls are wired in `Dispatcher.cpp` and `PS2_SYSCALL_LIST`.

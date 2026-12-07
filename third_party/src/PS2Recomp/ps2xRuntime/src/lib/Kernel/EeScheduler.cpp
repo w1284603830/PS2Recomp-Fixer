@@ -606,6 +606,34 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     publishSnapshot();
 }
 
+void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
+{
+    const bool fromGuest = m_guestExecuting.load(std::memory_order_acquire);
+    const uint64_t savedCycle = m_eeCycle;
+    const uint64_t savedVsync = m_vsyncTick;
+    ++m_execGeneration;
+    reset(rdram, nextContext);
+    m_eeCycle = savedCycle;
+    m_vsyncTick = savedVsync;
+    m_runtime.memory().gs().vsyncTick.store(savedVsync, std::memory_order_release);
+    m_sliceEndCycle = savedCycle + kDefaultTimeSliceCycles;
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_deadlines.clear();
+        updateNextDeadline();
+    }
+    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
+                  std::chrono::steady_clock::now() + dodVBlankHostPeriod(),
+                  EeEvent{EeEventType::VBlankStart, 0, 0});
+    publishSnapshot();
+    if (fromGuest)
+    {
+        m_guestExecuting.store(false, std::memory_order_release);
+        g_ps2GuestUnwinding = true;
+        throw EeDispatcherTransfer{};
+    }
+}
+
 void EeScheduler::configurePicturePace(ps2pace::Setting setting)
 {
     // A port may reconfigure a stopped session between ELFs.
@@ -863,6 +891,8 @@ void EeScheduler::run()
             ++g_dodDispatch.runPc[context.pc];
         }
 
+        const int runningId = running->id;
+        const uint64_t startExecGeneration = m_execGeneration;
         try
         {
             if (auto *perf = dodWaitPerf(this)) perf->resume(*running);
@@ -915,7 +945,13 @@ void EeScheduler::run()
         }
         catch (const EeDispatcherTransfer &)
         {
-            dodVu0Save(context);
+            if (m_execGeneration == startExecGeneration)
+            {
+                if (GuestThread *stillAlive = thread(runningId))
+                {
+                    dodVu0Save(stillAlive->activeContext());
+                }
+            }
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }

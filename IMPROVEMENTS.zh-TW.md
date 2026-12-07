@@ -373,3 +373,22 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
 - **VU1 直譯器 `MAX`／`MINI` 整數符號大小比較**：六個 `VU1Interpreter` 指令（`MAXbc`、`MINIbc`、`MAXi`、`MINIi`、
   `MAX`、`MINI`）改以未正規化的原始 32 位元符號大小整數順序比較，與硬體及 `ps2_vu_max_ps`／`ps2_vu_min_ps` 一致，正確處理
   exponent=255、次正規數、`+0.0`/`-0.0` 與雙負數比較。
+
+## 30. Phase 4B 遺漏 PC 收集、離線探索工具與多 ELF `LoadExecPS2`／`ExecPS2`（Y4，2026-12-07）
+
+- **去重遺漏 PC 記錄（`PS2_MISSES_FILE`／`--misses`）**：`PS2Runtime` 於建構時讀取一次 `PS2_MISSES_FILE`（未啟用時對熱路徑
+  零 `getenv` 與零 I/O 開銷），並提供 `setMissesFile`、`missesFile` 與 `flushMissesFile`；`examples/generic_runner` 新增
+  `--misses <path>` 與 `game.ini` 的 `misses` 鍵。命中未重編譯目標 PC 時立即附加寫入首次紀錄（`0x<pc> caller=0x<ra>
+  source=0x<src> module=<overlay|-> hits=1`），確保逾時或當機探索仍保留已發現 PC，最多去重記錄 16,384 筆 `(module, pc)`，
+  並在結束或 flush 時輸出排序與完整命中次數表。
+- **中立 `PS2_RAM_DUMP*` 別名與離線工具 `tools/explore_capture.py`**：支援 `PS2_RAM_DUMP`、`PS2_RAM_DUMP_CALL`、
+  `PS2_RAM_DUMP_RANGE` 作為舊有 `DOD_RAM_DUMP*` 的中立別名。新增純標準庫工具 `tools/explore_capture.py`，提供 `run`
+  （限時啟動 runner 並收集日誌、`PS2_MISSES_FILE`、選用 `PS2_PAD_BOOT_SEQUENCE` 與 RAM 傾印）、`merge-misses`（跨次執行
+  合併並輸出 text／JSON／TOML `entry_points`）與 `inspect-ram`（計算 SHA-256、挑選非零簽章區段、選用 MIPS `addiu $sp`
+  函式序言掃描並輸出 `[overlay]` TOML 範本）。
+- **多 ELF 系統呼叫 `LoadExecPS2`（`0x06`）與 `ExecPS2`（`0x07`）**：新增 `PS2Runtime::execPs2Elf`、`PS2Runtime::execPs2Entry`
+  與 `EeScheduler::resetForExec`（保留單調遞增的 `eeCycle`／`vsyncTick`，清除舊執行緒／同步物件／處理常式，並以 exec 世代計數器
+  保護 `catch (const EeDispatcherTransfer &)`，避免 VU0 儲存寫入已釋放之舊執行緒狀態）。`LoadExecPS2` 先從共用光碟映像或 VFS
+  完整驗證 ELF32 MIPS 標頭與所有 `PT_LOAD` 邊界、拒絕 `rom0:` 且驗證失敗時不覆寫既有 EE RAM；驗證通過後清除使用者 RAM
+  `[0x00080000, PS2_RAM_SIZE)`、載入區段與歸零 `.bss`、重設客端堆積、將 `argc`/`argv` 封送至核心保留區 `0x00002000..0x00004000`，
+  並保留已註冊的 `ps2_overlays` 讓重編譯後的次要 ELF 無縫分派。兩個系統呼叫均已接入 `Dispatcher.cpp` 與 `PS2_SYSCALL_LIST`。
