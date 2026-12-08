@@ -668,3 +668,31 @@ is no new upstream patch.
     path a tool printed. On GitHub's Windows runners `TEMP` is an 8.3 short path. This was found by this change's
     first CI run.
   - The MiniTest gate decodes the validator's report as UTF-8.
+
+## 36. Small generic mechanisms from the Onimusha 3 port (2026-12-08)
+
+The Onimusha 3 port's uncommitted tree was compared with this base, file by file. Most of its differences turned out to
+be already here, sometimes in a newer form: the host CPU check, the GS-wait pacing (`PS2_GS_WAIT_PACING`), the 1 ms
+host pump with the asynchronous GS, the texture-readback fail-safe, shader compile timing, the padded MPEG parser
+input, the output resampler and the GS-open fallback to the CPU raster. Of the rest, the in-game menu is a separate
+change, the game's own content stays in the port, and the generic pieces are the items below. Each is off or unchanged
+by default. Patch delta: `patches/PS2Recomp_port_harvest_20261208.diff` (patch #27).
+
+| Where | What | Default / why |
+|---|---|---|
+| `ps2xRuntime` `dod_gamepad.h/.cpp` | `dodGamepadDescribe` (each attached controller: name, layout family PlayStation / Xbox / Nintendo, the port it drives), `dodGamepadSwap` (port 1 and port 2 trade controllers, motors stopped first) and `dodGamepadRumbleEnabled`. The SDL device-index calls hold `SDL_LockJoysticks` | Nothing calls them yet: the in-game menu does. The four SDL functions are loaded as optional, so an older `SDL2.dll` still drives the pads and only the list stays empty. Controllers SDL cannot type (generic X-input pads) count as the Xbox layout, since SDL maps them to A/B/X/Y |
+| `ps2xRuntime` `ipu/ps2_ipu.c` | `PS2_IPU_SEGMENT_HASH=1` (`DOD_IPU_SEGMENT_HASH=1` kept): an `ipu-seg <index> bytes=<n> hash=<FNV-1a>` line at every IPU reset, for the output the game received since the previous reset. `ps2_ipu_init` numbers from 0 again | Diagnostics only, off. Movie decoding restarts at a reset, so two decoder builds can be compared movie segment by segment even when the time-dependent part before a movie delivered different amounts. New test `test_ipu_segment_hash`, the first that drives `ps2_ipu.c` itself (one CSC macroblock) |
+| `ps2xRuntime` `cmake/ps2x_required_hooks.py`, `CMakeLists.txt` | `PS2X_REQUIRED_HOOKS=<manifest.json>`: before every build of `ps2EntryRunner` the listed files must have their recorded SHA-256. `record` writes the manifest; a changed or missing file stops the build and is named | Empty, no check. For ports that hand-edit generated or vendored files: a regeneration that drops an edit fails the build instead of shipping without it. The manifest is per port. New test `test_required_hooks` |
+| `ps2xRuntime` `ps2_host_os.cpp` | The crash handler keeps the `std::terminate` handler installed before it and calls it after writing the minidump | Before, `installCrashHandler` replaced it, so `dod_runner`'s own handler (which prints the exception's message) never ran. Still ends in `abort()`. New CTest case `host-terminate-chain` |
+
+`tests/cxx.py` also accepts `-x c` (`/TC`), so a suite can build a C source such as `ps2_ipu.c` as C.
+
+Compared and not taken:
+- A bounded latency-trace header: nothing in the port's tree calls it, and its state snapshot reads the game's RAM
+  addresses.
+- A message box when Direct3D 11 cannot open: this base already falls back to the CPU raster at that point.
+- A native-body takeover with a shadow-replay compare mode for one hot guest function: the takeover is
+  `PS2Runtime::replaceFunction` plus the function's own body, and the compare mode depends on that function's resume
+  points. The build-time check above is the part every port can use.
+- Forcing `Ps2IsSpecialAddress` inline: this base keeps it out of line on purpose (MSVC doubles the largest generated
+  stack frames); with clang-cl and PGO the profile decides. Not changed until measured (`frame_sizes.py`, `ab_cpu.py`).

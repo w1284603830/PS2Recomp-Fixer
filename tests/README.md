@@ -148,7 +148,7 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
   - `test_pnach.py`: `.pnach` parsing, PCSX2 ELF CRC across disc formats, static patching/caves, and runtime toggles.
   - `test_explore_capture.py`: `explore_capture.py` `run` (timeout/env/RAM dumps, exit codes, `--fail-on-misses`), `merge-misses`, `apply-misses` (edits `recomp.toml` `entry_points` keeping comments and CRLF, dry run, rebuild command), and `inspect-ram` MIPS prologue scanning.
   - `test_ps2autotests.py`: `run_ps2autotests.py` log extraction, `PASS`/`DIFF`/`HANG`/`FAIL` classification, the per-test `--prepare-cmd` build hook, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail` (zero network access).
-  - `test_upstream_patch.py`: reverses and reapplies all **26** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
+  - `test_upstream_patch.py`: reverses and reapplies all **27** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
   - `test_pgo_train.py` (2026-12-08): `tools/pgo/pgo_train.py` workload loading and validation (TOML and JSON,
     defaults, timeouts, rejected files, the shipped example files), the per-run environment (cleared prefixes,
     layering), instrumented-build detection, `run` with a fake port (a Python script: good, crashed and hung runs,
@@ -161,10 +161,11 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
 
 ## One compiler for the C++ suites: g++ on Linux, clang-cl on Windows (2026-12-08)
 
-The 14 suites that compile C++ fixtures (`test_audio`, `test_build_test_gate`, `test_dod_reference`,
-`test_font_profile`, `test_host_timing`, `test_ipu_init`, `test_mpeg_profile`, `test_neutral_base`,
-`test_overlay_registry`, `test_particle_edges`, `test_ps2_cheats`, `test_ps2_trainer`, `test_storage_boundaries`,
-`test_vfs_encoding`) write their compile commands in `g++` form and run them through `tests/cxx.py`.
+The 15 suites that compile C++ fixtures (`test_audio`, `test_build_test_gate`, `test_dod_reference`,
+`test_font_profile`, `test_host_timing`, `test_ipu_init`, `test_ipu_segment_hash`, `test_mpeg_profile`,
+`test_neutral_base`, `test_overlay_registry`, `test_particle_edges`, `test_ps2_cheats`, `test_ps2_trainer`,
+`test_storage_boundaries`, `test_vfs_encoding`) write their compile commands in `g++` form and run them through
+`tests/cxx.py`. A C source is compiled with `-x c` (clang-cl `/TC`); `-x c++` gives `/TP`.
 
 - **Linux**: `g++`, with the command unchanged.
 - **Windows**: `clang-cl`, found in this order: `PS2X_LLVM_DIR`, `third_party/_llvm/llvm-23.1.5`
@@ -199,3 +200,22 @@ Running the suites on Windows found fixture problems that had been hidden by the
   Windows runners `TEMP` is an 8.3 short path (`RUNNER~1`), and the tools print resolved, long paths.
 - The MiniTest gate reads the validator's report as UTF-8. On Windows a pipe got the locale's code page, and cp1252
   cannot encode the test suite's name.
+
+## Small mechanisms from the Onimusha 3 port (patch 27, 2026-12-08)
+
+[IMPROVEMENTS.md](../IMPROVEMENTS.md) section 36.
+
+- `test_ipu_segment_hash.py`: compiles the production `ps2_ipu.c` as C (`-x c -std=c11`, UBSan) and links it with a
+  fixture that stubs the DMAC and the log. The fixture runs CSC on one macroblock and reads the `ipu-seg` lines:
+  - without `PS2_IPU_SEGMENT_HASH` nothing is logged;
+  - with it, an IPU reset closes a segment, the hash and byte count cover only the bytes the DMA read, an empty
+    segment logs nothing but still takes its index, and `ps2_ipu_init` starts again at 0;
+  - the older name `DOD_IPU_SEGMENT_HASH` works the same way.
+- `test_required_hooks.py`: `ps2xRuntime/cmake/ps2x_required_hooks.py` `record` / `check` on a temporary tree (a
+  changed and a missing file, an update after review, `--root` fixed once the manifest exists), bad manifests
+  (escaping, absolute, backslash and drive paths, bad digests, an empty list, wrong shape, bad JSON, a missing
+  file) as exit status 2, and the CMake block, which adds the check only when `PS2X_REQUIRED_HOOKS` is set. It runs
+  in the CI job `windows-boundaries` with the other tooling suites.
+- Boundary CTest: `host-terminate-chain` installs a terminate handler, then the crash handler, then calls
+  `std::terminate()`. The earlier handler must still run. `build/boundaries` now has 90 cases and 15
+  `sanitizers-*` suites, 105 in all.

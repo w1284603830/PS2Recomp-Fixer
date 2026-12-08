@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <string_view>
 #include <vector>
 
@@ -461,9 +462,22 @@ void paceCopy() {
 
 }  // namespace
 
+// The crash handler keeps the terminate handler installed before it (a runner's own logger) and calls it after the
+// minidump. Exit code 0 only if it ran: without the chain, the crash handler aborts.
+[[noreturn]] void terminateChain() {
+    std::set_terminate([] {
+        std::printf("terminate-chain: the earlier handler ran\n");
+        std::fflush(stdout);
+        std::_Exit(0);
+    });
+    ps2host::installCrashHandler();
+    std::terminate();
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string_view action(argv[1]);
+    if (action == "terminate-chain") terminateChain();
     if (action == "stick-map") stickMap();
     else if (action == "hide-home") { hideHome(); processHome(false, false); }
     else if (action == "hide-home-full-paths") processHome(true, false);

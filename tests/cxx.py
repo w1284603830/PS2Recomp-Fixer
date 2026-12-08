@@ -134,9 +134,9 @@ def translate(args):
             i += 2
             continue
         if arg == '-x':
-            if nxt != 'c++':
+            if nxt not in ('c++', 'c'):
                 raise ValueError(f'cxx.py: -x {nxt} is not supported')
-            out_args.append('/TP')
+            out_args.append('/TP' if nxt == 'c++' else '/TC')  # g++ -x c builds C sources (e.g. ps2_ipu.c) as C
             i += 2
             continue
         if arg.startswith('-std='):

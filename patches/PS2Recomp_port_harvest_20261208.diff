@@ -1,0 +1,300 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 7401781..5a2e27d 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -629,0 +630,18 @@ target_link_libraries(ps2EntryRunner
++# [Fixer] Optional: the port's hand-reviewed edits in generated or vendored sources must survive regeneration
++# (cmake/ps2x_required_hooks.py: a manifest of files and their SHA-256, checked before every runner build).
++# Empty, the default: no check. A relative path is taken from the top-level source folder.
++set(PS2X_REQUIRED_HOOKS "" CACHE FILEPATH "Manifest of hand-reviewed files checked before building ps2EntryRunner")
++if(PS2X_REQUIRED_HOOKS)
++    find_package(Python3 REQUIRED COMPONENTS Interpreter)
++    get_filename_component(PS2X_REQUIRED_HOOKS_FILE "${PS2X_REQUIRED_HOOKS}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
++    if(NOT EXISTS "${PS2X_REQUIRED_HOOKS_FILE}")
++        message(FATAL_ERROR "PS2X_REQUIRED_HOOKS: ${PS2X_REQUIRED_HOOKS_FILE} does not exist")
++    endif()
++    add_custom_target(ps2x_required_hooks
++        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ps2x_required_hooks.py" check
++                "${PS2X_REQUIRED_HOOKS_FILE}"
++        COMMENT "Checking the port's required hooks"
++        VERBATIM)
++    add_dependencies(ps2EntryRunner ps2x_required_hooks)
++endif()
++
+diff --git a/ps2xRuntime/cmake/ps2x_required_hooks.py b/ps2xRuntime/cmake/ps2x_required_hooks.py
+new file mode 100644
+index 0000000..e1df298
+--- /dev/null
++++ b/ps2xRuntime/cmake/ps2x_required_hooks.py
+@@ -0,0 +1,131 @@
++"""Stop a port's build when regenerated sources lost hand-reviewed edits.
++
++A port that edits generated or vendored files by hand (a hook in a recompiled function, a patched stub) lists those
++files in a manifest with the SHA-256 each must have. With the CMake cache variable PS2X_REQUIRED_HOOKS set to the
++manifest, this check runs before every build of ps2EntryRunner. A file that changed or went missing stops the build
++and is named, so a regeneration that silently dropped an edit is caught before the runner is linked.
++
++  python ps2x_required_hooks.py check <manifest.json>
++  python ps2x_required_hooks.py record <manifest.json> [--root DIR] <file> [<file> ...]
++
++record writes (or updates) the entries of the given files with their current SHA-256; paths are taken relative to the
++manifest's root. The root is stored relative to the manifest's folder; --root sets it when the manifest is new.
++
++Manifest: {"root": "<folder relative to the manifest>", "files": {"<path under root, with />": "<sha256 hex>"}}
++
++Exit status: 0 all match, 1 a file changed or is missing, 2 a bad manifest or command line.
++Taken from the Onimusha 3 port (its generated-source integration check); the manifest's content is per port.
++"""
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path, PurePosixPath
++import sys
++
++
++class ManifestError(Exception):
++    pass
++
++
++def sha256(path):
++    digest = hashlib.sha256()
++    with open(path, 'rb') as stream:
++        for block in iter(lambda: stream.read(1 << 20), b''):
++            digest.update(block)
++    return digest.hexdigest()
++
++
++def entry_path(root, name):
++    """The file a manifest key names; keys are relative, use /, and stay inside the root."""
++    pure = PurePosixPath(name)
++    if not name or '\\' in name or pure.is_absolute() or ':' in pure.parts[0] or '..' in pure.parts:
++        raise ManifestError(f'entry {name!r}: use a relative path under the root, with /')
++    return root / Path(*pure.parts)
++
++
++def load(manifest):
++    try:
++        data = json.loads(manifest.read_text(encoding='utf-8'))
++    except FileNotFoundError:
++        raise ManifestError(f'{manifest}: not found') from None
++    except (OSError, ValueError) as error:
++        raise ManifestError(f'{manifest}: {error}') from None
++    if not isinstance(data, dict) or not isinstance(data.get('files'), dict) or not isinstance(data.get('root', '.'), str):
++        raise ManifestError(f'{manifest}: expected {{"root": "...", "files": {{"path": "sha256"}}}}')
++    for name, digest in data['files'].items():
++        if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
++            raise ManifestError(f'{manifest}: entry {name!r}: expected a lowercase SHA-256 hex digest')
++    return data
++
++
++def check(manifest):
++    data = load(manifest)
++    root = (manifest.parent / data.get('root', '.')).resolve()
++    if not data['files']:
++        raise ManifestError(f'{manifest}: lists no files')
++    problems = []
++    for name, expected in sorted(data['files'].items()):
++        path = entry_path(root, name)
++        if not path.is_file():
++            problems.append(f'missing: {name}')
++        elif sha256(path) != expected:
++            problems.append(f'changed: {name}')
++    for line in problems:
++        print(f'[required-hooks] {line}', file=sys.stderr)
++    if problems:
++        print(f'[required-hooks] {len(problems)} of {len(data["files"])} reviewed files differ from {manifest}. '
++              'Re-apply the port\'s edits after regenerating (or review the change and run "record"); '
++              'do not bypass this check.', file=sys.stderr)
++        return 1
++    print(f'[required-hooks] {len(data["files"])} reviewed files match {manifest.name}')
++    return 0
++
++
++def record(manifest, files, root_arg):
++    if manifest.exists():
++        data = load(manifest)
++        if root_arg is not None:
++            raise ManifestError(f'{manifest}: exists; --root only applies to a new manifest')
++    else:
++        data = {'root': root_arg if root_arg is not None else '.', 'files': {}}
++    root = (manifest.parent / data['root']).resolve()
++    for file in files:
++        path = Path(file).resolve()
++        try:
++            name = path.relative_to(root).as_posix()
++        except ValueError:
++            raise ManifestError(f'{file}: not under the manifest root {root}') from None
++        if not path.is_file():
++            raise ManifestError(f'{file}: not a file')
++        entry_path(root, name)
++        data['files'][name] = sha256(path)
++    data['files'] = dict(sorted(data['files'].items()))
++    temporary = manifest.with_name(manifest.name + '.tmp')
++    temporary.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8', newline='\n')
++    os.replace(temporary, manifest)
++    print(f'[required-hooks] {manifest}: {len(files)} recorded, {len(data["files"])} listed')
++    return 0
++
++
++def main(argv):
++    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    commands = parser.add_subparsers(dest='command', required=True)
++    check_parser = commands.add_parser('check')
++    check_parser.add_argument('manifest', type=Path)
++    record_parser = commands.add_parser('record')
++    record_parser.add_argument('manifest', type=Path)
++    record_parser.add_argument('--root')
++    record_parser.add_argument('files', nargs='+')
++    args = parser.parse_args(argv)
++    try:
++        if args.command == 'check':
++            return check(args.manifest)
++        return record(args.manifest, args.files, args.root)
++    except ManifestError as error:
++        print(f'[required-hooks] {error}', file=sys.stderr)
++        return 2
++
++
++if __name__ == '__main__':
++    sys.exit(main(sys.argv[1:]))
+diff --git a/ps2xRuntime/src/lib/dod_gamepad.cpp b/ps2xRuntime/src/lib/dod_gamepad.cpp
+index 360b6fc..e6a4242 100644
+--- a/ps2xRuntime/src/lib/dod_gamepad.cpp
++++ b/ps2xRuntime/src/lib/dod_gamepad.cpp
+@@ -7,0 +8 @@
++#include <utility>
+@@ -28,0 +30,2 @@ struct Api {
++    // [Fixer] dodGamepadDescribe (optional: without them it lists nothing).
++    API(GameControllerNameForIndex); API(GameControllerTypeForIndex); API(LockJoysticks); API(UnlockJoysticks);
+@@ -73,0 +77,4 @@ bool initialize() {
++    LOAD_OPTIONAL_SDL(GameControllerNameForIndex);
++    LOAD_OPTIONAL_SDL(GameControllerTypeForIndex);
++    LOAD_OPTIONAL_SDL(LockJoysticks);
++    LOAD_OPTIONAL_SDL(UnlockJoysticks);
+@@ -125,0 +133,18 @@ void motors(Controller &c, bool focused, uint64_t now) {
++// [Fixer] Button layout family for a menu's button art. Pads without a known type (generic X-input pads, many
++// third-party controllers) report SDL_CONTROLLER_TYPE_UNKNOWN; SDL maps them to the A/B/X/Y positions, so they count
++// as the Xbox layout.
++int familyOfType(SDL_GameControllerType type) {
++    switch (type) {
++    case SDL_CONTROLLER_TYPE_PS3: case SDL_CONTROLLER_TYPE_PS4: case SDL_CONTROLLER_TYPE_PS5: return 1;
++    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
++    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return 3;
++    default: return 2;
++    }
++}
++// SDL's device-index calls race its hot-plug thread unless the joystick list is locked.
++struct JoystickLock {
++    JoystickLock() { if (api.LockJoysticks) api.LockJoysticks(); }
++    ~JoystickLock() { if (api.UnlockJoysticks) api.UnlockJoysticks(); }
++    JoystickLock(const JoystickLock &) = delete;
++    JoystickLock &operator=(const JoystickLock &) = delete;
++};
+@@ -128,0 +154,32 @@ void dodConfigureGamepad(bool rumbleEnabled) { enabled = rumbleEnabled; }
++bool dodGamepadRumbleEnabled() { return enabled; }
++int dodGamepadDescribe(DodGamepadInfo *out, int max) {
++    if (!ready || !out || max <= 0 || !api.GameControllerNameForIndex || !api.GameControllerTypeForIndex) return 0;
++    const JoystickLock lock;
++    int n = 0;
++    for (int i = 0, count = api.NumJoysticks(); i < count && n < max; ++i) {
++        if (!api.IsGameController(i)) continue;
++        DodGamepadInfo &info = out[n++];
++        const char *name = api.GameControllerNameForIndex(i);
++        std::snprintf(info.name, sizeof(info.name), "%s", name ? name : "?");
++        info.family = familyOfType(api.GameControllerTypeForIndex(i));
++        const SDL_JoystickID id = api.JoystickGetDeviceInstanceID ? api.JoystickGetDeviceInstanceID(i) : -1;
++        info.slot = id < 0 ? -1 : id == pads[0].instanceId ? 0 : id == pads[1].instanceId ? 1 : -1;
++    }
++    return n;
++}
++bool dodGamepadSwap() {
++    if (!ready || !pads[0].pad || !pads[1].pad) return false;
++    if (!api.GameControllerGetAttached(pads[0].pad) || !api.GameControllerGetAttached(pads[1].pad)) return false;
++    // Stop both motors first: a request belongs to its port, not to the controller that moves away from it.
++    for (auto &c : pads) {
++        if (c.rumbleAvailable && c.lastMotors) api.GameControllerRumble(c.pad, 0, 0, 0);
++        c.request.store(0, std::memory_order_release);
++        c.lastMotors = 0; c.lastOutput = 0; c.failureLogged = false;
++    }
++    std::swap(pads[0].pad, pads[1].pad);
++    std::swap(pads[0].instanceId, pads[1].instanceId);
++    std::swap(pads[0].rumbleAvailable, pads[1].rumbleAvailable);
++    std::fprintf(stderr, "[gamepad] swapped: port 0 instance=%d, port 1 instance=%d\n",
++                 static_cast<int>(pads[0].instanceId), static_cast<int>(pads[1].instanceId));
++    return true;
++}
+@@ -224,0 +282,3 @@ void dodConfigureGamepad(bool) {}
++bool dodGamepadRumbleEnabled() { return false; }
++int dodGamepadDescribe(DodGamepadInfo *, int) { return 0; }
++bool dodGamepadSwap() { return false; }
+diff --git a/ps2xRuntime/src/lib/dod_gamepad.h b/ps2xRuntime/src/lib/dod_gamepad.h
+index 4a27d82..f87a6a7 100644
+--- a/ps2xRuntime/src/lib/dod_gamepad.h
++++ b/ps2xRuntime/src/lib/dod_gamepad.h
+@@ -6,0 +7,2 @@ void dodConfigureGamepad(bool rumbleEnabled);
++// [Fixer] The rumble switch dodConfigureGamepad last set (true until then). Window thread.
++bool dodGamepadRumbleEnabled();
+@@ -11,0 +14,12 @@ void dodShutdownGamepad();
++
++// [Fixer] Attached game controllers, for a host menu or a diagnostics line. Window thread.
++struct DodGamepadInfo
++{
++    char name[96];
++    int family; // 1 PlayStation layout, 2 Xbox (A/B/X/Y) layout, 3 Nintendo layout
++    int slot;   // 0 = drives port 1, 1 = drives port 2, -1 = attached but not in use
++};
++// Fills at most max entries and returns how many; 0 before SDL is ready or without SDL2.dll.
++int dodGamepadDescribe(DodGamepadInfo *out, int max);
++// Swaps the controllers of port 1 and port 2. False unless both are attached. Window thread.
++bool dodGamepadSwap();
+diff --git a/ps2xRuntime/src/lib/ipu/ps2_ipu.c b/ps2xRuntime/src/lib/ipu/ps2_ipu.c
+index 702a700..2590848 100644
+--- a/ps2xRuntime/src/lib/ipu/ps2_ipu.c
++++ b/ps2xRuntime/src/lib/ipu/ps2_ipu.c
+@@ -375,0 +376,20 @@ static void perf_report(unsigned long long now) {
++/* [Fixer] PS2_IPU_SEGMENT_HASH=1 (DOD_IPU_SEGMENT_HASH=1 is the older name; diagnostics only): FNV-1a and byte count
++ * of the output the game receives between two IPU resets (CTRL.RST), logged at each reset as
++ * "ipu-seg <index> bytes=<n> hash=<16 hex digits>". Movie decoding restarts at a reset, so the segments of a fully played
++ * movie line up between two runs even when the time-dependent part before it delivered a different amount. Two decoder
++ * builds are compared this way, segment by segment. Taken from the DoD and Onimusha 3 ports. */
++#define IPU_SEG_FNV_BASIS 1469598103934665603ull
++static int seg_on = -1;
++static unsigned long long seg_hash = IPU_SEG_FNV_BASIS, seg_bytes = 0ull, seg_index = 0ull;
++static int seg_hash_enabled(void) {
++    if (seg_on < 0) seg_on = getenv("PS2_IPU_SEGMENT_HASH") != NULL || getenv("DOD_IPU_SEGMENT_HASH") != NULL;
++    return seg_on;
++}
++static void seg_hash_flush(void) {
++    if (!seg_hash_enabled()) return;
++    if (seg_bytes) ps2_log("ipu-seg %llu bytes=%llu hash=%016llX", seg_index, seg_bytes, seg_hash);
++    seg_index++;
++    seg_hash = IPU_SEG_FNV_BASIS;
++    seg_bytes = 0ull;
++}
++
+@@ -1108,0 +1129 @@ void ps2_ipu_init(void) {
++    seg_hash = IPU_SEG_FNV_BASIS; seg_bytes = 0ull; seg_index = 0ull; /* a new session numbers its segments from 0 */
+@@ -1166,0 +1188 @@ void ps2_ipu_write32(u32 a, u32 v) {
++            seg_hash_flush();
+@@ -1252,0 +1275,6 @@ void ps2_ipu_dma_out(void *dst, u32 n) {
++    if (take && seg_hash_enabled()) {
++        const u8 *b = out_buf + out_pos;
++        u32 i;
++        for (i = 0; i < take; i++) seg_hash = (seg_hash ^ b[i]) * 1099511628211ull;
++        seg_bytes += take;
++    }
+diff --git a/ps2xRuntime/src/lib/ps2_host_os.cpp b/ps2xRuntime/src/lib/ps2_host_os.cpp
+index 368062f..8294c87 100644
+--- a/ps2xRuntime/src/lib/ps2_host_os.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_os.cpp
+@@ -102,0 +103 @@ namespace
++    std::terminate_handler g_previousTerminate = nullptr;
+@@ -203,0 +205,4 @@ namespace
++        // [Fixer] Then the handler the runner installed before (e.g. dod_runner's, which prints the exception's
++        // message); it used to be replaced and never ran. Taken from the DoD and Onimusha 3 ports.
++        if (g_previousTerminate)
++            g_previousTerminate();
+@@ -475 +480 @@ namespace ps2host
+-        std::set_terminate(onTerminate);
++        g_previousTerminate = std::set_terminate(onTerminate);

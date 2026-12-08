@@ -61,6 +61,7 @@ jobs:
           tests.test_ps2autotests
           tests.test_new_port
           tests.test_pgo_train
+          tests.test_required_hooks
           -v
 
   windows-iop:

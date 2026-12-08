@@ -34,6 +34,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4c_iop_utf8_20261207
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_review_fixes_20261208.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_clang_pgo_20261208.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_p5_fixes_20261208.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_port_harvest_20261208.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -95,3 +96,13 @@ and wakes the caller, and an IOP reset hands the tokens back. `EeScheduler::exec
 IOP-to-EE calls so a call posted before an exec fails at the drain instead of running in the new program. A comment in
 `execPs2Entry` states what `ExecPS2` cannot detect. The patch adds an IOP test for the non-blocking call, extends the
 posted-RPC, disc-search and `PS2_EXEC_TRUSTED_CRC32` tests, and changes no header that generated code includes.
+
+Patch 27 (2026-12-08 port harvest) takes four small generic pieces from the Onimusha 3 port. `dod_gamepad` gains
+`dodGamepadDescribe` (attached controllers: name, layout family, the port each drives), `dodGamepadSwap` and
+`dodGamepadRumbleEnabled`; its SDL device-index calls hold `SDL_LockJoysticks`, and the four new SDL functions are
+optional. `ps2_ipu.c` gains `PS2_IPU_SEGMENT_HASH` (alias `DOD_IPU_SEGMENT_HASH`): an FNV-1a line for the output of each
+segment between IPU resets, off by default. `cmake/ps2x_required_hooks.py` with the CMake cache variable
+`PS2X_REQUIRED_HOOKS` checks a port's manifest of hand-reviewed files (SHA-256) before every runner build; empty, the
+default, checks nothing. The crash handler in `ps2_host_os.cpp` calls the `std::terminate` handler that was installed
+before it, after writing the minidump. The Fixer checkout carries the tests (`test_ipu_segment_hash`,
+`test_required_hooks`, CTest `host-terminate-chain`). No header that generated code includes changed.

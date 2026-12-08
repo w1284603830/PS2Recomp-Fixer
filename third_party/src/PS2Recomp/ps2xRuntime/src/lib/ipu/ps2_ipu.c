@@ -373,6 +373,26 @@ static void perf_report(unsigned long long now) {
     perf_mb_ns = perf_csc_ns = perf_mbs = perf_idct_ns = 0;
 }
 
+/* [Fixer] PS2_IPU_SEGMENT_HASH=1 (DOD_IPU_SEGMENT_HASH=1 is the older name; diagnostics only): FNV-1a and byte count
+ * of the output the game receives between two IPU resets (CTRL.RST), logged at each reset as
+ * "ipu-seg <index> bytes=<n> hash=<16 hex digits>". Movie decoding restarts at a reset, so the segments of a fully played
+ * movie line up between two runs even when the time-dependent part before it delivered a different amount. Two decoder
+ * builds are compared this way, segment by segment. Taken from the DoD and Onimusha 3 ports. */
+#define IPU_SEG_FNV_BASIS 1469598103934665603ull
+static int seg_on = -1;
+static unsigned long long seg_hash = IPU_SEG_FNV_BASIS, seg_bytes = 0ull, seg_index = 0ull;
+static int seg_hash_enabled(void) {
+    if (seg_on < 0) seg_on = getenv("PS2_IPU_SEGMENT_HASH") != NULL || getenv("DOD_IPU_SEGMENT_HASH") != NULL;
+    return seg_on;
+}
+static void seg_hash_flush(void) {
+    if (!seg_hash_enabled()) return;
+    if (seg_bytes) ps2_log("ipu-seg %llu bytes=%llu hash=%016llX", seg_index, seg_bytes, seg_hash);
+    seg_index++;
+    seg_hash = IPU_SEG_FNV_BASIS;
+    seg_bytes = 0ull;
+}
+
 static void idct_init(void) {
     int u, x;
     for (u = 0; u < 8; u++)
@@ -1106,6 +1126,7 @@ void ps2_ipu_init(void) {
     tables_init();
     in_len = 0; in_bit = 0;
     out_reset();
+    seg_hash = IPU_SEG_FNV_BASIS; seg_bytes = 0ull; seg_index = 0ull; /* a new session numbers its segments from 0 */
     ipu_ctrl = 0; ipu_data = 0; ipu_cbp = 0;
     ipu_scd = ipu_ecd = 0;
     ipu_th0 = 0; ipu_th1 = 0;
@@ -1164,6 +1185,7 @@ void ps2_ipu_write32(u32 a, u32 v) {
     case 0x00: ipu_command_ex(v, 0); return;
     case 0x10:
         if (v & (1u << 30)) {
+            seg_hash_flush();
             idec_ck.valid = 0; /* [Fixer] RST drops the input the checkpoint refers to */
             in_len = 0; in_bit = 0;
             out_reset();
@@ -1250,6 +1272,12 @@ void ps2_ipu_dma_out(void *dst, u32 n) {
     u32 take = want < have ? want : have;
     memcpy(dst, out_buf + out_pos, take);
     if (take < want) memset((u8 *)dst + take, 0, want - take);
+    if (take && seg_hash_enabled()) {
+        const u8 *b = out_buf + out_pos;
+        u32 i;
+        for (i = 0; i < take; i++) seg_hash = (seg_hash ^ b[i]) * 1099511628211ull;
+        seg_bytes += take;
+    }
     if (perf_enabled() && take) {
         /* [Fixer] DOD_PERF: FNV-1a of the bytes the game receives, logged at every 16 MiB, so two runs (e.g.
          * PS2_IPU_IDCT_REF=1 against the default) can be compared at identical byte counts. */
