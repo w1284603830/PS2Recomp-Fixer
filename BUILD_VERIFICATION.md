@@ -1,5 +1,36 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, review fixes for Phases 4A–4C (`maint/20261208-review-fixes`, branched from `main` `5e59a2d`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 32 and upstream patch #24. Windows/MSVC (VS 2022 Build Tools, its bundled
+CMake), on the working tree before commit, with the pinned dependencies already fetched:
+- `build_all.ps1 -Part ps2recomp`: exit 0. `ps2x_tests` **497 total, 473 passed, 24 reviewed historical exceptions, 0 new
+  failures**. That is two new cases: the threaded IOP-to-EE RPC states and the exec code/SIF-state check. The existing
+  `LoadExecPS2` / `ExecPS2` and ROMVER cases pass with the changed behavior. The bundled IOP suites pass 9/9, with
+  `sif_cdvd_romdir` 5/5 including the new `CDVDFSV` read-error checks. GS cache 45/45.
+- Standalone `ps2xIOP` (`build/iop`): CTest 9/9. Boundary CTest (`build/boundaries`): 89/89. Both use the configure,
+  build and test commands of the `windows-iop` and `windows-boundaries` jobs, on existing build folders.
+- Python:
+  - The `windows-boundaries` step with `PS2_REQUIRE_CHDUNPACK=1`: 81 tests run, 0 failed. The native `chdunpack`
+    tests ran against `build/boundaries/chdunpack/Release`. The 10 skips are the g++-only MiniTest gate tests.
+  - Full `unittest discover -s tests`: 287 tests, 88 passed, 199 skipped (Linux `g++`/ASan/UBSan), 0 failed. This
+    includes patch parity 24/24.
+- Checked by hand: a clean clone of the commit made with `core.autocrlf=true`, the Git for Windows and GitHub Windows
+  runner default, passes `test_upstream_patch`. Before `.gitattributes` it failed with "corrupt patch".
+- Not verified:
+  - The Linux `headless` job: there is no g++, clang, WSL distro or Docker on this machine. Its 199 g++ suites have only
+    been reviewed statically against this change.
+  - The new manual `ps2x-tests.yml` workflow: it needs a push to run.
+  - No game was run.
+
+**Correction to the 2026-12-07 entry below:** it said the 199 `g++`/ASan/UBSan tests "run in CI `headless`". The first CI
+run of that merge (Actions run 47723291900 on `5e59a2d`) failed in two jobs:
+- `windows-boundaries`: the patch series was checked out with CRLF line endings, and `test_disc_tools` needed a
+  `chdunpack` binary.
+- `headless`: no `chdunpack` binary.
+
+Neither job reached a green state. The Phase 0 plan's Intel SDE Westmere run and the `cpu_cap` A/B timing comparison
+were not done in that pass either. Only the default SSE4.1 build was compiled and tested.
+
 **2026-12-07, Phases 0–4C upgrade bundle (`maint/20261207-fixer-upgrades`, merged into `main` at `229b895`):**
 full hardware, storage, disc, audio, SIO2, SIF/CDVD/VU, exploration, multi-ELF, and CI upgrade series
 ([IMPROVEMENTS.md](IMPROVEMENTS.md) sections 20–31; upstream patches #14–#23). Windows/MSVC (VS 2022 Build Tools 17.14,

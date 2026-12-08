@@ -4,6 +4,7 @@
 #include "ps2_overlays.h"
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
+#include "Kernel/Stubs/SIF.h"
 #include "runtime/ee_scheduler.h"
 #include "ps2recomp/config_manager.h"
 #include "ps2recomp/ps2_recompiler.h"
@@ -21,6 +22,11 @@
 #include <vector>
 
 using namespace ps2recomp;
+
+namespace ps2_syscalls
+{
+    bool findEeRpcServer(uint8_t *rdram, uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff);
+}
 
 namespace
 {
@@ -133,6 +139,44 @@ namespace
     }
 
     const std::string kSignature8 = "signature_size = 8\n";
+
+    // One PT_LOAD segment at `base` (filesz = payload size, memsz = 2x), entry at `entry`.
+    bool writeTestElf(const std::filesystem::path &path, uint32_t base, uint32_t entry, const std::vector<char> &payload)
+    {
+        ELFIO::elfio writer;
+        writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
+        writer.set_type(ELFIO::ET_EXEC);
+        writer.set_machine(ELFIO::EM_MIPS);
+        writer.set_entry(entry);
+        ELFIO::section *text = writer.sections.add(".text");
+        text->set_type(ELFIO::SHT_PROGBITS);
+        text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+        text->set_addr_align(4);
+        text->set_address(base);
+        text->set_data(payload.data(), static_cast<ELFIO::Elf_Word>(payload.size()));
+        ELFIO::segment *seg = writer.segments.add();
+        seg->set_type(ELFIO::PT_LOAD);
+        seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+        seg->set_virtual_address(base);
+        seg->set_physical_address(base);
+        seg->set_file_size(payload.size());
+        seg->set_memory_size(payload.size() * 2u);
+        seg->add_section_index(text->get_index(), text->get_addr_align());
+        return writer.save(path.string());
+    }
+
+    uint32_t fileCrc32(const std::filesystem::path &path)
+    {
+        const std::string bytes = readText(path);
+        uint32_t crc = 0xFFFFFFFFu;
+        for (unsigned char byte : bytes)
+        {
+            crc ^= byte;
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1u)) : (crc >> 1u);
+        }
+        return ~crc;
+    }
 
     bool recompileOverlay(const std::filesystem::path &configPath)
     {
@@ -697,6 +741,109 @@ void register_ps2_overlay_tests()
             t.Equals(g_execObs.arg0, std::string("direct-arg"), "ExecPS2 marshals argv strings");
             t.Equals(g_execObs.threadCount, static_cast<size_t>(1u), "old threads are cleared by ExecPS2");
             t.IsTrue(g_execObs.cycleAfter >= g_cycleBefore, "monotonic EE cycle is preserved across ExecPS2");
+        });
+
+        tc.Run("exec refuses code that was not recompiled and forgets the old program's SIF state", [](TestCase &t)
+        {
+            ps2_overlays::clear();
+            const PS2Runtime::IoPaths savedPaths = PS2Runtime::getIoPaths();
+            const std::filesystem::path dir = uniqueTempDir("ps2x-exec-coverage");
+            constexpr uint32_t kChildBase = 0x00340000u;
+            constexpr uint32_t kChildEntry = 0x00340010u;
+            constexpr uint32_t kNoCode = 0x00350000u;
+            constexpr uint32_t kCmdHandler = 0x00341000u;
+            constexpr uint32_t kRpcServerFn = 0x00341100u;
+            std::vector<char> payload(0x20u, 0);
+            std::memcpy(payload.data(), "UNTRUST1", 8u);
+            t.IsTrue(writeTestElf(dir / "other.elf", kChildBase, kChildEntry, payload), "child ELF written");
+            PS2Runtime::IoPaths ioPaths = savedPaths;
+            ioPaths.cdRoot = dir;
+            PS2Runtime::setIoPaths(ioPaths);
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            R5900Context initCtx{};
+            initCtx.pc = 0x00100000u;
+            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
+            runtime.eeScheduler().reset(rdram, initCtx);
+            rdram[0x00200000u] = 0xA5u;
+
+            auto syscall = [&](uint32_t number, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, R5900Context &ctx) {
+                ctx.r[2] = _mm_setzero_si128();
+                ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(a0));
+                ctx.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(a1));
+                ctx.r[6] = _mm_set_epi64x(0, static_cast<int64_t>(a2));
+                ctx.r[7] = _mm_set_epi64x(0, static_cast<int64_t>(a3));
+                ps2_syscalls::dispatchNumericSyscall(number, rdram, &ctx, &runtime);
+                return static_cast<int32_t>(_mm_extract_epi32(ctx.r[2], 0));
+            };
+            constexpr uint32_t kPathAddr = 0x00190000u;
+            std::strcpy(reinterpret_cast<char *>(rdram + kPathAddr), "cdrom0:\\other.elf;1");
+
+            // An ELF that is neither the boot ELF, declared, nor covered by an overlay image is refused untouched.
+            R5900Context ctx{};
+            ctx.pc = 0x00100000u;
+            t.Equals(syscall(0x06u, kPathAddr, 0u, 0u, 0u, ctx), -1, "unrecompiled ELF is refused");
+            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "refusal leaves user RAM alone");
+            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), 0u, "refusal loads nothing");
+
+            // Declaring the CRC32 is not enough while the function table has nothing at the entry.
+            runtime.trustExecElfCrc32(fileCrc32(dir / "other.elf"));
+            t.Equals(syscall(0x06u, kPathAddr, 0u, 0u, 0u, ctx), -1, "declared ELF without code at its entry is refused");
+            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "user RAM still intact");
+
+            // ExecPS2 into an address with no function is refused before anything is reset.
+            t.Equals(syscall(0x07u, kNoCode, 0u, 0u, 0u, ctx), -1, "ExecPS2 without a function at the entry is refused");
+            t.Equals(ctx.pc, 0x00100000u, "refused ExecPS2 leaves the caller's pc");
+
+            // The old program's SIF command handler and EE RPC server, to be forgotten by the exec below.
+            auto noop = [](uint8_t *, R5900Context *c, PS2Runtime *) { c->pc = 0u; };
+            t.IsTrue(runtime.registerFunction(kCmdHandler, +noop), "command handler function registers");
+            t.IsTrue(runtime.registerFunction(kRpcServerFn, +noop), "RPC server function registers");
+            R5900Context sif{};
+            sif.r[4] = _mm_set_epi64x(0, 0x12);
+            sif.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(kCmdHandler));
+            sif.r[6] = _mm_setzero_si128();
+            ps2_stubs::sceSifAddCmdHandler(rdram, &sif, &runtime);
+            constexpr uint32_t kQd = 0x00028000u;
+            constexpr uint32_t kSd = 0x00028100u;
+            constexpr uint32_t kSid = 0x20000777u;
+            constexpr uint32_t kStack = 0x00080000u;
+            ps2_syscalls::SifInitRpc(rdram, &sif, &runtime);
+            sif.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kQd));
+            sif.r[5] = _mm_set_epi64x(0, 1);
+            ps2_syscalls::SifSetRpcQueue(rdram, &sif, &runtime);
+            std::memset(rdram + kStack + 0x10u, 0, 8u);
+            std::memcpy(rdram + kStack + 0x18u, &kQd, 4u);
+            sif.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(kStack));
+            sif.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kSd));
+            sif.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(kSid));
+            sif.r[6] = _mm_set_epi64x(0, static_cast<int64_t>(kRpcServerFn));
+            sif.r[7] = _mm_set_epi64x(0, 0x00028300);
+            ps2_syscalls::SifRegisterRpc(rdram, &sif, &runtime);
+            uint32_t server = 0u, buff = 0u, cbuff = 0u;
+            t.IsTrue(ps2_syscalls::findEeRpcServer(rdram, kSid, server, buff, cbuff), "EE RPC server registered");
+
+            // With a function at the entry, the declared ELF is accepted, loaded, and the old SIF state is gone.
+            auto childFn = [](uint8_t *, R5900Context *c, PS2Runtime *) { c->pc = 0u; };
+            t.IsTrue(runtime.registerFunction(kChildEntry, +childFn), "child entry function registers");
+            t.Equals(syscall(0x06u, kPathAddr, 0u, 0u, 0u, ctx), 0, "declared ELF with code at its entry is accepted");
+            t.Equals(ctx.pc, kChildEntry, "control moves to the child entry");
+            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), static_cast<uint32_t>('U'), "child image loaded");
+            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0u, "old user RAM cleared");
+            const uint8_t packet[16] = {};
+            t.IsFalse(ps2_stubs::dispatchSifCommand(rdram, &runtime, 0x12u, packet, sizeof(packet)),
+                      "old SIF command handler is forgotten");
+            t.IsFalse(ps2_syscalls::findEeRpcServer(rdram, kSid, server, buff, cbuff), "old EE RPC server is forgotten");
+
+            runtime.registerFunction(kCmdHandler, nullptr);
+            runtime.registerFunction(kRpcServerFn, nullptr);
+            runtime.registerFunction(kChildEntry, nullptr);
+            ps2_overlays::clear();
+            PS2Runtime::setIoPaths(savedPaths);
+            std::error_code ignored;
+            std::filesystem::remove_all(dir, ignored);
         });
     });
 

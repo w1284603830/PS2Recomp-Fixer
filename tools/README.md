@@ -19,10 +19,27 @@ All tools below are game-neutral and require no third-party Python packages:
 - `tools/explore_capture.py`: headless exploration wrapper (`run` with timeout, `PS2_MISSES_FILE`,
   `PS2_PAD_BOOT_SEQUENCE`, `PS2_RAM_DUMP*`), multi-run miss aggregator (`merge-misses` to text/JSON/TOML), and RAM
   window inspector (`inspect-ram` with SHA-256, non-zero signature picker, MIPS prologue scan, and `[overlay]` TOML
-  output).
+  output). The exploration loop:
+
+  ```sh
+  python tools/explore_capture.py run --runner <port.exe> --out session1 --timeout 120 --fail-on-misses
+  python tools/explore_capture.py apply-misses <port>/recomp.toml session1/misses.txt \
+      --rebuild-cmd "<recompile + sync_generated + build command>"
+  ```
+
+  `apply-misses` adds the main ELF's missing targets (module `-`; overlay misses belong in the overlay's own config) to
+  `[general] entry_points` as `"0xADDR"` strings, keeps the file's comments, layout and line endings, skips addresses
+  already named there, and checks the result with `tomllib` when Python 3.11+ is available. `--dry-run` only reports.
+  `run` exits 0 when the runner exits 0 or is stopped at the timeout (the normal end of an exploration run), 1 when it
+  exits with an error on its own, and 3 with `--fail-on-misses` when misses were recorded.
 - `tools/run_ps2autotests.py`: offline-first harness for `unknownbrackets/ps2autotests` (ISC, pinned commit
   `97469ffbed8631277b94e28d01dabd702aa97ef3`; zero network activity unless `--fetch` is explicitly passed) with runtime
-  log stripping, unified diffing, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail`.
+  log stripping, unified diffing, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail`. PS2Recomp is a static
+  recompiler, so a runner only executes the ELF it was built from: pass `--prepare-cmd "<template>"` to recompile and
+  build each test before it runs (placeholders `{elf}`, `{expected}`, `{name}`, `{path}`, `{out_dir}`; output in
+  `<out>/<name>/prepare.log`; a failing prepare step marks the test `FAIL`; `--prepare-timeout`, default 1800 s). With
+  `--jobs` above 1, give each test its own build folder, for example under `{out_dir}`. Without `--prepare-cmd` the
+  harness prints a note, because every test would run the same binary.
 
 General tools in this directory operate on caller-supplied source, maps, captures or archives. Hardware address
 labels in GIF/IO census tools describe PS2 registers. They are not a game's RAM layout. Run tools on copies and

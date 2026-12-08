@@ -625,6 +625,9 @@ void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
     scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
                   std::chrono::steady_clock::now() + dodVBlankHostPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
+    // [Fixer] reset() dropped every queued event, including the threaded IOP's wake-up for work it already posted;
+    // the IOP thread only posts a new one once a drain has run, so re-arm it here (an empty drain costs nothing).
+    postEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
     publishSnapshot();
     if (fromGuest)
     {

@@ -505,3 +505,59 @@ sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutr
   `windows-boundaries`, and added a dedicated `windows-iop` job that configures, builds, and runs all 9 standalone
   `ps2xIOP` CTest suites without external downloads. Added `PUBLIC /utf-8` on MSVC in `ps2xIOP/CMakeLists.txt` (patch #23)
   so standalone IOP builds handle Unicode filename fixtures identically across all Windows locales.
+
+
+## 32. Review fixes for Phases 4A–4C (2026-12-08)
+
+A review of the Phase 4A–4C work and its merge found these problems. Upstream patch #24
+(`patches/PS2Recomp_review_fixes_20261208.diff`) holds the vendored changes.
+
+- **IOP-to-EE RPC from the IOP thread**: a posted call that timed out after 250 ms stayed queued, so the EE ran the
+  server later anyway and an IOP-side retry ran it twice. Each call now has a state (queued, running, done, abandoned).
+  On timeout a queued call is withdrawn and never runs; a running one finishes, but its reply is dropped. If a server
+  leaves through an exception (an exec or a dispatcher transfer), only its own call fails. The calls queued behind it
+  go back to the front of the queue with a new wake-up, where before the whole batch was lost. Test:
+  `IOP->EE RPC posted from the IOP thread ...` (`IopThreadScopeForTests` marks the test thread as the IOP thread).
+- **Exec reset and the IOP wake-up**: `EeScheduler::resetForExec` clears every queued event, including the threaded
+  IOP's wake-up for work it had already posted. The IOP posts a new one only after a drain, so IOP-to-EE commands
+  stopped after the first `LoadExecPS2`. The exec reset now re-arms the wake-up.
+- **Old program state across an exec**: the previous program's SIF command handlers and buffers, its SIF packet slots
+  (held by guest invocations that the reset drops) and its EE RPC servers and clients are now forgotten. An IOP-to-EE
+  call or command can no longer reach an address in RAM that the new program has replaced. SIF registers stay, because
+  an EE exec does not reboot the IOP.
+- **`LoadExecPS2` / `ExecPS2` code check**: the runtime only runs code recompiled ahead of time, but `LoadExecPS2`
+  loaded any valid ELF and then ran the boot ELF's functions over it. It now stages the load and accepts the ELF only
+  if one of these holds:
+  - A registered overlay image matches the staged bytes at the entry.
+  - The ELF is the boot ELF itself (same file CRC32).
+  - The ELF's CRC32 was declared with `PS2Runtime::trustExecElfCrc32` or `PS2_EXEC_TRUSTED_CRC32`, and the function
+    table has the entry.
+
+  Otherwise it refuses with a message that names these options, before EE RAM changes. `ExecPS2` refuses an entry with
+  no function instead of resetting the old program first. Test: `exec refuses code that was not recompiled ...`.
+- **`CDVDFSV` read errors**: a failed disc read returned zero-filled sectors as a success. Readable leading sectors are
+  delivered, the transfer stops at the first failing sector, and `sceCdGetError` reports `SCECdErREAD` (`0x30`), or
+  `SCECdErNODISC` (`0x12`) without a disc, until the next N-command.
+- **ROMVER region**: Korean serials (`SLKA`/`SCKA`) mapped to `'K'`, a letter PCSX2's `BiosTools.cpp` does not know
+  (it reads as region 0, Japan). They now map to the Asia zone `'H'`, like `SLAJ`/`SCAJ`.
+- **Provenance**: `ps2_romdir.cpp` and `cdvdfsv.cpp` now name their source (exoteric33/ps2-native-recomp `f6d3068`,
+  MIT), as `THIRD_PARTY.md` already did.
+- **Tools**:
+  - `explore_capture.py merge-misses --format toml` printed integers, but `ps2_recomp` reads `entry_points` as
+    strings. It now prints `"0xADDR"`.
+  - New `apply-misses` adds the main ELF's misses to `recomp.toml` and can run a rebuild command.
+  - `run` now returns a meaningful exit code (and `--fail-on-misses`); before, it always returned 0.
+  - `run_ps2autotests.py` gains `--prepare-cmd`: a static recompiler cannot run arbitrary test ELFs through one
+    prebuilt runner.
+  - On Windows, quoted executable paths in `--runner-cmd` templates no longer keep their quotes.
+- **CI**:
+  - The 2026-12-07 run failed in two places:
+    - `windows-boundaries`: the Windows runner's `core.autocrlf=true` checkout turned the LF patch series into
+      "corrupt patch", and `test_disc_tools` required a `chdunpack` binary.
+    - `headless`: also no `chdunpack` binary.
+  - `.gitattributes` now checks out `patches/*.diff` and `third_party/src/PS2Recomp/**` byte for byte.
+  - The native `chdunpack` tests skip when the binary was not built. `windows-boundaries`, which builds it, sets
+    `PS2_REQUIRE_CHDUNPACK=1` so that a missing binary still fails there.
+  - The full `ps2x_tests` build was planned as a CI job but never added. It is now the manual workflow
+    `.github/workflows/ps2x-tests.yml`, which runs `fetch_deps.ps1` then `build_all.ps1` with the same test gate. It does
+    not run on push.

@@ -45,7 +45,9 @@ workarounds. Particle-edge fixes require independent qualification per game. Dev
 - **EE kernel, multi-ELF, and overlays**:
   - Threaded EE scheduler with thread priorities, `Suspend`/`Wakeup` return values, `DI`/`EI` critical sections, masked
     interrupt preservation, real-time 59.94 Hz NTSC VBlank, isolated interrupt stacks, and `LoadExecPS2` (`0x06`) /
-    `ExecPS2` (`0x07`) multi-ELF chaining with pre-load ELF validation and `rom0:` rejection.
+    `ExecPS2` (`0x07`) multi-ELF chaining with pre-load ELF validation, `rom0:` rejection, and a recompiled-code check
+    (the boot ELF itself, a CRC32 declared with `trustExecElfCrc32` / `PS2_EXEC_TRUSTED_CRC32`, or a registered
+    overlay image matching the loaded bytes) that refuses unrecompiled targets before EE RAM is touched.
   - Run-time code overlays (`ps2_overlays`, `ps2_recomp` `[overlay]` mode) dispatching by live RAM signature.
   - `native = ["name@0xADDR"]` recompiler selectors preserving game-owned functions that collide with SDK symbol names.
 - **IOP, SIF, and CDVD**:
@@ -54,7 +56,8 @@ workarounds. Particle-edge fixes require independent qualification per game. Dev
     ROMDIR diagnostics.
   - Shared EE/IOP runtime disc reader (`Ps2DiscImage`) supporting **ISO, BIN+CUE, CSO v1/v2, and CHD v5** (raw deflate,
     LZMA, Huffman, FLAC, Zstandard), dual-layer **DVD9**, disc swapping, UTC+9 JST clock rollover, optional HLE
-    `CDVDFSV`, and automatic `rom0:ROMVER` region derivation from boot prefixes / `SYSTEM.CNF`.
+    `CDVDFSV` (read failures reported through `sceCdGetError`), and automatic `rom0:ROMVER` region derivation from boot
+    prefixes / `SYSTEM.CNF`.
 
 ### Porting, Exploration & Diagnostics
 - **Zero-dependency disc & patch toolchain**: `tools/new_port.py` (supports ISO/BIN+CUE/CSO/CHD and `--pnach`),
@@ -63,10 +66,12 @@ workarounds. Particle-edge fixes require independent qualification per game. Dev
   ELF patching, and runtime toggle extraction).
 - **Missing-PC capture & headless exploration**: `PS2_MISSES_FILE` / `--misses` deduplicated target-PC logging with
   overlay module attribution, neutral `PS2_RAM_DUMP*` aliases, and `tools/explore_capture.py` (`run`, `merge-misses`,
-  `inspect-ram` with MIPS prologue scanning).
+  `apply-misses` into `recomp.toml` `entry_points` with an optional rebuild command, `inspect-ram` with MIPS prologue
+  scanning).
 - **Offline-first `ps2autotests` harness**: `tools/run_ps2autotests.py` for running `unknownbrackets/ps2autotests`
-  (explicit `--fetch` opt-in only) with runtime-log filtering, unified diffs, `--known-diff`, `--reclassify`, and
-  Markdown summaries.
+  (explicit `--fetch` opt-in only) with a per-test `--prepare-cmd` recompile/build hook, runtime-log filtering, unified
+  diffs, `--known-diff`, `--reclassify`, and Markdown summaries. A static recompiler only runs code it was built from,
+  so each test ELF needs its own recompile and build.
 - **Optional cheat tools (compiled out by default)**: F2 `cheats.ini` RAM menu (`-DPS2X_ENABLE_CHEAT_MENU=ON`) and F3
   port-registered trainer panel (`-DPS2X_ENABLE_TRAINER=ON`). No game cheats are shipped.
 - **Host ergonomics**: UTF-8 process code page, home-directory log redaction (`ps2_hide_home.h`), one-deadline frame
@@ -200,8 +205,9 @@ Both tools are compiled out unless explicitly requested: zero F2/F3 handling, ze
 4. **Recompile**: `ps2_recomp <config.toml>` (and `[overlay]` configs for runtime-loaded code or secondary ELFs
    chained via `LoadExecPS2`), then sync into `ps2xRuntime/src/runner/` with `tools/sync_generated*.py`.
 5. **Explore & close missing targets**: run your port with `--misses misses.txt` (or `PS2_MISSES_FILE`), or drive
-   timeout-bounded sessions with `python tools/explore_capture.py run ...`, aggregate hits via `merge-misses --format toml`,
-   and inspect captured RAM windows via `inspect-ram --scan-mips`.
+   timeout-bounded sessions with `python tools/explore_capture.py run ...`, add the main ELF's misses to `recomp.toml`
+   with `apply-misses <recomp.toml> <misses...> [--rebuild-cmd "..."]` (or print them with `merge-misses --format toml`),
+   repeat until a run records no new misses, and inspect captured RAM windows via `inspect-ram --scan-mips`.
 6. **Configure `main.cpp` & `game.ini`**: copy `examples/generic_runner/main.cpp` and configure explicit per-game
    values ([docs/GAME_PORTING.md](docs/GAME_PORTING.md)): `gs_options`, `gparam`, validated post-`loadELF`
    IPU/MPEG/font profiles, `dodKzvuInstall(runtime, "microvu")`, optional `PS2_VU0_BACKEND`, `PS2_AUDIO_STRETCH`,
@@ -214,17 +220,17 @@ Both tools are compiled out unless explicitly requested: zero F2/F3 handling, ze
 
 ## Tests & Verification
 
-Latest local Windows/MSVC full regression on `main` (2026-12-07; full history in
+Latest local Windows/MSVC full regression (2026-12-08, review-fix branch `maint/20261208-review-fixes`; full history in
 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)):
 
-| Suite | Result (2026-12-07) |
+| Suite | Result (2026-12-08) |
 |---|---|
-| `ps2x_tests` (`build_all.ps1`) | **495 total / 471 passed / 24 reviewed historical exceptions / 0 new failures** |
+| `ps2x_tests` (`build_all.ps1`) | **497 total / 473 passed / 24 reviewed historical exceptions / 0 new failures** |
 | `ps2xIOP` suites (bundled & standalone `build/iop`) | **9 / 9 passed** (emulator, imports, compat 18/18, import version 6/6, SPU2, mailbox 6/6, SIF DMA/intr 10/10, SIO2 MC/2P 2/2, SIF/CDVD/ROMDIR 5/5) |
 | GS cache tests | **45 / 45 passed** |
 | Boundary CTest (`build/boundaries`) | **89 / 89 passed** (CHD/zstd, disc ISO/BIN+CUE/CSO/CHD/DVD9, WSOLA audio stretch, VFS/UTF-8/CP932/GBK/Big5, memory/VAG, overlays, host utils, MC durability, SIO2 ECC/mcfs/2P) |
-| Python offline suites (`unittest discover -s tests`) | **85 Windows-runnable tests passed, 0 failed** (199 Linux `g++`/UBSan/ASan tests run in CI `headless`); includes **23 / 23** upstream patch-series round-trip byte parity (`test_upstream_patch.py`) |
-| GitHub Actions CI ([neutral-base.yml](.github/workflows/neutral-base.yml)) | 4 jobs: `headless` (Ubuntu), `windows-gs`, `windows-boundaries` (+ Windows Python tooling & patch parity), `windows-iop` (9 standalone IOP suites) |
+| Python offline suites (`unittest discover -s tests`) | **88 Windows-runnable tests passed, 0 failed** (199 Linux `g++`/UBSan/ASan tests are skipped on Windows and run only in CI `headless`); includes **24 / 24** upstream patch-series round-trip byte parity (`test_upstream_patch.py`) |
+| GitHub Actions CI ([neutral-base.yml](.github/workflows/neutral-base.yml)) | 4 jobs on every push / PR: `headless` (Ubuntu), `windows-gs`, `windows-boundaries` (+ Windows Python tooling & patch parity), `windows-iop` (9 standalone IOP suites). The full `ps2x_tests` build runs in the manual [ps2x-tests.yml](.github/workflows/ps2x-tests.yml) workflow. The 2026-12-07 run on `main` failed (`windows-boundaries`, `headless`); the fixes are on this branch and the Linux result is only known once CI runs it ([BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)) |
 
 > **Evidence boundary**: passing base builds, synthetic unit suites, and empty runners validate shared mechanisms only —
 > they never substitute for per-game progression, visual/audio review, or hardware/GPU testing. Follow

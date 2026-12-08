@@ -1,0 +1,35 @@
+name: Full runtime test suite (manual)
+# ps2x_tests needs the fetched dependencies (fetch_deps.ps1), kzvu.lib built from PCSX2 646df006a4 and the whole
+# PS2Recomp tree with FFmpeg, which is far heavier than the per-push jobs in neutral-base.yml. Run it by hand from
+# the Actions tab (or `gh workflow run ps2x-tests.yml --ref <branch>`) before merging runtime changes. The gate is
+# the same as a local build_all.ps1: tools/check_test_results.py against the named known failures, then the IOP
+# and GS cache suites.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ps2x-tests:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch pinned dependencies (SHA256-checked zips, PCSX2 by commit)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File fetch_deps.ps1
+      - name: Build kzvu.lib (PCSX2 microVU)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part kzvu
+      - name: Build PS2Recomp and run ps2x_tests, IOP and GS cache suites
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp
+      - name: Keep build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps2x-tests-logs
+          path: build/*.log
+          if-no-files-found: ignore

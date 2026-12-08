@@ -31,6 +31,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3b_sio2_mc_2p_202612
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4a_sif_cdvd_vu_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4b_misses_execps2_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4c_iop_utf8_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_review_fixes_20261208.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -60,3 +61,13 @@ and `0x07` (`ExecPS2`) backed by `EeScheduler::resetForExec`, plus their runtime
 Patch 23 (Phase 4C, Y5) adds MSVC `/utf-8` (`PUBLIC`) to `ps2xIOP/CMakeLists.txt` so standalone `ps2xIOP` builds (and
 the Unicode memory-card filename test in `ps2_iop_sio2_mc_tests`) compile reliably on non-UTF-8 Windows locales and in
 the `windows-iop` CI job.
+
+Patch 24 (2026-12-08 review fixes) corrects Phases 4A and 4B. An IOP-to-EE RPC call posted from the IOP thread that
+times out is withdrawn and never runs later, and a server that leaves through an exception fails only its own call
+while the calls behind it are requeued. `EeScheduler::resetForExec` re-arms the threaded IOP's wake-up event.
+`LoadExecPS2` refuses an ELF that has no recompiled code (boot ELF CRC32, `trustExecElfCrc32` /
+`PS2_EXEC_TRUSTED_CRC32`, or an overlay image matching the staged load) before touching EE RAM, and `ExecPS2` refuses
+an entry without a function. Both forget the old program's SIF command handlers, packet slots and EE RPC registry.
+`CDVDFSV` reports read failures through `sceCdGetError` instead of returning zero-filled sectors. Korean serials map
+to ROMVER zone `H`. Two source files gain provenance comments. The patch adds tests for each change and the
+`IopThreadScopeForTests` test hook.

@@ -1,0 +1,895 @@
+diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+index edfccdc..ac89074 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -17,0 +18,14 @@ namespace ps2x::iop
++    // Tests only: marks the calling thread as the IOP thread for the guard's lifetime, so host code takes its
++    // threaded-mode paths (for example the posted IOP->EE RPC queue) without a running IOP thread.
++    class IopThreadScopeForTests
++    {
++    public:
++        IopThreadScopeForTests() noexcept;
++        ~IopThreadScopeForTests();
++        IopThreadScopeForTests(const IopThreadScopeForTests &) = delete;
++        IopThreadScopeForTests &operator=(const IopThreadScopeForTests &) = delete;
++
++    private:
++        bool m_previous = false;
++    };
++
+diff --git a/ps2xIOP/src/emulator/services/ps2_romdir.cpp b/ps2xIOP/src/emulator/services/ps2_romdir.cpp
+index faa4956..055ec47 100644
+--- a/ps2xIOP/src/emulator/services/ps2_romdir.cpp
++++ b/ps2xIOP/src/emulator/services/ps2_romdir.cpp
+@@ -0,0 +1,3 @@
++// IOPRP ROMDIR diagnostic parser (see ps2_romdir.h).
++// Ported from exoteric33/ps2-native-recomp f6d3068 (MIT, docs/licenses/ps2-native-recomp-MIT.txt); the ROMDIR
++// format follows ps2sdk romimg (AFL-2.0).
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index c4ee5b4..d6345f7 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -92,0 +93,11 @@ namespace ps2x::iop
++    IopThreadScopeForTests::IopThreadScopeForTests() noexcept
++        : m_previous(t_onIopThread)
++    {
++        t_onIopThread = true;
++    }
++
++    IopThreadScopeForTests::~IopThreadScopeForTests()
++    {
++        t_onIopThread = m_previous;
++    }
++
+diff --git a/ps2xIOP/src/modules/cdvdfsv.cpp b/ps2xIOP/src/modules/cdvdfsv.cpp
+index 621a9a7..d6250ae 100644
+--- a/ps2xIOP/src/modules/cdvdfsv.cpp
++++ b/ps2xIOP/src/modules/cdvdfsv.cpp
+@@ -0,0 +1,3 @@
++// Optional HLE CDVDFSV RPC service (SIDs 0x80000592-0x8000059C), active once the game loads the module.
++// Ported from exoteric33/ps2-native-recomp f6d3068 (MIT, docs/licenses/ps2-native-recomp-MIT.txt); RPC layouts
++// follow ps2sdk libcdvd (AFL-2.0).
+@@ -37,0 +41,4 @@ namespace ps2x::iop::detail
++        // libcdvd sceCdGetError codes (SCECdErNO / SCECdErNODISC / SCECdErREAD)
++        constexpr uint32_t kCdErrNone = 0x00u;
++        constexpr uint32_t kCdErrNoDisc = 0x12u;
++        constexpr uint32_t kCdErrRead = 0x30u;
+@@ -56,0 +64 @@ namespace ps2x::iop::detail
++                m_lastError = kCdErrNone;
+@@ -171,21 +179 @@ namespace ps2x::iop::detail
+-                const uint32_t maxSectors = (remaining + kSectorSize - 1u) / kSectorSize;
+-                const uint32_t clamped = std::min(count, maxSectors);
+-                constexpr uint32_t kChunkSectors = 32u;
+-                std::vector<uint8_t> chunk(static_cast<size_t>(std::min(clamped, kChunkSectors)) * kSectorSize, 0u);
+-                const auto disc = m_host.sharedDiscImage();
+-                uint32_t doneSectors = 0u;
+-                uint32_t bytesLeft = remaining;
+-                while (doneSectors < clamped && bytesLeft != 0u)
+-                {
+-                    const uint32_t batch = std::min<uint32_t>(clamped - doneSectors, kChunkSectors);
+-                    const size_t batchBytes = static_cast<size_t>(batch) * kSectorSize;
+-                    std::fill_n(chunk.begin(), batchBytes, uint8_t{0});
+-                    if (disc && disc->isOpen())
+-                        (void)disc->readSectors(sector + doneSectors, batch, chunk.data());
+-                    const size_t copyBytes = std::min<size_t>(batchBytes, bytesLeft);
+-                    if (!m_host.writeGuest(dst + doneSectors * kSectorSize, chunk.data(), copyBytes))
+-                        break;
+-                    bytesLeft -= static_cast<uint32_t>(copyBytes);
+-                    doneSectors += batch;
+-                }
+-                return doneSectors;
++                return readSectorsTo(sector, count, dst, remaining, false);
+@@ -198,0 +187,9 @@ namespace ps2x::iop::detail
++                return readSectorsTo(sector, count, dst, remaining, true);
++            }
++
++            // [Fixer] A failed disc read used to hand the guest zero-filled sectors as if they had been read. Now the
++            // readable leading sectors are delivered, the transfer stops at the first one that fails (nothing is
++            // written for it), and sceCdGetError reports SCECdErREAD (SCECdErNODISC without a disc) until the next
++            // N-command.
++            uint32_t readSectorsTo(uint32_t sector, uint32_t count, uint32_t dst, uint32_t remaining, bool toIop)
++            {
+@@ -203,0 +201,5 @@ namespace ps2x::iop::detail
++                if (!disc || !disc->isOpen())
++                {
++                    setLastError(kCdErrNoDisc);
++                    return 0u;
++                }
+@@ -209,7 +211,18 @@ namespace ps2x::iop::detail
+-                    const size_t batchBytes = static_cast<size_t>(batch) * kSectorSize;
+-                    std::fill_n(chunk.begin(), batchBytes, uint8_t{0});
+-                    if (disc && disc->isOpen())
+-                        (void)disc->readSectors(sector + doneSectors, batch, chunk.data());
+-                    const size_t copyBytes = std::min<size_t>(batchBytes, bytesLeft);
+-                    if (!m_host.writeIopMemory(dst + doneSectors * kSectorSize, chunk.data(), copyBytes))
+-                        break;
++                    uint32_t got = batch;
++                    if (!disc->readSectors(sector + doneSectors, batch, chunk.data()))
++                    {
++                        // Find how far the batch is readable, one sector at a time.
++                        got = 0u;
++                        while (got < batch &&
++                               disc->readSectors(sector + doneSectors + got, 1u, chunk.data() + static_cast<size_t>(got) * kSectorSize))
++                            ++got;
++                    }
++                    const size_t copyBytes = std::min<size_t>(static_cast<size_t>(got) * kSectorSize, bytesLeft);
++                    if (copyBytes != 0u)
++                    {
++                        const uint32_t at = dst + doneSectors * kSectorSize;
++                        const bool written = toIop ? m_host.writeIopMemory(at, chunk.data(), copyBytes)
++                                                   : m_host.writeGuest(at, chunk.data(), copyBytes);
++                        if (!written)
++                            break;
++                    }
+@@ -217 +230,6 @@ namespace ps2x::iop::detail
+-                    doneSectors += batch;
++                    doneSectors += got;
++                    if (got < batch)
++                    {
++                        setLastError(kCdErrRead);
++                        break;
++                    }
+@@ -221,0 +240,6 @@ namespace ps2x::iop::detail
++            void setLastError(uint32_t error)
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_lastError = error;
++            }
++
+@@ -251 +275,3 @@ namespace ps2x::iop::detail
+-                    writeWord(request.receive, 0u, 0u);
++                {
++                    std::lock_guard<std::mutex> lock(m_mutex);
++                    writeWord(request.receive, 0u, m_lastError);
+@@ -252,0 +279 @@ namespace ps2x::iop::detail
++                }
+@@ -293,0 +321 @@ namespace ps2x::iop::detail
++                setLastError(kCdErrNone);
+@@ -460,0 +489 @@ namespace ps2x::iop::detail
++            uint32_t m_lastError = kCdErrNone; // sceCdGetError: error of the last N-cmd
+diff --git a/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp b/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
+index 02bcc99..e52a70a 100644
+--- a/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
++++ b/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
+@@ -688 +688 @@ namespace
+-        // Huge bad count must clamp cleanly without OOM.
++        // Huge bad count must clamp cleanly without OOM; the readable sectors arrive, the rest is a read error.
+@@ -691,0 +692,15 @@ namespace
++        call(0x80000593u, 0x04u, 0u, 4u);
++        require(host.guestWord(kRecv) == 0x30u, "read past the end of the disc must report SCECdErREAD");
++
++        // A read that fails outright writes nothing; the next good read clears the error.
++        const uint32_t pastEnd = static_cast<uint32_t>(std::filesystem::file_size(isoPath) / disc_test::sector) + 8u;
++        host.guest[kData + 0x10000u] = 0x5Cu;
++        setNCmd(pastEnd, 1u, kData + 0x10000u, 0u);
++        call(0x80000595u, 0x01u, 16u, 4u);
++        require(host.guest[kData + 0x10000u] == 0x5Cu, "failed read must not write zero-filled data");
++        call(0x80000593u, 0x04u, 0u, 4u);
++        require(host.guestWord(kRecv) == 0x30u, "failed read must report SCECdErREAD");
++        setNCmd(disc_test::payload, 1u, kData, 0u);
++        call(0x80000595u, 0x01u, 16u, 4u);
++        call(0x80000593u, 0x04u, 0u, 4u);
++        require(host.guestWord(kRecv) == 0u, "a good read clears the error");
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 21ebbc1..df852ec 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -367 +367,4 @@ public:
+-    // Returns false without modifying EE RAM if the ELF cannot be read or fails validation.
++    // Returns false without modifying EE RAM if the ELF cannot be read or fails validation. Only code recompiled
++    // ahead of time can run, so the target must be covered: LoadExecPS2 accepts the boot ELF itself (same CRC32), an
++    // ELF declared with trustExecElfCrc32() or PS2_EXEC_TRUSTED_CRC32 whose entry is in the function table, or an ELF
++    // whose entry a registered overlay image matches once loaded; ExecPS2 needs a function at the entry address.
+@@ -376,0 +380,3 @@ public:
++    // A port whose function table already holds a second ELF's code (recompiled into the same output) declares that
++    // ELF's file CRC32 here so LoadExecPS2 accepts it. PS2_EXEC_TRUSTED_CRC32=<hex>[,<hex>...] does the same.
++    void trustExecElfCrc32(uint32_t crc32);
+@@ -561,0 +568,6 @@ private:
++    // LoadExecPS2 code-coverage check (execPs2Elf)
++    mutable std::mutex m_execTrustMutex;
++    bool m_bootElfCrc32Valid = false;
++    uint32_t m_bootElfCrc32 = 0u;
++    std::vector<uint32_t> m_execTrustedCrc32;
++    bool execElfTrusted(uint32_t crc32) const;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 87d26d7..57fe033 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -627,0 +628,3 @@ void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
++    // [Fixer] reset() dropped every queued event, including the threaded IOP's wake-up for work it already posted;
++    // the IOP thread only posts a new one once a drain has run, so re-arm it here (an empty drain costs nothing).
++    postEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+index 9a1cc25..7fb877a 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -274,0 +275,17 @@ namespace ps2_stubs
++    void resetSifCmdStateForExec()
++    {
++        // [Fixer] LoadExecPS2 / ExecPS2: the old program's command handlers and buffers lived in RAM the new program
++        // replaces, and every guest invocation that held a packet slot was dropped with the old threads. SIF registers
++        // stay: they describe the IOP, which an EE exec does not reboot.
++        {
++            std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
++            g_sifCmdHandlers.clear();
++            g_sifCmdBuffer = 0u;
++            g_sifSysCmdBuffer = 0u;
++            g_sifCmdInitialized = false;
++        }
++        std::lock_guard<std::mutex> lock(g_sifCmdPacketMutex);
++        g_sifCmdPacketSlotsInUse.reset();
++        g_sifCmdPacketsExhaustedReported = false;
++    }
++
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.h b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.h
+index 8673e80..2791f1d 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.h
+@@ -11,0 +12 @@ namespace ps2_stubs
++    void resetSifCmdStateForExec(); // LoadExecPS2 / ExecPS2: drop the old program's handlers and packet slots
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 40cc976..93c0a00 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -236 +236 @@ namespace ps2_syscalls
+-    void SifInitRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    namespace
+@@ -238,2 +238 @@ namespace ps2_syscalls
+-        std::lock_guard<std::mutex> lock(g_rpc_mutex);
+-        if (!g_rpc_initialized)
++        void clearRpcRegistryLocked()
+@@ -255,0 +255,19 @@ namespace ps2_syscalls
++        }
++    }
++
++    void resetEeRpcStateForExec()
++    {
++        // [Fixer] LoadExecPS2 / ExecPS2: the old program's servers, clients and queues lived in RAM the new program
++        // replaces. Forget them, so an IOP->EE call cannot reach a stale server address, and let the new program's
++        // SifInitRpc start from scratch.
++        std::lock_guard<std::mutex> lock(g_rpc_mutex);
++        clearRpcRegistryLocked();
++        g_rpc_initialized = false;
++    }
++
++    void SifInitRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        std::lock_guard<std::mutex> lock(g_rpc_mutex);
++        if (!g_rpc_initialized)
++        {
++            clearRpcRegistryLocked();
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 9b80dc7..72d7d2c 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -1241,0 +1242,4 @@ bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
++        // [Fixer] A call that times out is withdrawn (Abandoned) under its own lock, so the EE thread never runs it
++        // later: an IOP-side retry must not run the EE server twice. The bound also breaks the wait when the EE server
++        // itself needs the IOP lock this thread holds.
++        const auto timeout = std::chrono::milliseconds(m_postedRpcTimeoutMs.load(std::memory_order_relaxed));
+@@ -1243,3 +1247,17 @@ bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
+-        call->cv.wait_for(callLock, std::chrono::milliseconds(250), [&]()
+-                          { return call->done || !m_postSifCommands.load(std::memory_order_acquire); });
+-        if (!call->done || !call->ok)
++        call->cv.wait_for(callLock, timeout, [&]()
++                          { return call->state == PostedEeRpcCall::State::Done ||
++                                   !m_postSifCommands.load(std::memory_order_acquire); });
++        if (call->state != PostedEeRpcCall::State::Done)
++        {
++            if (call->state == PostedEeRpcCall::State::Running)
++            {
++                static std::atomic<uint32_t> s_lateReplies{0u};
++                if (s_lateReplies.fetch_add(1u, std::memory_order_relaxed) < 8u)
++                    std::cerr << "[ps2xIOP:warning] IOP->EE RPC server 0x" << std::hex << serverAddr << std::dec
++                              << " rpc " << rpcNum << " still running after " << timeout.count()
++                              << " ms; its reply is dropped" << std::endl;
++            }
++            call->state = PostedEeRpcCall::State::Abandoned;
++            return false;
++        }
++        if (!call->ok)
+@@ -1296,2 +1314,5 @@ void PS2IopHostAdapter::setPostSifCommands(bool enable)
+-        call->done = true;
+-        call->ok = false;
++        if (call->state == PostedEeRpcCall::State::Queued)
++        {
++            call->state = PostedEeRpcCall::State::Done;
++            call->ok = false;
++        }
+@@ -1301,0 +1323,24 @@ void PS2IopHostAdapter::setPostSifCommands(bool enable)
++void PS2IopHostAdapter::setPostedRpcTimeout(std::chrono::milliseconds timeout)
++{
++    m_postedRpcTimeoutMs.store(std::max<int64_t>(timeout.count(), 0), std::memory_order_relaxed);
++}
++
++size_t PS2IopHostAdapter::postedRpcCallCount()
++{
++    std::lock_guard<std::mutex> lock(m_postMutex);
++    return m_postedRpcCalls.size();
++}
++
++void PS2IopHostAdapter::finishPostedRpcCall(PostedEeRpcCall &call, bool ok, std::vector<uint8_t> reply)
++{
++    {
++        std::lock_guard<std::mutex> callLock(call.mutex);
++        if (call.state != PostedEeRpcCall::State::Running)
++            return; // the IOP thread gave up on it: drop the reply
++        call.replyData = std::move(reply);
++        call.ok = ok;
++        call.state = PostedEeRpcCall::State::Done;
++    }
++    call.cv.notify_all();
++}
++
+@@ -1316 +1361 @@ void PS2IopHostAdapter::drainPosted()
+-    for (const auto &call : rpcBatch)
++    for (size_t index = 0u; index < rpcBatch.size(); ++index)
+@@ -1318 +1363,8 @@ void PS2IopHostAdapter::drainPosted()
+-        std::vector<uint8_t> reply(call->recvSize, 0u);
++        PostedEeRpcCall &call = *rpcBatch[index];
++        {
++            std::lock_guard<std::mutex> callLock(call.mutex);
++            if (call.state != PostedEeRpcCall::State::Queued)
++                continue; // withdrawn by the IOP thread (timed out) or failed by setPostSifCommands(false)
++            call.state = PostedEeRpcCall::State::Running;
++        }
++        std::vector<uint8_t> reply(call.recvSize, 0u);
+@@ -1320,10 +1372,2 @@ void PS2IopHostAdapter::drainPosted()
+-        const bool ok = ps2_syscalls::invokeEeRpcServer(rdram,
+-                                                        &m_runtime,
+-                                                        call->serverAddr,
+-                                                        call->rpcNum,
+-                                                        call->sendData.empty() ? nullptr : call->sendData.data(),
+-                                                        call->sendData.size(),
+-                                                        reply.empty() ? nullptr : reply.data(),
+-                                                        reply.size(),
+-                                                        replySize);
+-        reply.resize(std::min(replySize, reply.size()));
++        bool ok = false;
++        try
+@@ -1331,4 +1375,9 @@ void PS2IopHostAdapter::drainPosted()
+-            std::lock_guard<std::mutex> callLock(call->mutex);
+-            call->replyData = std::move(reply);
+-            call->ok = ok;
+-            call->done = true;
++            ok = ps2_syscalls::invokeEeRpcServer(rdram,
++                                                 &m_runtime,
++                                                 call.serverAddr,
++                                                 call.rpcNum,
++                                                 call.sendData.empty() ? nullptr : call.sendData.data(),
++                                                 call.sendData.size(),
++                                                 reply.empty() ? nullptr : reply.data(),
++                                                 reply.size(),
++                                                 replySize);
+@@ -1336 +1385,22 @@ void PS2IopHostAdapter::drainPosted()
+-        call->cv.notify_one();
++        catch (...)
++        {
++            // [Fixer] The server left through the EE dispatcher (an exec or a thread transfer): fail this call, put
++            // the calls behind it back at the front of the queue with a fresh wake-up, and let the exception go on.
++            finishPostedRpcCall(call, false, {});
++            bool wake = false;
++            {
++                std::lock_guard<std::mutex> lock(m_postMutex);
++                m_postedRpcCalls.insert(m_postedRpcCalls.begin(), rpcBatch.begin() + static_cast<std::ptrdiff_t>(index + 1u),
++                                        rpcBatch.end());
++                if (!m_postedRpcCalls.empty() && !m_postWakeQueued)
++                {
++                    m_postWakeQueued = true;
++                    wake = true;
++                }
++            }
++            if (wake)
++                m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
++            throw;
++        }
++        reply.resize(std::min(replySize, reply.size()));
++        finishPostedRpcCall(call, ok, std::move(reply));
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index 5d75154..d3e8a84 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -5,0 +6 @@
++#include <chrono>
+@@ -113,0 +115,5 @@ public:
++    // How long an IOP->EE RPC call posted from the IOP thread waits for the EE thread (default 250 ms). A call the EE
++    // has not started by then is withdrawn and never runs; one it is running finishes there but its reply is dropped.
++    // Either way the IOP sees a failed call. Tests shorten it.
++    void setPostedRpcTimeout(std::chrono::milliseconds timeout);
++    size_t postedRpcCallCount(); // calls queued for the EE thread, withdrawn ones included until the next drain
+@@ -127,0 +134,9 @@ private:
++        // Queued -> Running -> Done on the EE thread; Queued or Running -> Abandoned when the IOP thread stops
++        // waiting. The EE thread skips an Abandoned call that has not started and drops the reply of one that has.
++        enum class State
++        {
++            Queued,
++            Running,
++            Done,
++            Abandoned,
++        };
+@@ -134 +149 @@ private:
+-        bool done = false;
++        State state = State::Queued;
+@@ -137,0 +153 @@ private:
++    void finishPostedRpcCall(PostedEeRpcCall &call, bool ok, std::vector<uint8_t> reply);
+@@ -144,0 +161 @@ private:
++    std::atomic<int64_t> m_postedRpcTimeoutMs{250};
+diff --git a/ps2xRuntime/src/lib/ps2_rom_device.cpp b/ps2xRuntime/src/lib/ps2_rom_device.cpp
+index f1b1449..50ac4b9 100644
+--- a/ps2xRuntime/src/lib/ps2_rom_device.cpp
++++ b/ps2xRuntime/src/lib/ps2_rom_device.cpp
+@@ -84,3 +84,3 @@ namespace
+-        if (code == "SLKA" || code == "SCKA")
+-            return 'K';
+-        if (code == "SLAJ" || code == "SCAJ")
++        // [Fixer] ROMVER has no Korea letter: PCSX2's BiosTools.cpp knows J, A, E, H, C, T, X and P only, so a 'K'
++        // would read as an unknown zone (region 0, Japan). Korean and Asian consoles both use the Asia zone, 'H'.
++        if (code == "SLKA" || code == "SCKA" || code == "SLAJ" || code == "SCAJ")
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 669919a..bddac93 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -35,0 +36 @@
++#include <cctype>
+@@ -56,0 +58,6 @@ namespace ps2_stubs
++    void resetSifCmdStateForExec();
++}
++
++namespace ps2_syscalls
++{
++    void resetEeRpcStateForExec();
+@@ -142 +149,2 @@ namespace
+-    bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
++    // Running CRC-32 (IEEE, reflected); start from 0xFFFFFFFF and invert the result.
++    uint32_t crc32Update(uint32_t crc, const uint8_t *data, size_t size)
+@@ -144,6 +151,0 @@ namespace
+-        std::ifstream file(path, std::ios::binary);
+-        if (!file.is_open())
+-        {
+-            return false;
+-        }
+-
+@@ -163,0 +166,14 @@ namespace
++        for (size_t i = 0; i < size; ++i)
++        {
++            crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8u);
++        }
++        return crc;
++    }
++
++    bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
++    {
++        std::ifstream file(path, std::ios::binary);
++        if (!file.is_open())
++        {
++            return false;
++        }
+@@ -171,4 +187 @@ namespace
+-            for (std::streamsize i = 0; i < count; ++i)
+-            {
+-                crc = table[(crc ^ buffer[static_cast<size_t>(i)]) & 0xFFu] ^ (crc >> 8u);
+-            }
++            crc = crc32Update(crc, buffer.data(), static_cast<size_t>(count));
+@@ -1289,0 +1303,5 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
++    {
++        std::lock_guard<std::mutex> lock(m_execTrustMutex);
++        m_bootElfCrc32 = elfCrc32;
++        m_bootElfCrc32Valid = elfCrc32Valid;
++    }
+@@ -1501,0 +1520,12 @@ namespace
++
++    // The main function table (and the kernel-area trampolines), without the overlay registry.
++    bool staticFunctionAt(uint32_t address)
++    {
++        uint32_t slot = 0u;
++        if (generatedFunctionTableSlot(address, slot))
++        {
++            return g_ps2RecompiledFunctionTable[slot] != nullptr;
++        }
++        const PS2Runtime::RecompiledFunction *native = kernelAreaFunctionSlot(address);
++        return native != nullptr && *native != nullptr;
++    }
+@@ -1539,8 +1569 @@ bool PS2Runtime::hasFunction(uint32_t address) const
+-
+-    uint32_t slot = 0u;
+-    if (generatedFunctionTableSlot(address, slot))
+-    {
+-        return g_ps2RecompiledFunctionTable[slot] != nullptr;
+-    }
+-    const RecompiledFunction *native = kernelAreaFunctionSlot(address);
+-    return native != nullptr && *native != nullptr;
++    return staticFunctionAt(address);
+@@ -1769,0 +1793,38 @@ void PS2Runtime::flushMissesFile()
++void PS2Runtime::trustExecElfCrc32(uint32_t crc32)
++{
++    std::lock_guard<std::mutex> lock(m_execTrustMutex);
++    if (std::find(m_execTrustedCrc32.begin(), m_execTrustedCrc32.end(), crc32) == m_execTrustedCrc32.end())
++        m_execTrustedCrc32.push_back(crc32);
++}
++
++bool PS2Runtime::execElfTrusted(uint32_t crc32) const
++{
++    {
++        std::lock_guard<std::mutex> lock(m_execTrustMutex);
++        if (m_bootElfCrc32Valid && m_bootElfCrc32 == crc32)
++            return true;
++        if (std::find(m_execTrustedCrc32.begin(), m_execTrustedCrc32.end(), crc32) != m_execTrustedCrc32.end())
++            return true;
++    }
++    // PS2_EXEC_TRUSTED_CRC32=<hex>[,<hex>...] (with or without 0x), read on every exec: execs are rare.
++    const char *env = std::getenv("PS2_EXEC_TRUSTED_CRC32");
++    if (!env)
++        return false;
++    std::string_view list(env);
++    while (!list.empty())
++    {
++        const size_t comma = list.find(',');
++        std::string item(list.substr(0, comma));
++        list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1u);
++        item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) { return std::isspace(c) != 0; }),
++                   item.end());
++        if (item.empty())
++            continue;
++        char *end = nullptr;
++        const unsigned long value = std::strtoul(item.c_str(), &end, 16);
++        if (end && *end == '\0' && static_cast<uint32_t>(value) == crc32)
++            return true;
++    }
++    return false;
++}
++
+@@ -1914 +1974,0 @@ bool PS2Runtime::execPs2Elf(uint8_t *rdram,
+-    // Clear user EE RAM [0x00080000, PS2_RAM_SIZE) while keeping kernel space < 0x00080000 intact.
+@@ -1915,0 +1976,32 @@ bool PS2Runtime::execPs2Elf(uint8_t *rdram,
++
++    // [Fixer] Only code recompiled ahead of time can run. Stage the EE RAM this load would produce and ask what
++    // hasFunction() will answer at the entry afterwards: a registered overlay image that matches the staged bytes,
++    // or, for the boot ELF itself or a port-declared ELF (same file CRC32), the main function table. Anything else
++    // would run the boot ELF's functions over another program's memory, so refuse while EE RAM is still intact.
++    const uint32_t elfCrc32 = ~crc32Update(0xFFFFFFFFu, elfBytes.data(), elfBytes.size());
++    {
++        std::vector<uint8_t> staged(PS2_RAM_SIZE, 0u);
++        std::memcpy(staged.data(), rdram, kExecUserRamBase);
++        for (const ValidSegment &seg : segments)
++        {
++            if (!seg.scratch && seg.ph.filesz != 0u)
++                std::memcpy(staged.data() + seg.physAddr, elfBytes.data() + seg.ph.offset, seg.ph.filesz);
++        }
++        ps2_overlays::Lookup overlay{};
++        if (ps2_overlays::mayCover(header.entry))
++            overlay = ps2_overlays::resolve(staged.data(), header.entry);
++        const bool covered = overlay.resolution == ps2_overlays::Resolution::Found ||
++                             (overlay.resolution == ps2_overlays::Resolution::NotCovered &&
++                              execElfTrusted(elfCrc32) && staticFunctionAt(header.entry));
++        if (!covered)
++        {
++            std::cerr << "[exec] LoadExecPS2 refused " << filename << " (CRC32 0x" << std::hex << elfCrc32
++                      << ", entry 0x" << header.entry << std::dec
++                      << "): no recompiled code for this ELF. Recompile it as an [overlay] image and register it,"
++                      << " or, if the port's function table already holds it, declare its CRC32 with"
++                      << " PS2Runtime::trustExecElfCrc32 or PS2_EXEC_TRUSTED_CRC32" << std::endl;
++            return false;
++        }
++    }
++
++    // Clear user EE RAM [0x00080000, PS2_RAM_SIZE) while keeping kernel space < 0x00080000 intact.
+@@ -1979,0 +2072,9 @@ bool PS2Runtime::execPs2Entry(uint8_t *rdram,
++    if (!hasFunction(entry))
++    {
++        // [Fixer] ExecPS2 into code that was never recompiled would only reach the missing-function path after the
++        // old program's threads and state are gone; refuse while the caller can still handle the error.
++        std::cerr << "[exec] ExecPS2 refused entry 0x" << std::hex << entry << std::dec
++                  << ": no recompiled function there (add it as an entry point or register its overlay image)"
++                  << std::endl;
++        return false;
++    }
+@@ -2008,0 +2110,3 @@ bool PS2Runtime::execPs2Entry(uint8_t *rdram,
++    // The old program's SIF command handlers, packet slots and RPC servers/clients lived in its RAM and threads.
++    ps2_stubs::resetSifCmdStateForExec();
++    ps2_syscalls::resetEeRpcStateForExec();
+diff --git a/ps2xTest/src/ps2_overlay_tests.cpp b/ps2xTest/src/ps2_overlay_tests.cpp
+index eb3efeb..99f0480 100644
+--- a/ps2xTest/src/ps2_overlay_tests.cpp
++++ b/ps2xTest/src/ps2_overlay_tests.cpp
+@@ -6,0 +7 @@
++#include "Kernel/Stubs/SIF.h"
+@@ -24,0 +26,5 @@ using namespace ps2recomp;
++namespace ps2_syscalls
++{
++    bool findEeRpcServer(uint8_t *rdram, uint32_t sid, uint32_t &server, uint32_t &buff, uint32_t &cbuff);
++}
++
+@@ -136,0 +143,38 @@ namespace
++    // One PT_LOAD segment at `base` (filesz = payload size, memsz = 2x), entry at `entry`.
++    bool writeTestElf(const std::filesystem::path &path, uint32_t base, uint32_t entry, const std::vector<char> &payload)
++    {
++        ELFIO::elfio writer;
++        writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
++        writer.set_type(ELFIO::ET_EXEC);
++        writer.set_machine(ELFIO::EM_MIPS);
++        writer.set_entry(entry);
++        ELFIO::section *text = writer.sections.add(".text");
++        text->set_type(ELFIO::SHT_PROGBITS);
++        text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
++        text->set_addr_align(4);
++        text->set_address(base);
++        text->set_data(payload.data(), static_cast<ELFIO::Elf_Word>(payload.size()));
++        ELFIO::segment *seg = writer.segments.add();
++        seg->set_type(ELFIO::PT_LOAD);
++        seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
++        seg->set_virtual_address(base);
++        seg->set_physical_address(base);
++        seg->set_file_size(payload.size());
++        seg->set_memory_size(payload.size() * 2u);
++        seg->add_section_index(text->get_index(), text->get_addr_align());
++        return writer.save(path.string());
++    }
++
++    uint32_t fileCrc32(const std::filesystem::path &path)
++    {
++        const std::string bytes = readText(path);
++        uint32_t crc = 0xFFFFFFFFu;
++        for (unsigned char byte : bytes)
++        {
++            crc ^= byte;
++            for (int bit = 0; bit < 8; ++bit)
++                crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1u)) : (crc >> 1u);
++        }
++        return ~crc;
++    }
++
+@@ -700,0 +745,103 @@ void register_ps2_overlay_tests()
++
++        tc.Run("exec refuses code that was not recompiled and forgets the old program's SIF state", [](TestCase &t)
++        {
++            ps2_overlays::clear();
++            const PS2Runtime::IoPaths savedPaths = PS2Runtime::getIoPaths();
++            const std::filesystem::path dir = uniqueTempDir("ps2x-exec-coverage");
++            constexpr uint32_t kChildBase = 0x00340000u;
++            constexpr uint32_t kChildEntry = 0x00340010u;
++            constexpr uint32_t kNoCode = 0x00350000u;
++            constexpr uint32_t kCmdHandler = 0x00341000u;
++            constexpr uint32_t kRpcServerFn = 0x00341100u;
++            std::vector<char> payload(0x20u, 0);
++            std::memcpy(payload.data(), "UNTRUST1", 8u);
++            t.IsTrue(writeTestElf(dir / "other.elf", kChildBase, kChildEntry, payload), "child ELF written");
++            PS2Runtime::IoPaths ioPaths = savedPaths;
++            ioPaths.cdRoot = dir;
++            PS2Runtime::setIoPaths(ioPaths);
++
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
++            uint8_t *rdram = runtime.memory().getRDRAM();
++            R5900Context initCtx{};
++            initCtx.pc = 0x00100000u;
++            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
++            runtime.eeScheduler().reset(rdram, initCtx);
++            rdram[0x00200000u] = 0xA5u;
++
++            auto syscall = [&](uint32_t number, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, R5900Context &ctx) {
++                ctx.r[2] = _mm_setzero_si128();
++                ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(a0));
++                ctx.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(a1));
++                ctx.r[6] = _mm_set_epi64x(0, static_cast<int64_t>(a2));
++                ctx.r[7] = _mm_set_epi64x(0, static_cast<int64_t>(a3));
++                ps2_syscalls::dispatchNumericSyscall(number, rdram, &ctx, &runtime);
++                return static_cast<int32_t>(_mm_extract_epi32(ctx.r[2], 0));
++            };
++            constexpr uint32_t kPathAddr = 0x00190000u;
++            std::strcpy(reinterpret_cast<char *>(rdram + kPathAddr), "cdrom0:\\other.elf;1");
++
++            // An ELF that is neither the boot ELF, declared, nor covered by an overlay image is refused untouched.
++            R5900Context ctx{};
++            ctx.pc = 0x00100000u;
++            t.Equals(syscall(0x06u, kPathAddr, 0u, 0u, 0u, ctx), -1, "unrecompiled ELF is refused");
++            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "refusal leaves user RAM alone");
++            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), 0u, "refusal loads nothing");
++
++            // Declaring the CRC32 is not enough while the function table has nothing at the entry.
++            runtime.trustExecElfCrc32(fileCrc32(dir / "other.elf"));
++            t.Equals(syscall(0x06u, kPathAddr, 0u, 0u, 0u, ctx), -1, "declared ELF without code at its entry is refused");
++            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0xA5u, "user RAM still intact");
++
++            // ExecPS2 into an address with no function is refused before anything is reset.
++            t.Equals(syscall(0x07u, kNoCode, 0u, 0u, 0u, ctx), -1, "ExecPS2 without a function at the entry is refused");
++            t.Equals(ctx.pc, 0x00100000u, "refused ExecPS2 leaves the caller's pc");
++
++            // The old program's SIF command handler and EE RPC server, to be forgotten by the exec below.
++            auto noop = [](uint8_t *, R5900Context *c, PS2Runtime *) { c->pc = 0u; };
++            t.IsTrue(runtime.registerFunction(kCmdHandler, +noop), "command handler function registers");
++            t.IsTrue(runtime.registerFunction(kRpcServerFn, +noop), "RPC server function registers");
++            R5900Context sif{};
++            sif.r[4] = _mm_set_epi64x(0, 0x12);
++            sif.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(kCmdHandler));
++            sif.r[6] = _mm_setzero_si128();
++            ps2_stubs::sceSifAddCmdHandler(rdram, &sif, &runtime);
++            constexpr uint32_t kQd = 0x00028000u;
++            constexpr uint32_t kSd = 0x00028100u;
++            constexpr uint32_t kSid = 0x20000777u;
++            constexpr uint32_t kStack = 0x00080000u;
++            ps2_syscalls::SifInitRpc(rdram, &sif, &runtime);
++            sif.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kQd));
++            sif.r[5] = _mm_set_epi64x(0, 1);
++            ps2_syscalls::SifSetRpcQueue(rdram, &sif, &runtime);
++            std::memset(rdram + kStack + 0x10u, 0, 8u);
++            std::memcpy(rdram + kStack + 0x18u, &kQd, 4u);
++            sif.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(kStack));
++            sif.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kSd));
++            sif.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(kSid));
++            sif.r[6] = _mm_set_epi64x(0, static_cast<int64_t>(kRpcServerFn));
++            sif.r[7] = _mm_set_epi64x(0, 0x00028300);
++            ps2_syscalls::SifRegisterRpc(rdram, &sif, &runtime);
++            uint32_t server = 0u, buff = 0u, cbuff = 0u;
++            t.IsTrue(ps2_syscalls::findEeRpcServer(rdram, kSid, server, buff, cbuff), "EE RPC server registered");
++
++            // With a function at the entry, the declared ELF is accepted, loaded, and the old SIF state is gone.
++            auto childFn = [](uint8_t *, R5900Context *c, PS2Runtime *) { c->pc = 0u; };
++            t.IsTrue(runtime.registerFunction(kChildEntry, +childFn), "child entry function registers");
++            t.Equals(syscall(0x06u, kPathAddr, 0u, 0u, 0u, ctx), 0, "declared ELF with code at its entry is accepted");
++            t.Equals(ctx.pc, kChildEntry, "control moves to the child entry");
++            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), static_cast<uint32_t>('U'), "child image loaded");
++            t.Equals(static_cast<uint32_t>(rdram[0x00200000u]), 0u, "old user RAM cleared");
++            const uint8_t packet[16] = {};
++            t.IsFalse(ps2_stubs::dispatchSifCommand(rdram, &runtime, 0x12u, packet, sizeof(packet)),
++                      "old SIF command handler is forgotten");
++            t.IsFalse(ps2_syscalls::findEeRpcServer(rdram, kSid, server, buff, cbuff), "old EE RPC server is forgotten");
++
++            runtime.registerFunction(kCmdHandler, nullptr);
++            runtime.registerFunction(kRpcServerFn, nullptr);
++            runtime.registerFunction(kChildEntry, nullptr);
++            ps2_overlays::clear();
++            PS2Runtime::setIoPaths(savedPaths);
++            std::error_code ignored;
++            std::filesystem::remove_all(dir, ignored);
++        });
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index a627ba8..9062956 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -10,0 +11 @@
++#include "ps2x/iop/iop_subsystem.h"
+@@ -12,0 +14,2 @@
++#include <atomic>
++#include <thread>
+@@ -1390 +1393 @@ void register_ps2_runtime_io_tests()
+-            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'K', "SLKA maps to K");
++            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'H', "SLKA maps to the Asia zone H (no ROMVER K)");
+@@ -1408 +1411 @@ void register_ps2_runtime_io_tests()
+-            t.Equals(static_cast<char>(romver[4]), 'K', "fallback disc boot name sets ROMVER region K");
++            t.Equals(static_cast<char>(romver[4]), 'H', "fallback disc boot name sets ROMVER region H");
+@@ -1564,0 +1568,135 @@ void register_ps2_runtime_io_tests()
++
++        tc.Run("IOP->EE RPC posted from the IOP thread runs once, is withdrawn on timeout, and survives a throwing server", [](TestCase &t)
++        {
++            TestContext test;
++            t.IsTrue(test.runtime.memory().initialize(), "initialize runtime memory");
++            uint8_t *rdram = test.runtime.memory().getRDRAM();
++
++            constexpr uint32_t kQdAddr = 0x00029000u;
++            constexpr uint32_t kSdEcho = 0x00029100u;
++            constexpr uint32_t kSdThrow = 0x00029180u;
++            constexpr uint32_t kEchoBuf = 0x00029300u;
++            constexpr uint32_t kThrowBuf = 0x00029400u;
++            constexpr uint32_t kEchoFn = 0x00124000u;
++            constexpr uint32_t kThrowFn = 0x00124100u;
++            constexpr uint32_t kStack = 0x00080000u;
++            static std::atomic<uint32_t> s_echoRuns{0u};
++            static std::atomic<uint32_t> s_throwRuns{0u};
++            s_echoRuns = 0u;
++            s_throwRuns = 0u;
++
++            test.runtime.registerFunction(kEchoFn, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *) {
++                s_echoRuns.fetch_add(1u);
++                const uint32_t buf = ::getRegU32(ctx, 5);
++                writeGuestU32(ram, buf, readGuestU32(ram, buf) + 1u);
++                setRegU32(*ctx, 2, buf);
++                ctx->pc = ::getRegU32(ctx, 31);
++            });
++            test.runtime.registerFunction(kThrowFn, [](uint8_t *, R5900Context *, PS2Runtime *) {
++                s_throwRuns.fetch_add(1u);
++                throw std::runtime_error("server left through the dispatcher");
++            });
++
++            SifInitRpc(rdram, &test.ctx, &test.runtime);
++            setRegU32(test.ctx, 4, kQdAddr);
++            setRegU32(test.ctx, 5, 1u);
++            SifSetRpcQueue(rdram, &test.ctx, &test.runtime);
++            setRegU32(test.ctx, 29, kStack);
++            writeGuestU32(rdram, kStack + 0x10u, 0u);
++            writeGuestU32(rdram, kStack + 0x14u, 0u);
++            writeGuestU32(rdram, kStack + 0x18u, kQdAddr);
++            const std::pair<uint32_t, uint32_t> servers[] = {{kSdEcho, kEchoFn}, {kSdThrow, kThrowFn}};
++            uint32_t sid = 0x20000560u;
++            for (const auto &[sd, fn] : servers)
++            {
++                setRegU32(test.ctx, 4, sd);
++                setRegU32(test.ctx, 5, sid++);
++                setRegU32(test.ctx, 6, fn);
++                setRegU32(test.ctx, 7, sd == kSdEcho ? kEchoBuf : kThrowBuf);
++                SifRegisterRpc(rdram, &test.ctx, &test.runtime);
++            }
++
++            PS2IopHostAdapter host(test.runtime);
++            host.setPostSifCommands(true);
++            struct CallResult
++            {
++                std::atomic<bool> finished{false};
++                bool ok = false;
++                uint32_t reply = 0u;
++                size_t replySize = 0u;
++            };
++            auto callFromIop = [&host](uint32_t sd, uint32_t value, CallResult &result) {
++                return std::thread([&host, sd, value, &result]() {
++                    ps2x::iop::IopThreadScopeForTests iopThread;
++                    result.ok = host.callEeRpcServer(sd, 3u, &value, sizeof(value), &result.reply, sizeof(result.reply),
++                                                     result.replySize);
++                    result.finished = true;
++                });
++            };
++            auto waitForQueued = [&host](size_t count) {
++                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++                while (host.postedRpcCallCount() < count && std::chrono::steady_clock::now() < deadline)
++                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                return host.postedRpcCallCount() >= count;
++            };
++
++            // 1. A queued call runs once on the EE side and its reply reaches the IOP thread.
++            host.setPostedRpcTimeout(std::chrono::seconds(5));
++            {
++                CallResult result;
++                std::thread iop = callFromIop(kSdEcho, 41u, result);
++                t.IsTrue(waitForQueued(1u), "the IOP thread queues the call instead of running it");
++                t.Equals(s_echoRuns.load(), 0u, "nothing runs before the EE thread drains");
++                host.drainPosted();
++                iop.join();
++                t.IsTrue(result.ok, "drained call succeeds");
++                t.Equals(result.reply, 42u, "reply comes from the EE server");
++                t.Equals(result.replySize, sizeof(uint32_t), "reply size");
++                t.Equals(s_echoRuns.load(), 1u, "server ran once");
++            }
++
++            // 2. A call the EE thread never started is withdrawn on timeout and does not run on a later drain.
++            host.setPostedRpcTimeout(std::chrono::milliseconds(20));
++            {
++                CallResult result;
++                std::thread iop = callFromIop(kSdEcho, 7u, result);
++                iop.join();
++                t.IsFalse(result.ok, "timed-out call fails on the IOP side");
++                host.drainPosted();
++                t.Equals(s_echoRuns.load(), 1u, "withdrawn call never runs");
++                t.Equals(host.postedRpcCallCount(), static_cast<size_t>(0u), "drain discards the withdrawn call");
++            }
++
++            // 3. A server that leaves through an exception fails its own call; the calls queued behind it go back to
++            // the queue and run on the next drain.
++            host.setPostedRpcTimeout(std::chrono::seconds(5));
++            {
++                CallResult first;
++                CallResult second;
++                std::thread iopFirst = callFromIop(kSdThrow, 1u, first);
++                t.IsTrue(waitForQueued(1u), "throwing call queued");
++                std::thread iopSecond = callFromIop(kSdEcho, 99u, second);
++                t.IsTrue(waitForQueued(2u), "second call queued behind it");
++                bool threw = false;
++                try
++                {
++                    host.drainPosted();
++                }
++                catch (const std::runtime_error &)
++                {
++                    threw = true;
++                }
++                t.IsTrue(threw, "the server's exception leaves drainPosted");
++                iopFirst.join();
++                t.IsFalse(first.ok, "the interrupted call fails");
++                t.Equals(s_throwRuns.load(), 1u, "throwing server ran once");
++                t.Equals(host.postedRpcCallCount(), static_cast<size_t>(1u), "the call behind it is back in the queue");
++                t.IsFalse(second.finished.load(), "the call behind it is still waiting");
++                host.drainPosted();
++                iopSecond.join();
++                t.IsTrue(second.ok, "requeued call succeeds");
++                t.Equals(second.reply, 100u, "requeued call reply");
++                t.Equals(s_echoRuns.load(), 2u, "requeued call ran once");
++            }
++            host.setPostSifCommands(false);
++        });

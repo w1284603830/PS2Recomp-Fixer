@@ -15,6 +15,20 @@ namespace ps2x::iop
     // [DoD] True on the thread that runs the IOP in threaded mode (KillzoneRecomp patch 0015).
     [[nodiscard]] bool onIopThread() noexcept;
 
+    // Tests only: marks the calling thread as the IOP thread for the guard's lifetime, so host code takes its
+    // threaded-mode paths (for example the posted IOP->EE RPC queue) without a running IOP thread.
+    class IopThreadScopeForTests
+    {
+    public:
+        IopThreadScopeForTests() noexcept;
+        ~IopThreadScopeForTests();
+        IopThreadScopeForTests(const IopThreadScopeForTests &) = delete;
+        IopThreadScopeForTests &operator=(const IopThreadScopeForTests &) = delete;
+
+    private:
+        bool m_previous = false;
+    };
+
     class IopSubsystem
     {
     public:

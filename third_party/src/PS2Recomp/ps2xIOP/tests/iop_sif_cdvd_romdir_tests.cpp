@@ -685,10 +685,25 @@ namespace
         call(0x80000595u, 0x0Du, 16u, 4u);
         require(host.iopShadow[0x1000u] == 0xA1u, "CDVDFSV IOP read payload mismatch");
 
-        // Huge bad count must clamp cleanly without OOM.
+        // Huge bad count must clamp cleanly without OOM; the readable sectors arrive, the rest is a read error.
         setNCmd(disc_test::payload, 0x7FFFFFFFu, kData, 0u);
         call(0x80000595u, 0x01u, 16u, 4u);
         require(host.guest[kData] == 0xA1u, "CDVDFSV clamped EE read mismatch");
+        call(0x80000593u, 0x04u, 0u, 4u);
+        require(host.guestWord(kRecv) == 0x30u, "read past the end of the disc must report SCECdErREAD");
+
+        // A read that fails outright writes nothing; the next good read clears the error.
+        const uint32_t pastEnd = static_cast<uint32_t>(std::filesystem::file_size(isoPath) / disc_test::sector) + 8u;
+        host.guest[kData + 0x10000u] = 0x5Cu;
+        setNCmd(pastEnd, 1u, kData + 0x10000u, 0u);
+        call(0x80000595u, 0x01u, 16u, 4u);
+        require(host.guest[kData + 0x10000u] == 0x5Cu, "failed read must not write zero-filled data");
+        call(0x80000593u, 0x04u, 0u, 4u);
+        require(host.guestWord(kRecv) == 0x30u, "failed read must report SCECdErREAD");
+        setNCmd(disc_test::payload, 1u, kData, 0u);
+        call(0x80000595u, 0x01u, 16u, 4u);
+        call(0x80000593u, 0x04u, 0u, 4u);
+        require(host.guestWord(kRecv) == 0u, "a good read clears the error");
     }
 
     void testRomdirParser()

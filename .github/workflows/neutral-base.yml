@@ -39,6 +39,8 @@ jobs:
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: core.autocrlf
           GIT_CONFIG_VALUE_0: "false"
+          # build/boundaries includes tools/chdunpack, so a missing binary is a failure here, not a skip.
+          PS2_REQUIRE_CHDUNPACK: "1"
         run: >-
           python -m unittest
           tests.test_upstream_patch

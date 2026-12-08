@@ -81,9 +81,9 @@ namespace
             return 'E';
         if (code == "SLPS" || code == "SCPS" || code == "SLPM" || code == "SCPM" || code == "PAPX")
             return 'J';
-        if (code == "SLKA" || code == "SCKA")
-            return 'K';
-        if (code == "SLAJ" || code == "SCAJ")
+        // [Fixer] ROMVER has no Korea letter: PCSX2's BiosTools.cpp knows J, A, E, H, C, T, X and P only, so a 'K'
+        // would read as an unknown zone (region 0, Japan). Korean and Asian consoles both use the Asia zone, 'H'.
+        if (code == "SLKA" || code == "SCKA" || code == "SLAJ" || code == "SCAJ")
             return 'H';
         return '\0';
     }

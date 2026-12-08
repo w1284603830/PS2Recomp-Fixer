@@ -8,8 +8,11 @@
 #include "ps2_stubs.h"
 #include "ps2_host_os.h"
 #include "ps2x/iop/ps2_cdvd.h"
+#include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ee_scheduler.h"
 
+#include <atomic>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -1387,7 +1390,7 @@ void register_ps2_runtime_io_tests()
             t.Equals(PS2RomDevice::deriveRegionFromBootName("SLES_541.23"), 'E', "SLES maps to E");
             t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPS_256.01"), 'J', "SLPS maps to J");
             t.Equals(PS2RomDevice::deriveRegionFromBootName("SLPM_662.75"), 'J', "SLPM maps to J");
-            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'K', "SLKA maps to K");
+            t.Equals(PS2RomDevice::deriveRegionFromBootName("SLKA_250.01"), 'H', "SLKA maps to the Asia zone H (no ROMVER K)");
             t.Equals(PS2RomDevice::deriveRegionFromBootName("SLAJ_250.01"), 'H', "SLAJ maps to H");
             t.Equals(PS2RomDevice::deriveRegionFromBootName("cdrom0:\\SLPM_662.75;1"), 'J', "cdrom0 prefix stripped");
             t.Equals(PS2RomDevice::deriveRegionFromBootName("unknown.elf"), 'A', "unknown prefix defaults to A");
@@ -1405,7 +1408,7 @@ void register_ps2_runtime_io_tests()
             // Fallback boot name from SYSTEM.CNF applies when elfName has no standard prefix.
             t.IsTrue(rom.configure({"boot.elf", 0u, 0u}, nullptr, "cdrom0:\\SLKA_250.01;1"), "configure fallback boot name");
             t.IsTrue(rom.readFile("rom0:ROMVER", romver) && romver.size() == 14u, "read fallback ROMVER");
-            t.Equals(static_cast<char>(romver[4]), 'K', "fallback disc boot name sets ROMVER region K");
+            t.Equals(static_cast<char>(romver[4]), 'H', "fallback disc boot name sets ROMVER region H");
 
             // Explicit profile must still win over derived region!
             PS2RomProfile explicitProfile;
@@ -1561,6 +1564,141 @@ void register_ps2_runtime_io_tests()
                      "PS2IopHostAdapter::callEeRpcServer should invoke EE server function");
             t.Equals(replySize, sizeof(outWord), "EE server reply size mismatch");
             t.Equals(outWord, magic ^ 0xA5A5A5A5u, "EE server transformed reply mismatch");
+        });
+
+        tc.Run("IOP->EE RPC posted from the IOP thread runs once, is withdrawn on timeout, and survives a throwing server", [](TestCase &t)
+        {
+            TestContext test;
+            t.IsTrue(test.runtime.memory().initialize(), "initialize runtime memory");
+            uint8_t *rdram = test.runtime.memory().getRDRAM();
+
+            constexpr uint32_t kQdAddr = 0x00029000u;
+            constexpr uint32_t kSdEcho = 0x00029100u;
+            constexpr uint32_t kSdThrow = 0x00029180u;
+            constexpr uint32_t kEchoBuf = 0x00029300u;
+            constexpr uint32_t kThrowBuf = 0x00029400u;
+            constexpr uint32_t kEchoFn = 0x00124000u;
+            constexpr uint32_t kThrowFn = 0x00124100u;
+            constexpr uint32_t kStack = 0x00080000u;
+            static std::atomic<uint32_t> s_echoRuns{0u};
+            static std::atomic<uint32_t> s_throwRuns{0u};
+            s_echoRuns = 0u;
+            s_throwRuns = 0u;
+
+            test.runtime.registerFunction(kEchoFn, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *) {
+                s_echoRuns.fetch_add(1u);
+                const uint32_t buf = ::getRegU32(ctx, 5);
+                writeGuestU32(ram, buf, readGuestU32(ram, buf) + 1u);
+                setRegU32(*ctx, 2, buf);
+                ctx->pc = ::getRegU32(ctx, 31);
+            });
+            test.runtime.registerFunction(kThrowFn, [](uint8_t *, R5900Context *, PS2Runtime *) {
+                s_throwRuns.fetch_add(1u);
+                throw std::runtime_error("server left through the dispatcher");
+            });
+
+            SifInitRpc(rdram, &test.ctx, &test.runtime);
+            setRegU32(test.ctx, 4, kQdAddr);
+            setRegU32(test.ctx, 5, 1u);
+            SifSetRpcQueue(rdram, &test.ctx, &test.runtime);
+            setRegU32(test.ctx, 29, kStack);
+            writeGuestU32(rdram, kStack + 0x10u, 0u);
+            writeGuestU32(rdram, kStack + 0x14u, 0u);
+            writeGuestU32(rdram, kStack + 0x18u, kQdAddr);
+            const std::pair<uint32_t, uint32_t> servers[] = {{kSdEcho, kEchoFn}, {kSdThrow, kThrowFn}};
+            uint32_t sid = 0x20000560u;
+            for (const auto &[sd, fn] : servers)
+            {
+                setRegU32(test.ctx, 4, sd);
+                setRegU32(test.ctx, 5, sid++);
+                setRegU32(test.ctx, 6, fn);
+                setRegU32(test.ctx, 7, sd == kSdEcho ? kEchoBuf : kThrowBuf);
+                SifRegisterRpc(rdram, &test.ctx, &test.runtime);
+            }
+
+            PS2IopHostAdapter host(test.runtime);
+            host.setPostSifCommands(true);
+            struct CallResult
+            {
+                std::atomic<bool> finished{false};
+                bool ok = false;
+                uint32_t reply = 0u;
+                size_t replySize = 0u;
+            };
+            auto callFromIop = [&host](uint32_t sd, uint32_t value, CallResult &result) {
+                return std::thread([&host, sd, value, &result]() {
+                    ps2x::iop::IopThreadScopeForTests iopThread;
+                    result.ok = host.callEeRpcServer(sd, 3u, &value, sizeof(value), &result.reply, sizeof(result.reply),
+                                                     result.replySize);
+                    result.finished = true;
+                });
+            };
+            auto waitForQueued = [&host](size_t count) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (host.postedRpcCallCount() < count && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return host.postedRpcCallCount() >= count;
+            };
+
+            // 1. A queued call runs once on the EE side and its reply reaches the IOP thread.
+            host.setPostedRpcTimeout(std::chrono::seconds(5));
+            {
+                CallResult result;
+                std::thread iop = callFromIop(kSdEcho, 41u, result);
+                t.IsTrue(waitForQueued(1u), "the IOP thread queues the call instead of running it");
+                t.Equals(s_echoRuns.load(), 0u, "nothing runs before the EE thread drains");
+                host.drainPosted();
+                iop.join();
+                t.IsTrue(result.ok, "drained call succeeds");
+                t.Equals(result.reply, 42u, "reply comes from the EE server");
+                t.Equals(result.replySize, sizeof(uint32_t), "reply size");
+                t.Equals(s_echoRuns.load(), 1u, "server ran once");
+            }
+
+            // 2. A call the EE thread never started is withdrawn on timeout and does not run on a later drain.
+            host.setPostedRpcTimeout(std::chrono::milliseconds(20));
+            {
+                CallResult result;
+                std::thread iop = callFromIop(kSdEcho, 7u, result);
+                iop.join();
+                t.IsFalse(result.ok, "timed-out call fails on the IOP side");
+                host.drainPosted();
+                t.Equals(s_echoRuns.load(), 1u, "withdrawn call never runs");
+                t.Equals(host.postedRpcCallCount(), static_cast<size_t>(0u), "drain discards the withdrawn call");
+            }
+
+            // 3. A server that leaves through an exception fails its own call; the calls queued behind it go back to
+            // the queue and run on the next drain.
+            host.setPostedRpcTimeout(std::chrono::seconds(5));
+            {
+                CallResult first;
+                CallResult second;
+                std::thread iopFirst = callFromIop(kSdThrow, 1u, first);
+                t.IsTrue(waitForQueued(1u), "throwing call queued");
+                std::thread iopSecond = callFromIop(kSdEcho, 99u, second);
+                t.IsTrue(waitForQueued(2u), "second call queued behind it");
+                bool threw = false;
+                try
+                {
+                    host.drainPosted();
+                }
+                catch (const std::runtime_error &)
+                {
+                    threw = true;
+                }
+                t.IsTrue(threw, "the server's exception leaves drainPosted");
+                iopFirst.join();
+                t.IsFalse(first.ok, "the interrupted call fails");
+                t.Equals(s_throwRuns.load(), 1u, "throwing server ran once");
+                t.Equals(host.postedRpcCallCount(), static_cast<size_t>(1u), "the call behind it is back in the queue");
+                t.IsFalse(second.finished.load(), "the call behind it is still waiting");
+                host.drainPosted();
+                iopSecond.join();
+                t.IsTrue(second.ok, "requeued call succeeds");
+                t.Equals(second.reply, 100u, "requeued call reply");
+                t.Equals(s_echoRuns.load(), 2u, "requeued call ran once");
+            }
+            host.setPostSifCommands(false);
         });
     });
 }

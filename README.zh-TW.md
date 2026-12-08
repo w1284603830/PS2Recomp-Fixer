@@ -23,17 +23,17 @@
   - 選用 SIO2 `0x81` 原始 8 MiB `.ps2` 記憶卡（`PS2_SIO2_MC0`／`PS2_SIO2_MC1`），使用查表法 ECC（無須 `POPCNT`）、原子落盤、損毀復原與輪替備份，並附獨立唯讀 `mcfs` 記憶卡檔案系統讀取器。
 - **IPU 與影片節奏**：硬體 IPU（`IDEC`／`BDEC`／`VDEC`／`CSC`）支援 `libmpeg`／Sofdec 播放，HLE MPEG 走 FFmpeg，並提供選用的畫面節奏控制（`PS2_PACE`）。
 - **EE 核心、多 ELF 與 Overlay**：
-  - 完整 EE 排程器：執行緒優先度、`Suspend`/`Wakeup` 回傳值、`DI`/`EI` 臨界區、被遮罩中斷保留、真實時間 NTSC 59.94 Hz VBlank、獨立中斷堆疊，以及多 ELF 系統呼叫 `LoadExecPS2`（`0x06`）與 `ExecPS2`（`0x07`）（先完整驗證 ELF 與拒絕 `rom0:` 才清除使用者 RAM、載入區段與封送 `argc`/`argv`）。
+  - 完整 EE 排程器：執行緒優先度、`Suspend`/`Wakeup` 回傳值、`DI`/`EI` 臨界區、被遮罩中斷保留、真實時間 NTSC 59.94 Hz VBlank、獨立中斷堆疊，以及多 ELF 系統呼叫 `LoadExecPS2`（`0x06`）與 `ExecPS2`（`0x07`）（先完整驗證 ELF、拒絕 `rom0:`，並確認目標有預先重編譯的程式碼：開機 ELF 本身、以 `trustExecElfCrc32`／`PS2_EXEC_TRUSTED_CRC32` 宣告的 CRC32，或與載入內容相符的已註冊 overlay 映像；不符合就在動到 EE RAM 之前拒絕，之後才清除使用者 RAM、載入區段與封送 `argc`/`argv`）。
   - 執行期動態程式碼覆蓋層（`ps2_overlays`、`ps2_recomp` `[overlay]` 模式），依 RAM 現場簽章動態派發。
   - `native = ["名稱@0x位址"]` 選取器，保護與 SDK 同名的遊戲自訂函式不被替換。
 - **IOP、SIF 與光碟系統**：
   - 獨立執行緒 IOP、核心臨界區、`thmsgbx` 信箱、統一 `sysmem`/`loadcore` 記憶體池、Scratchpad 邊界安全 SIF 傳輸、IOP 反向呼叫 EE `sceSifCallRpc`（`sifcmd` #16）、每客戶端 NOWAIT 重疊追蹤，以及 `IOPRP` ROMDIR 診斷解析。
-  - EE／IOP 共用執行期光碟讀取器（`Ps2DiscImage`），原生支援 **ISO、BIN+CUE、CSO v1/v2 與 CHD v5**（deflate／LZMA／Huffman／FLAC／Zstd）、雙層 **DVD9**、換碟、UTC+9 日本時間完整進位、選用 HLE `CDVDFSV`，以及依光碟開機前綴／`SYSTEM.CNF` 自動推導 `rom0:ROMVER` 區碼。
+  - EE／IOP 共用執行期光碟讀取器（`Ps2DiscImage`），原生支援 **ISO、BIN+CUE、CSO v1/v2 與 CHD v5**（deflate／LZMA／Huffman／FLAC／Zstd）、雙層 **DVD9**、換碟、UTC+9 日本時間完整進位、選用 HLE `CDVDFSV`（讀取失敗經 `sceCdGetError` 回報），以及依光碟開機前綴／`SYSTEM.CNF` 自動推導 `rom0:ROMVER` 區碼。
 
 ### 移植流程、探索與診斷工具
 - **零外部相依光碟與補丁工具組**：`tools/new_port.py`（支援 ISO／BIN+CUE／CSO／CHD 與 `--pnach`）、`tools/iso_extract.py`、`tools/chdunpack/`（C++20 多執行緒 CHD v5 解包器）、`tools/ps2_disc_toolkit/`（支援 `PS2PACK1`/`PS2PACK2` 封裝與檢驗）、`tools/pnach.py`（PCSX2 ELF CRC、離線 `.pnach` 套用與執行期開關匯出）。
-- **遺漏 PC 收集與無頭探索**：`PS2_MISSES_FILE`／`--misses` 去重紀錄遺漏重編譯目標 PC 並標註所屬 overlay、中立 `PS2_RAM_DUMP*` 別名，以及離線輔助工具 `tools/explore_capture.py`（`run`、`merge-misses`、`inspect-ram` 含 MIPS 函式序言掃描）。
-- **離線優先 `ps2autotests` 測試框架**：`tools/run_ps2autotests.py`（預設零網路、僅顯式 `--fetch` 下載鎖定版本的 `unknownbrackets/ps2autotests`），自動過濾執行期日誌、產生 unified diff、`--known-diff`、`--reclassify` 與 Markdown 摘要。
+- **遺漏 PC 收集與無頭探索**：`PS2_MISSES_FILE`／`--misses` 去重紀錄遺漏重編譯目標 PC 並標註所屬 overlay、中立 `PS2_RAM_DUMP*` 別名，以及離線輔助工具 `tools/explore_capture.py`（`run`、`merge-misses`、可選擇執行重建指令並寫入 `recomp.toml` `entry_points` 的 `apply-misses`、`inspect-ram` 含 MIPS 函式序言掃描）。
+- **離線優先 `ps2autotests` 測試框架**：`tools/run_ps2autotests.py`（預設零網路、僅顯式 `--fetch` 下載鎖定版本的 `unknownbrackets/ps2autotests`），每個測試可用 `--prepare-cmd` 先重編譯與建置，自動過濾執行期日誌、產生 unified diff、`--known-diff`、`--reclassify` 與 Markdown 摘要。靜態重編譯器只能執行建置時納入的程式碼，因此每個測試 ELF 都要各自重編譯與建置。
 - **選用金手指與修改器（預設屏蔽編出）**：F2 `cheats.ini` 面板（`-DPS2X_ENABLE_CHEAT_MENU=ON`）與 F3 移植自訂修改器（`-DPS2X_ENABLE_TRAINER=ON`），倉庫本身不附任何遊戲金手指。
 - **主機端最佳化**：UTF-8 程序代碼頁、日誌家目錄路徑隱碼（`ps2_hide_home.h`）、單一 deadline 限幀器，以及 `tools/perf/` 效能與 ISA 掃描腳本。
 
@@ -150,7 +150,7 @@ python -I tools/new_port.py --iso D:\games\MyGame.chd --out D:\ports\mygame --ti
 2. **選用靜態 `.pnach` 補丁**：使用 `python tools/pnach.py ...`（或透過 `tools/new_port.py --pnach`）。
 3. **建立函式表與辨識 SDK**：以 Ghidra（`ps2xRecomp/tools/ghidra/ExportPS2Functions.java`）匯出函式，依該遊戲 ELF 區段核對並用 `ps2_analyzer` + `tools/merge_stubs.py` 合併。原參考遊戲的固定範圍腳本已移至 `examples/dod_runner/tools/`，需改為目標遊戲自身範圍後使用（[tools/README.md](tools/README.md)）。
 4. **重編譯與同步**：執行 `ps2_recomp <設定.toml>`（動態覆蓋層或 `LoadExecPS2` 鏈結之次要 ELF 可用 `[overlay]` 模式），再以 `tools/sync_generated*.py` 同步進 `ps2xRuntime/src/runner/`。
-5. **探索與補齊遺漏目標 PC**：執行時加上 `--misses misses.txt`（或 `PS2_MISSES_FILE`），或用 `python tools/explore_capture.py run ...` 進行限時探索，以 `merge-misses --format toml` 彙整目標位址，並用 `inspect-ram --scan-mips` 檢視 RAM 傾印與產生 `[overlay]` 範本。
+5. **探索與補齊遺漏目標 PC**：執行時加上 `--misses misses.txt`（或 `PS2_MISSES_FILE`），或用 `python tools/explore_capture.py run ...` 進行限時探索，以 `apply-misses <recomp.toml> <misses...> [--rebuild-cmd "..."]` 把主 ELF 的遺漏位址寫入 `recomp.toml`（或用 `merge-misses --format toml` 只列出），重複到不再出現新的遺漏，並用 `inspect-ram --scan-mips` 檢視 RAM 傾印與產生 `[overlay]` 範本。
 6. **設定 `main.cpp` 與 `game.ini`**：複製 `examples/generic_runner/main.cpp`，依 [docs/GAME_PORTING.md](docs/GAME_PORTING.md) 傳入該遊戲專屬的 `gs_options`、`gparam`、成功 `loadELF` 後套用的 IPU／MPEG／字型設定、`dodKzvuInstall(runtime, "microvu")`，以及選用的 `PS2_VU0_BACKEND`、`PS2_AUDIO_STRETCH`、`PS2_PACE`、`PS2_SIO2_MC0`/`PS2_SIO2_MC1`。
 7. **部署必要檔案於執行檔旁**：`pcsx2gs.dll`、`resources\`（取自 `third_party/src/pcsx2gs/pcsx2-gs/resources`）、`SDL2.dll`（`third_party/src/SDL2-2.30.9/lib/x64`）、建置複製的 FFmpeg DLL，以及你合法取得的遊戲媒體。
 
@@ -158,16 +158,16 @@ python -I tools/new_port.py --iso D:\games\MyGame.chd --out D:\ports\mygame --ti
 
 ## 測試與驗證
 
-2026-12-07 於本地 Windows／MSVC `main` 分支之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
+2026-12-08 於本地 Windows／MSVC 審查修正分支 `maint/20261208-review-fixes` 之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
 
-| 測試套件 | 結果（2026-12-07） |
+| 測試套件 | 結果（2026-12-08） |
 |---|---|
-| `ps2x_tests`（`build_all.ps1`） | **495 項／471 通過／24 項既有具名例外／0 新增失敗** |
+| `ps2x_tests`（`build_all.ps1`） | **497 項／473 通過／24 項既有具名例外／0 新增失敗** |
 | `ps2xIOP` 套件（整合與獨立 `build/iop`） | **9／9 全數通過**（emulator、imports、compat 18/18、import version 6/6、SPU2、mailbox 6/6、SIF DMA/intr 10/10、SIO2 MC/2P 2/2、SIF/CDVD/ROMDIR 5/5） |
 | GS 快取測試 | **45／45 通過** |
 | 邊界測試 CTest（`build/boundaries`） | **89／89 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P） |
-| 離線 Python 測試（`unittest discover -s tests`） | **85 項 Windows 可執行測試全過、0 失敗**（199 項 Linux `g++`／UBSan／ASan 測試由 CI `headless` 執行）；含 **23／23** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`） |
-| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試） |
+| 離線 Python 測試（`unittest discover -s tests`） | **88 項 Windows 可執行測試全過、0 失敗**（199 項 Linux `g++`／UBSan／ASan 測試在 Windows 跳過，只在 CI `headless` 執行）；含 **24／24** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`） |
+| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)。2026-12-07 在 `main` 上的執行失敗（`windows-boundaries`、`headless`），修正在本分支，Linux 結果要等 CI 實際執行後才知道（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
 
 > **證據邊界聲明**：基底建置、合成單元測試與空 runner 通過僅代表共用機制正確，不能代替實際遊戲流程、畫面與聽感驗收，亦不保證其他顯卡或遊戲相容。各遊戲驗收請遵循 [docs/REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)（[English](docs/REGRESSION_TESTING.md)）、[docs/NEUTRAL_BASE_MIGRATION.md](docs/NEUTRAL_BASE_MIGRATION.md)、[docs/PARTICLE_EDGE_PROFILES.md](docs/PARTICLE_EDGE_PROFILES.md) 與 [docs/HOST_TIMING.md](docs/HOST_TIMING.md)。
 

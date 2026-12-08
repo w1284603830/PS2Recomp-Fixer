@@ -3,6 +3,7 @@
 #include "ps2x/iop/iop_host.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -111,6 +112,11 @@ public:
     // drainPosted() (EE thread) applies the queue in order. See ps2_iop_post.h.
     void setPostSifCommands(bool enable);
     void drainPosted();
+    // How long an IOP->EE RPC call posted from the IOP thread waits for the EE thread (default 250 ms). A call the EE
+    // has not started by then is withdrawn and never runs; one it is running finishes there but its reply is dropped.
+    // Either way the IOP sees a failed call. Tests shorten it.
+    void setPostedRpcTimeout(std::chrono::milliseconds timeout);
+    size_t postedRpcCallCount(); // calls queued for the EE thread, withdrawn ones included until the next drain
 
 private:
     friend class CallScope;
@@ -125,16 +131,26 @@ private:
 
     struct PostedEeRpcCall
     {
+        // Queued -> Running -> Done on the EE thread; Queued or Running -> Abandoned when the IOP thread stops
+        // waiting. The EE thread skips an Abandoned call that has not started and drops the reply of one that has.
+        enum class State
+        {
+            Queued,
+            Running,
+            Done,
+            Abandoned,
+        };
         uint32_t serverAddr = 0u;
         uint32_t rpcNum = 0u;
         std::vector<uint8_t> sendData;
         size_t recvSize = 0u;
         std::vector<uint8_t> replyData;
         bool ok = false;
-        bool done = false;
+        State state = State::Queued;
         std::mutex mutex;
         std::condition_variable cv;
     };
+    void finishPostedRpcCall(PostedEeRpcCall &call, bool ok, std::vector<uint8_t> reply);
 
     PS2Runtime &m_runtime;
     std::atomic<bool> m_postSifCommands{false};
@@ -142,6 +158,7 @@ private:
     std::vector<PostedSifCommand> m_posted;
     std::vector<std::shared_ptr<PostedEeRpcCall>> m_postedRpcCalls;
     bool m_postWakeQueued = false;
+    std::atomic<int64_t> m_postedRpcTimeoutMs{250};
     std::recursive_mutex m_callMutex;
     R5900Context *m_activeContext = nullptr;
     uint8_t *m_activeRdram = nullptr;

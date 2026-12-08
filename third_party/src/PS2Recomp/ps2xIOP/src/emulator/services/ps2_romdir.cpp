@@ -1,3 +1,6 @@
+// IOPRP ROMDIR diagnostic parser (see ps2_romdir.h).
+// Ported from exoteric33/ps2-native-recomp f6d3068 (MIT, docs/licenses/ps2-native-recomp-MIT.txt); the ROMDIR
+// format follows ps2sdk romimg (AFL-2.0).
 #include "ps2x/iop/ps2_romdir.h"
 
 #include <algorithm>
