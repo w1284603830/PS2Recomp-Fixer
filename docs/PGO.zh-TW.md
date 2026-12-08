@@ -224,7 +224,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recom
 
 profile 只符合錄製它時的程式碼。以下情況要重訓：
 
-- 改了 runtime 的熱程式碼、重新產生遊戲的程式碼，或把移植更新到較新的基底；
+- 改了 runtime 的熱程式碼、重新產生遊戲的程式碼，或把移植更新到較新的基底（[SYNC_TO_PORT.zh-TW.md](SYNC_TO_PORT.zh-TW.md) §6）；
 - 換了 LLVM 版本（舊 profile 讀不了）或編譯旗標；
 - 加了舊工作量沒涵蓋的內容。
 

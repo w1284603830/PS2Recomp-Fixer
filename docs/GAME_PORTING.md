@@ -215,5 +215,6 @@ release. The full procedure is in [PGO.md](PGO.md); the short form:
 4. `pgo_train.py check` on the build log, the ISA and subsystem checks, a full functional pass of the release build,
    and a CPU A/B against the unprofiled build with `tools/perf/ab_cpu.py`.
 
-Retrain when the game code, the runtime or the compiler changes. Your runner must call `ps2x::pgoFlush()` before any
+Retrain when the game code, the runtime or the compiler changes; updating the port to a newer base is covered in
+[SYNC_TO_PORT.md](SYNC_TO_PORT.md). Your runner must call `ps2x::pgoFlush()` before any
 `std::_Exit` it adds; the bundled runners already do.

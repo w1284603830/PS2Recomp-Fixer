@@ -79,7 +79,7 @@
 | `examples/dod_runner/` | 原雙碟移植專案之參考入口與已隔離之歷史固定範圍腳本（預設不編譯） |
 | `patches/` | 從上游 `eb8688b` 重現 `third_party/src/PS2Recomp/` 的 23 份有序補丁（[patches/README.md](patches/README.md)） |
 | `tests/` | 離線 Python 單元測試、C++ 邊界測試套件（`build/boundaries`）與上游補丁逐位元組檢查（[tests/README.md](tests/README.md)） |
-| `docs/` | 移植指南（[GAME_PORTING.md](docs/GAME_PORTING.md)）、通用基底界線（[REUSABLE_BASE.md](docs/REUSABLE_BASE.md)）、回歸指南（[REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)）、跨裝置最佳化（[CROSS_DEVICE_OPTIMIZATION.zh-TW.md](docs/CROSS_DEVICE_OPTIMIZATION.zh-TW.md)）、生態調查（[ECOSYSTEM_SURVEY.zh-TW.md](docs/ECOSYSTEM_SURVEY.zh-TW.md)）、金手指／修改器說明、第三方授權與歷史開發筆記 |
+| `docs/` | 移植指南（[GAME_PORTING.md](docs/GAME_PORTING.md)）、通用基底界線（[REUSABLE_BASE.md](docs/REUSABLE_BASE.md)）、回歸指南（[REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)）、跨裝置最佳化（[CROSS_DEVICE_OPTIMIZATION.zh-TW.md](docs/CROSS_DEVICE_OPTIMIZATION.zh-TW.md)）、PGO 正式版建置（[PGO.zh-TW.md](docs/PGO.zh-TW.md)）、把移植更新到新版基底（[SYNC_TO_PORT.zh-TW.md](docs/SYNC_TO_PORT.zh-TW.md)）、生態調查（[ECOSYSTEM_SURVEY.zh-TW.md](docs/ECOSYSTEM_SURVEY.zh-TW.md)）、金手指／修改器說明、第三方授權與歷史開發筆記 |
 
 原始碼之間以相對路徑互參，請保持 `third_party/src/<模組>` 的目錄結構。
 

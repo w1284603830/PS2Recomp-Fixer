@@ -126,7 +126,7 @@ inventory and license files in `docs/licenses/`.
 | `examples/dod_runner/` | Reference runner and isolated historical scripts from the original two-disc port (not built by default) |
 | `patches/` | Ordered 23-patch series reproducing `third_party/src/PS2Recomp/` from upstream `eb8688b` ([patches/README.md](patches/README.md)) |
 | `tests/` | Offline Python unit suites, C++ boundary CTest fixtures (`build/boundaries`), and upstream patch parity check ([tests/README.md](tests/README.md)) |
-| `docs/` | Porting guide ([GAME_PORTING.md](docs/GAME_PORTING.md)), reusable-base audit ([REUSABLE_BASE.md](docs/REUSABLE_BASE.md)), regression guide ([REGRESSION_TESTING.md](docs/REGRESSION_TESTING.md)), cross-device optimization ([CROSS_DEVICE_OPTIMIZATION.md](docs/CROSS_DEVICE_OPTIMIZATION.md)), ecosystem survey ([ECOSYSTEM_SURVEY.md](docs/ECOSYSTEM_SURVEY.md)), cheat/trainer docs, licenses, and historical port notes |
+| `docs/` | Porting guide ([GAME_PORTING.md](docs/GAME_PORTING.md)), reusable-base audit ([REUSABLE_BASE.md](docs/REUSABLE_BASE.md)), regression guide ([REGRESSION_TESTING.md](docs/REGRESSION_TESTING.md)), cross-device optimization ([CROSS_DEVICE_OPTIMIZATION.md](docs/CROSS_DEVICE_OPTIMIZATION.md)), release builds with PGO ([PGO.md](docs/PGO.md)), updating a port to a newer base ([SYNC_TO_PORT.md](docs/SYNC_TO_PORT.md)), ecosystem survey ([ECOSYSTEM_SURVEY.md](docs/ECOSYSTEM_SURVEY.md)), cheat/trainer docs, licenses, and historical port notes |
 
 Keep the `third_party/src/<module>` directory structure intact; subprojects reference each other via relative paths.
 

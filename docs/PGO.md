@@ -247,7 +247,8 @@ Then treat the optimised EXE as a new compiler's output, because it is:
 
 A profile matches the code it was recorded from. Train again after:
 
-- changes to hot runtime code, regenerating the game's code, or updating the port to a newer base;
+- changes to hot runtime code, regenerating the game's code, or updating the port to a newer base
+  ([SYNC_TO_PORT.md](SYNC_TO_PORT.md) §6);
 - a new LLVM version (the old profile cannot be read) or different compile flags;
 - adding content that the old workloads do not cover.
 
