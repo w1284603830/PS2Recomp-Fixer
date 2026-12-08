@@ -25,7 +25,8 @@ class UpstreamPatchTests(unittest.TestCase):
             tree = Path(directory) / "source"
             shutil.copytree(vendor, tree)
             def apply(patch, reverse=False):
-                command = ["git", "apply", "--unidiff-zero"]
+                # core.autocrlf=true (the Git for Windows default) would make git apply write CRLF into the LF tree.
+                command = ["git", "-c", "core.autocrlf=false", "apply", "--unidiff-zero"]
                 if reverse:
                     command.append("--reverse")
                 result = subprocess.run(command + [str(patch)], cwd=tree, capture_output=True, text=True, timeout=30)
