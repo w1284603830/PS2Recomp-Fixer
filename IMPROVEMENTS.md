@@ -663,5 +663,8 @@ is no new upstream patch.
   - The IPU runner fixture did not build against the current generic runner. Its stub runtime lacked
     `setMissesFile`, and the fixture did not link `ps2x::pgoFlush`. It now compiles the production `ps2_pgo.cpp`.
   - The UTF-8 sources copied into fixtures are read and written as UTF-8.
-  - `ps2_pad.cpp` links `user32` on Windows.
+  - The input fixture links what `ps2_pad.cpp` calls: `user32` on Windows, `ps2_pgo.cpp` everywhere.
+  - `test_pnach`, `test_new_port` and `test_pgo_train` resolve their temporary directory before comparing it with a
+    path a tool printed. On GitHub's Windows runners `TEMP` is an 8.3 short path. This was found by this change's
+    first CI run.
   - The MiniTest gate decodes the validator's report as UTF-8.

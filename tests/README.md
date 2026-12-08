@@ -192,7 +192,10 @@ Running the suites on Windows found fixture problems that had been hidden by the
   production `ps2_pgo.cpp`.
 - Production sources copied into fixtures are read and written as UTF-8. Python on Windows otherwise uses the
   locale's code page.
-- `ps2_pad.cpp` posts `WM_CLOSE` through `user32`, as the runtime's CMake links it. The input fixture links `user32`
-  on Windows.
+- `ps2_pad.cpp` posts `WM_CLOSE` through `user32` on Windows, as the runtime's CMake links it, and elsewhere calls
+  `ps2x::pgoFlush` before `std::_Exit`. The input fixture links `user32` on Windows and `ps2_pgo.cpp` everywhere.
+  The first CI run of this change failed on Linux without `ps2_pgo.cpp`.
+- Suites that compare a path a tool prints with their temporary directory resolve that directory first. On GitHub's
+  Windows runners `TEMP` is an 8.3 short path (`RUNNER~1`), and the tools print resolved, long paths.
 - The MiniTest gate reads the validator's report as UTF-8. On Windows a pipe got the locale's code page, and cp1252
   cannot encode the test suite's name.

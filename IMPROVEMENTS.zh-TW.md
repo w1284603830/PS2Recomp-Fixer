@@ -508,5 +508,6 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
 - **實際執行後找到的 fixture 問題**（用 `g++` 時同樣存在）：
   - IPU runner fixture 跟不上目前的 generic runner：stub runtime 缺 `setMissesFile`，fixture 也沒連結 `ps2x::pgoFlush`。現在改為編譯正式的 `ps2_pgo.cpp`。
   - 複製進 fixture 的 UTF-8 原始碼，現在一律以 UTF-8 讀寫。
-  - `ps2_pad.cpp` 在 Windows 上連結 `user32`。
+  - input fixture 補齊 `ps2_pad.cpp` 呼叫到的東西：Windows 上連結 `user32`，所有平台都連結 `ps2_pgo.cpp`。
+  - `test_pnach`、`test_new_port`、`test_pgo_train` 拿暫存目錄和工具印出的路徑比對之前，先把暫存目錄 resolve。GitHub 的 Windows runner 上 `TEMP` 是 8.3 短路徑。這是本次修改第一次跑 CI 時發現的。
   - MiniTest 閘門改以 UTF-8 解讀驗證程式的報告。

@@ -18,11 +18,18 @@ rebuilt for this entry.
 - `tools/fetch_llvm.py` retries the final rename for up to about 10 s on a permission error. One full discover run,
   made while 14 suites were compiling, failed `test_extract_with_links` that way (`WinError 5` on renaming the
   extracted folder). Run alone it passed 6 of 6 times. A new test covers the retry.
-- Not verified:
-  - The Linux `g++` side of `tests/cxx.py` and of the changed fixtures: this machine has no `g++`, WSL distro or
-    Docker. The changes are portable: an extra stub member, a production source added to a fixture, explicit UTF-8,
-    and `user32` only on Windows. CI `headless` will show the result once pushed.
-  - The changed `windows-boundaries` job (LLVM fetch and cache) has not run on GitHub.
+- First CI run (PR #19 at `212fbd6`):
+  - `windows-gs` and `windows-iop` passed.
+  - `windows-boundaries` fetched LLVM and passed its CTest 103/103, including the `sanitizers-*` suites, but 15
+    Python cases failed. On the runner `TEMP` is an 8.3 short path (`RUNNER~1`). `test_pnach`, `test_new_port`
+    and `test_pgo_train` compared it with the resolved path a tool printed; they now resolve their temporary
+    directory first.
+    - With `TEMP` set to an 8.3 short path on this machine, the same 15 failures reproduced before the fix.
+    - After it, the three suites pass 50/50, and the full discover passes 309 (308 passed, 1 skipped).
+  - `headless` (g++) failed only `test_neutral_base`. On Linux `ps2_pad.cpp` calls `ps2x::pgoFlush`, so the input
+    fixture now links `ps2_pgo.cpp`.
+- Not verified locally: the Linux `g++` side. This machine has no `g++`, WSL distro or Docker; the CI run of these
+  fixes decides it.
 
 **2026-12-08, remaining Windows fixes (`maint/20261208-review-fixes`, after `da7d77a`):**
 [IMPROVEMENTS.md](IMPROVEMENTS.md) section 34 and upstream patch #26. Same machine and tools as the entry below, on

@@ -34,8 +34,9 @@ class NeutralBaseTests(unittest.TestCase):
             cmd=['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-pthread','-fsanitize=undefined,float-cast-overflow','-fno-sanitize-recover=all']
             for path in [*extra,RT/'include',GS,cls.directory]:cmd+=['-I',str(path)]
             cmd+=[str(ROOT/f'tests/{name}_tests.cpp')]
-            # ps2_pad.cpp posts WM_CLOSE on Windows; the runtime's CMake links user32 the same way.
-            if name=='input_readers':cmd+=[str(RT/'src/lib/ps2_pad.cpp')]+(['-luser32'] if os.name=='nt' else [])
+            # ps2_pad.cpp posts WM_CLOSE on Windows (user32, as the runtime's CMake links it) and elsewhere flushes the
+            # PGO profile before std::_Exit (ps2_pgo.cpp).
+            if name=='input_readers':cmd+=[str(RT/'src/lib/ps2_pad.cpp'),str(RT/'src/lib/ps2_pgo.cpp')]+(['-luser32'] if os.name=='nt' else [])
             cmd+=['-o',str(cls.directory/name)]
             result=cxx.run(cmd,capture_output=True,text=True)
             if result.returncode:raise RuntimeError(result.stderr)

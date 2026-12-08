@@ -261,7 +261,7 @@ class RunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.d = Path(self.tmp.name)
+        self.d = Path(self.tmp.name).resolve()  # resolve(): on GitHub runners TEMP is an 8.3 short path (RUNNER~1); the tools print resolved paths
         (self.d / 'port.py').write_text(FAKE_PORT, encoding='utf-8')
 
     def write_workloads(self, workloads):

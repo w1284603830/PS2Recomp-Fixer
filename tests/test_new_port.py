@@ -20,7 +20,7 @@ class NewPortTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.dir = Path(self.temp.name)
+        self.dir = Path(self.temp.name).resolve()  # resolve(): on GitHub runners TEMP is an 8.3 short path (RUNNER~1); the tools print resolved paths
         # Keep the checkout under test and the synthetic port output in separate directories,
         # including when TMPDIR is inside the developer's working tree.
         self.repo = self.dir / "checkout"
