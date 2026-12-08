@@ -98,7 +98,8 @@ microVU output ~6 %, memory/DMA ~4 %, GIF/VIF ~3 %.
   call; use plain statics read on first use, after the PS2_ environment aliases are installed).
 - `dispatchGuestBranch`: on a direct hit in the generated function table, one probe instead of
   `hasFunction()` + `lookupFunction()`. Keep the scheduler checkpoint at every call (guest timing) and the table
-  indirection (game overrides, the patched-ELF interpreter and relocatable modules depend on it).
+  indirection: game overrides depend on it, and so do mechanisms some ports add on top, such as an interpreter for
+  the functions a patched ELF changed, or relocatable modules. This base has neither of those two.
 - Link-time code generation for the runtime library only (`INTERPROCEDURAL_OPTIMIZATION_RELEASE` on `ps2_runtime`,
   `/LTCG` on the runner); not for 10k generated files. `/GS-` for generated code.
 - **Compiler and profile.** The largest single gain was not a source change: clang-cl with a profile trained on the
