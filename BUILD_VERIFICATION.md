@@ -1,5 +1,29 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, the sanitizer suites on Windows with clang-cl (`maint/20261208-review-fixes`, after `d0e575a`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 35. Same machine as the entries below: VS 2022 Build Tools with its CMake,
+LLVM 23.1.5 from `PS2X_LLVM_DIR`, no `g++`. No vendored source changed, so `ps2x_tests` and the IOP suites were not
+rebuilt for this entry.
+- Each of the 14 converted suites, run alone with `PS2X_TEST_CXX=clang-cl PS2X_REQUIRE_TEST_CXX=1`: all pass. One case
+  is skipped: the resampler's POSIX stack-limit case.
+- A probe program with a signed overflow was built with `-fsanitize=undefined` and with `-fsanitize=address,undefined`.
+  UBSan reported the overflow and stopped the program in both builds.
+- Boundary CTest (`build/boundaries`, Visual Studio generator, as CI `windows-boundaries`): **103/103**. That is the 89
+  existing cases and the 14 `sanitizers-*` suites.
+- Python:
+  - Full `unittest discover -s tests` on Windows: **309 tests, 308 passed, 1 skipped, 0 failed**. Before, 199 were
+    skipped there for lack of `g++`. This includes patch parity 26/26.
+  - The `windows-boundaries` Python list with `PS2_REQUIRE_CHDUNPACK=1` and `core.autocrlf=false`: 93 tests, 0
+    skipped. `test_build_test_gate` moved from this list to CTest.
+- `tools/fetch_llvm.py` retries the final rename for up to about 10 s on a permission error. One full discover run,
+  made while 14 suites were compiling, failed `test_extract_with_links` that way (`WinError 5` on renaming the
+  extracted folder). Run alone it passed 6 of 6 times. A new test covers the retry.
+- Not verified:
+  - The Linux `g++` side of `tests/cxx.py` and of the changed fixtures: this machine has no `g++`, WSL distro or
+    Docker. The changes are portable: an extra stub member, a production source added to a fixture, explicit UTF-8,
+    and `user32` only on Windows. CI `headless` will show the result once pushed.
+  - The changed `windows-boundaries` job (LLVM fetch and cache) has not run on GitHub.
+
 **2026-12-08, remaining Windows fixes (`maint/20261208-review-fixes`, after `da7d77a`):**
 [IMPROVEMENTS.md](IMPROVEMENTS.md) section 34 and upstream patch #26. Same machine and tools as the entry below, on
 existing build folders:

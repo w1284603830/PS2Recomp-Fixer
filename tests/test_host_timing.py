@@ -1,23 +1,25 @@
 """Exercise production host timing/options helpers without a graphics/audio device."""
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "third_party/src/PS2Recomp/ps2xRuntime"
 GS = ROOT / "third_party/src/pcsx2gs/pcsx2/pcsx2"
 
 
-@unittest.skipUnless(shutil.which("g++"), "host timing tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class HostTimingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
         cls.exe = Path(cls.temp.name) / "host_timing_tests"
-        result = subprocess.run([
+        result = cxx.run([
             "g++", "-std=c++20", "-O1", "-g", "-pthread", "-Wall", "-Wextra",
             "-fsanitize=undefined", "-fno-sanitize-recover=all",
             "-I", str(RUNTIME / "include"), "-I", str(GS),

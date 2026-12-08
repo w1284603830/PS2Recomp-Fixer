@@ -1,18 +1,19 @@
 """Production overlay registry (ps2_overlays.cpp) under ASan/UBSan and threads; synthetic addresses only."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 RT = ROOT / "third_party/src/PS2Recomp/ps2xRuntime"
 CASES = ("empty", "dispatch", "reject", "clear", "copy", "threads")
 
 
-@unittest.skipUnless(shutil.which("g++"), "requires g++ with ASan/UBSan")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class OverlayRegistryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -25,7 +26,7 @@ class OverlayRegistryTests(unittest.TestCase):
             command += ["-fno-pie", "-no-pie"]
         command += ["-I", str(RT / "include"), str(ROOT / "tests/overlay_registry_tests.cpp"),
                     str(RT / "src/lib/ps2_overlays.cpp"), "-o", str(cls.exe)]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = cxx.run(command, capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
 

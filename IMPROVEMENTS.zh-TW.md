@@ -493,3 +493,20 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
 - **工具**：`tools/perf/ab_cpu.py --no-exit-after a|b` 可以量測早於 `PS2_EXIT_AFTER_*` 的建置（通常就是移植目前發布的那一版）：過了 `exit_after_seconds` 從外部停掉它；CPU 取樣窗口完整、且有印 `[fps]` 行，這次執行就算數。之前這種基準永遠被判為無效。
 - **文件**：[SYNC_TO_PORT.zh-TW.md](docs/SYNC_TO_PORT.zh-TW.md) §2.3 說明怎麼用帶上下文的 diff（`git diff -U3`、`git apply --reject`）把基底的單一改動帶進移植；`patches/` 裡的零上下文補丁只適用於鎖定的上游版本，套在移植的樹上會把區塊放錯位置。[PGO.zh-TW.md](docs/PGO.zh-TW.md) §3.2 指引較舊基底的移植去看那一節。
 - **測試**：`IOP sceSifCallRpc to a threaded EE host does not block the IOP`（NOWAIT、等待中的執行緒、重設）；已投遞 RPC 測試加上跨 `resetForExec` 的過期呼叫，以及輪詢、forget、關閉投遞三種情況；三個光碟搜尋測試檢查識別名與日期；`PS2_EXEC_TRUSTED_CRC32` 解析；`ab_cpu.py` 參數檢查。
+
+## 35. Sanitizer 測試在 Windows 上用 clang-cl 執行（2026-12-08）
+
+14 個以 AddressSanitizer、UBSan 編譯 C++ fixture 的 Python 測試原本只支援 `g++`。所以在主要維護的 Windows 上它們一律跳過，只在 Linux 的 `headless` job 執行。現在改經 `tests/cxx.py` 編譯：Linux 照舊用 `g++`，指令不變；Windows 用 `clang-cl`，`-fsanitize` 檢查相同。vendored 原始碼沒有改動，因此沒有新的上游補丁。
+
+- **`tests/cxx.py`**：依序從 `PS2X_LLVM_DIR`、`tools/fetch_llvm.py` 的資料夾、PATH、LLVM 預設安裝位置找編譯器（`PS2X_TEST_CXX` 可指定），並翻譯 `g++` 指令。它還負責三件事：
+  - 依 sanitizer 執行庫選對應的 C 執行庫；
+  - 以完整路徑連結 LLVM 的執行庫，避免連到 Visual Studio 自帶資料夾裡的舊版副本；
+  - 把 ASan DLL 複製到執行檔旁。
+
+  Windows 上的差異列在 [tests/README.md](tests/README.md)：沒有 UBSan `vptr`、沒有 LeakSanitizer、沒有 POSIX 堆疊上限的測試。
+- **CTest 與 CI**：`tests/CMakeLists.txt` 找到 clang-cl 時，把每個測試登記為 `sanitizers-<suite>`；找不到編譯器時判為失敗，而不是跳過。`windows-boundaries` 會下載 LLVM 23.1.5（有快取）並執行它們，所以會擋下合併的 job 現在也涵蓋這些測試。Linux 的 `headless` job 照舊用 `g++` 執行，但不會讓整個 run 失敗。
+- **實際執行後找到的 fixture 問題**（用 `g++` 時同樣存在）：
+  - IPU runner fixture 跟不上目前的 generic runner：stub runtime 缺 `setMissesFile`，fixture 也沒連結 `ps2x::pgoFlush`。現在改為編譯正式的 `ps2_pgo.cpp`。
+  - 複製進 fixture 的 UTF-8 原始碼，現在一律以 UTF-8 讀寫。
+  - `ps2_pad.cpp` 在 Windows 上連結 `user32`。
+  - MiniTest 閘門改以 UTF-8 解讀驗證程式的報告。

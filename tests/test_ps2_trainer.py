@@ -1,14 +1,16 @@
-"""Optional F3 trainer / F2 cheat-menu switches: python -m unittest discover -s tests -v (requires g++).
+"""Optional F3 trainer / F2 cheat-menu switches: python -m unittest discover -s tests -v (g++, or clang-cl on Windows: tests/cxx.py).
 
 Both tools are OFF by default. These tests compile the production trainer panel against recording GS-menu services,
 the default (disabled) entry points, and the CMake / build-script switches that select between them."""
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "third_party/src/PS2Recomp/ps2xRuntime"
@@ -41,7 +43,7 @@ class SwitchDefaultsTests(unittest.TestCase):
         self.assertIn("-DPS2X_ENABLE_TRAINER=$(if ($Trainer) { 'ON' } else { 'OFF' })", text)
 
 
-@unittest.skipUnless(shutil.which("g++"), "headless C++ tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class TrainerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -53,7 +55,7 @@ class TrainerTests(unittest.TestCase):
                   "-fno-sanitize-recover=all", "-I", str(ROOT / "tests/stubs/trainer"), "-I", str(RUNTIME / "include")]
         for source, out, defines in (("ps2_trainer_tests.cpp", cls.exe, ["-DPS2X_TRAINER=1"]),
                                      ("ps2_trainer_disabled_tests.cpp", cls.disabled, [])):
-            result = subprocess.run(common + defines + [str(ROOT / "tests" / source), "-o", str(out)],
+            result = cxx.run(common + defines + [str(ROOT / "tests" / source), "-o", str(out)],
                                     capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError(result.stderr)
@@ -92,8 +94,8 @@ class TrainerTests(unittest.TestCase):
     def test_wrong_source_for_the_option_does_not_compile(self):
         for source, define in (("ps2_trainer.cpp", "-DPS2X_TRAINER=0"), ("ps2_trainer_disabled.cpp", "-DPS2X_TRAINER=1")):
             with self.subTest(source=source):
-                result = subprocess.run(["g++", "-std=c++17", "-fsyntax-only", define,
-                                         "-I", str(ROOT / "tests/stubs/trainer"), "-I", str(RUNTIME / "include"),
+                result = cxx.run(["g++", "-std=c++17", "-fsyntax-only", define,
+                                  "-I", str(ROOT / "tests/stubs/trainer"), "-I", str(RUNTIME / "include"),
                                          str(RUNTIME / "src/lib" / source)], capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("F3 trainer", result.stderr, "the #error must name the mismatched option")

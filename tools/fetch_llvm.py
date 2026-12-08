@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 from pathlib import Path, PurePosixPath
 
@@ -66,6 +67,20 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def replace_retrying(src, dst, attempts=20, delay=0.5):
+    """os.replace, tried again for up to about 10 s on PermissionError. On Windows a virus scanner or the search indexer
+    briefly holds files that were just written (clang-cl.exe in particular), and renaming them or their folder then
+    fails with error 5; giving up would throw away a 900 MB download."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 def download(dest):
     tmp = dest.with_suffix(dest.suffix + '.part')
     print(f'downloading {URL}\n  -> {dest} ({SIZE / 1e6:.0f} MB)', flush=True)
@@ -81,7 +96,7 @@ def download(dest):
             if done >= mark:
                 print(f'  {100 * done // SIZE}%', flush=True)
                 mark += step
-    os.replace(tmp, dest)
+    replace_retrying(tmp, dest)
 
 
 def extract(archive, dest, full):
@@ -139,7 +154,7 @@ def extract(archive, dest, full):
             raise RuntimeError(f'links to files missing from the package: {sorted(need)}')
     if dest.exists():
         shutil.rmtree(dest)
-    os.replace(staging, dest)
+    replace_retrying(staging, dest)
     return count
 
 

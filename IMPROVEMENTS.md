@@ -643,3 +643,25 @@ holds the vendored changes.
 - **Tests**: `IOP sceSifCallRpc to a threaded EE host does not block the IOP` (NOWAIT, a waiting thread, reset); the
   posted-RPC test gains a stale call across `resetForExec` and the poll/forget/turn-off cases; the three disc-search
   tests check the identifier and the date; `PS2_EXEC_TRUSTED_CRC32` parsing; `ab_cpu.py` argument checks.
+
+## 35. The sanitizer suites run on Windows with clang-cl (2026-12-08)
+
+The 14 Python suites that compile C++ fixtures with AddressSanitizer and UBSan were `g++` only, so on Windows, the
+maintained target, they were skipped and ran only in the Linux `headless` job. They now go through `tests/cxx.py`:
+`g++` on Linux, unchanged, and `clang-cl` on Windows with the same `-fsanitize` checks. No vendored source changed; there
+is no new upstream patch.
+
+- **`tests/cxx.py`** finds the compiler (`PS2X_LLVM_DIR`, `tools/fetch_llvm.py`'s folder, PATH, the default LLVM
+  install; `PS2X_TEST_CXX` picks one) and translates the `g++` command. It picks the C runtime each sanitizer runtime
+  needs, links LLVM's runtime libraries by full path instead of the older copies in Visual Studio's own folder, and
+  copies the ASan DLL next to the executable. [tests/README.md](tests/README.md) lists what differs on Windows: no UBSan
+  `vptr`, no LeakSanitizer, and no POSIX stack-limit case.
+- **CTest and CI**: `tests/CMakeLists.txt` registers each suite as `sanitizers-<suite>` when it finds clang-cl, and makes
+  a missing compiler a failure there. `windows-boundaries` fetches LLVM 23.1.5 (cached) and runs them, so the job that
+  gates now also covers these suites. The Linux `headless` job still runs them with `g++` and does not fail the run.
+- **Fixture fixes found by running them**, which also apply to `g++`:
+  - The IPU runner fixture did not build against the current generic runner. Its stub runtime lacked
+    `setMissesFile`, and the fixture did not link `ps2x::pgoFlush`. It now compiles the production `ps2_pgo.cpp`.
+  - The UTF-8 sources copied into fixtures are read and written as UTF-8.
+  - `ps2_pad.cpp` links `user32` on Windows.
+  - The MiniTest gate decodes the validator's report as UTF-8.

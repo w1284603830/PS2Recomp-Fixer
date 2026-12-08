@@ -177,13 +177,13 @@ python -I tools/new_port.py --iso D:\games\MyGame.chd --out D:\ports\mygame --ti
 
 | 測試套件 | 結果（2026-12-08） |
 |---|---|
-| `ps2x_tests`（`build_all.ps1`） | **499 項／475 通過／24 項既有具名例外／0 新增失敗**，clang-cl 23.1.5（預設，以及 `-Pgo generate`、`-Pgo use`、`-Lto runtime`、`-Lto all`）與 `-Toolchain msvc` 皆同 |
-| `ps2xIOP` 套件（整合與獨立 `build/iop`） | **9／9 全數通過**（emulator、imports、compat 18/18、import version 6/6、SPU2、mailbox 6/6、SIF DMA/intr 10/10、SIO2 MC/2P 2/2、SIF/CDVD/ROMDIR 5/5） |
+| `ps2x_tests`（`build_all.ps1`） | **500 項／476 通過／24 項既有具名例外／0 新增失敗**，clang-cl 23.1.5（預設）與 `-Toolchain msvc` 皆同；`-Pgo generate`、`-Pgo use`、`-Lto runtime`、`-Lto all` 建置在上游補丁 #26 新增一項測試之前通過同一道閘門 |
+| `ps2xIOP` 套件（整合與獨立 `build/iop`） | **9／9 全數通過**（emulator、imports、compat 18/18、import version 6/6、SPU2、mailbox 6/6、SIF DMA/intr 10/10、SIO2 MC/2P 2/2、SIF/CDVD/ROMDIR 6/6） |
 | GS 快取測試 | **45／45 通過** |
-| 邊界測試 CTest（`build/boundaries`） | **89／89 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P） |
-| 離線 Python 測試（`unittest discover -s tests`） | **108 項 Windows 可執行測試全過、0 失敗**（199 項 Linux `g++`／UBSan／ASan 測試在 Windows 跳過，只在 CI `headless` 執行）；含 **25／25** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`）與 PGO／A/B 工具測試（`test_pgo_train.py`） |
+| 邊界測試 CTest（`build/boundaries`） | **103／103 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P，以及 14 個以 clang-cl ASan／UBSan 編譯的 C++ 測試 `sanitizers-*`） |
+| 離線 Python 測試（`unittest discover -s tests`） | **Windows 上 309 項：308 通過、0 失敗、1 項跳過**（POSIX 堆疊上限測試）；C++ 測試在 Windows 用 clang-cl 加 ASan／UBSan 編譯，Linux 用 `g++`（見 [tests/README.md](tests/README.md)）；含 **26／26** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`）與 PGO／A/B 工具測試（`test_pgo_train.py`） |
 | 以 `ps2x_tests` 為工作量的 PGO 流程 | 儀器化建置 → `pgo_train.py run`／`merge`／`report` → `-Pgo use` 建置：測試通過，`pgo_train.py check` 能抓到刻意加入的控制流程改動 |
-| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）；在這些測試移植到 Windows clang-cl 之前，`headless` 只回報結果、不讓整體失敗。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)，分 `msvc`、`clang`、`clang-pgo`（完整 PGO 流程）三個工作。2026-12-07 在 `main` 上的執行失敗（`windows-boundaries`、`headless`），修正在本分支，Linux 結果要等 CI 實際執行後才知道（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
+| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）；`headless` 只回報結果、不讓整體失敗（同一批 C++ 測試也在 `windows-boundaries` 以 clang-cl 執行）。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)，分 `msvc`、`clang`、`clang-pgo`（完整 PGO 流程）三個工作。2026-12-07 在 `main` 上的執行失敗（`windows-boundaries`、`headless`），修正在本分支，Linux 結果要等 CI 實際執行後才知道（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
 
 > **證據邊界聲明**：基底建置、合成單元測試與空 runner 通過僅代表共用機制正確，不能代替實際遊戲流程、畫面與聽感驗收，亦不保證其他顯卡或遊戲相容。各遊戲驗收請遵循 [docs/REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)（[English](docs/REGRESSION_TESTING.md)）、[docs/NEUTRAL_BASE_MIGRATION.md](docs/NEUTRAL_BASE_MIGRATION.md)、[docs/PARTICLE_EDGE_PROFILES.md](docs/PARTICLE_EDGE_PROFILES.md) 與 [docs/HOST_TIMING.md](docs/HOST_TIMING.md)。
 

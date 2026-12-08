@@ -407,6 +407,26 @@ class FetchLlvmTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fetch.safe_relative(bad, top)
 
+    def test_replace_waits_out_a_briefly_held_file(self):
+        calls = []
+
+        def flaky(src, dst):
+            calls.append((src, dst))
+            if len(calls) < 3:
+                raise PermissionError(5, 'Access is denied')
+
+        original = fetch.os.replace
+        fetch.os.replace = flaky
+        try:
+            fetch.replace_retrying('a', 'b', attempts=5, delay=0)
+            self.assertEqual(len(calls), 3)
+            calls.clear()
+            with self.assertRaises(PermissionError):
+                fetch.replace_retrying('a', 'b', attempts=2, delay=0)
+            self.assertEqual(len(calls), 2)
+        finally:
+            fetch.os.replace = original
+
     def test_extract_with_links(self):
         top = fetch.NAME
         with tempfile.TemporaryDirectory() as d:

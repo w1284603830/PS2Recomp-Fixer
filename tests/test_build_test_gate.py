@@ -1,16 +1,18 @@
 """Exercise the production MiniTest reporter and build validator together, without Windows/game dependencies."""
 import json
+import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(shutil.which("g++"), "MiniTest integration requires g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class BuildTestGateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -18,7 +20,7 @@ class BuildTestGateTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.directory = Path(cls.temp.name)
         cls.exe = cls.directory / "mini_tests"
-        result = subprocess.run(["g++", "-std=c++17", "-I",
+        result = cxx.run(["g++", "-std=c++17", "-I",
                                  str(ROOT / "third_party/src/PS2Recomp/ps2xTest/include"),
                                  str(ROOT / "tests/minitest_report_fixture.cpp"), "-o", str(cls.exe)],
                                 capture_output=True, text=True)
@@ -38,7 +40,10 @@ class BuildTestGateTests(unittest.TestCase):
         path.write_text(log, encoding="utf-8-sig") # Same BOM as Windows PowerShell Out-File -Encoding utf8.
         result = subprocess.run([sys.executable, str(ROOT / "tools/check_test_results.py"), str(path),
                                  "--exit-code", str(code), "--exceptions", str(self.exceptions)],
-                                capture_output=True, text=True, encoding="utf-8", timeout=5)
+                                capture_output=True, text=True, encoding="utf-8", timeout=5,
+                                # A pipe gets the locale's code page on Windows (cp1252 cannot even encode the
+                                # suite name); the validator's report must come back as UTF-8.
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_passing_cases_and_escaped_names(self):

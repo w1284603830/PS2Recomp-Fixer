@@ -1,9 +1,11 @@
 """Compile production particle policy, draw/transform and Bridge lifecycle bodies with recording GS services."""
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 GS = ROOT / "third_party/src/pcsx2gs/pcsx2/pcsx2"
@@ -21,27 +23,27 @@ def function(source, signature):
     return source[start:pos] + "\n"
 
 
-@unittest.skipUnless(shutil.which("g++"), "particle tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class ParticleEdgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
         directory = Path(cls.temp.name)
-        renderer = (GS / "GS/Renderers/HW/GSRendererHW.cpp").read_text()
-        bridge = (BRIDGE / "compat/Bridge.cpp").read_text()
+        renderer = (GS / "GS/Renderers/HW/GSRendererHW.cpp").read_text(encoding='utf-8')
+        bridge = (BRIDGE / "compat/Bridge.cpp").read_text(encoding='utf-8')
         (directory / "particle_renderer_current.inc").write_text(
             function(renderer, "const char* GSRendererHW::ApplyParticleEdges(") +
-            function(renderer, "void GSRendererHW::ResetParticleEdgeSession()"))
+            function(renderer, "void GSRendererHW::ResetParticleEdgeSession()"), encoding='utf-8')
         gate = renderer.index("\tconst ParticleEdges::Profile* particleProfile =")
-        (directory / "particle_draw_gate.inc").write_text(renderer[gate:renderer.index("\tif (s_dod_draw_log)", gate)])
+        (directory / "particle_draw_gate.inc").write_text(renderer[gate:renderer.index("\tif (s_dod_draw_log)", gate)], encoding='utf-8')
         (directory / "particle_bridge_current.inc").write_text(
             function(bridge, "    void ResetParticleSession()") +
             function(bridge, "    void ResetPortOptions()") +
             function(bridge, "    int Open(const Pcsx2GsOpenParams *params)") +
-            function(bridge, "    void Close()"))
+            function(bridge, "    void Close()"), encoding='utf-8')
         cls.exe = directory / "particle_tests"
-        result = subprocess.run([
+        result = cxx.run([
             "g++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra",
             "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", str(GS),
             "-I", str(BRIDGE / "include"), "-I", str(ROOT / "tests"), "-I", str(directory),

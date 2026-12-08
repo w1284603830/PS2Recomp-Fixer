@@ -5,12 +5,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "third_party/src/PS2Recomp/ps2xRuntime/src/lib"
 
 
-@unittest.skipUnless(shutil.which("g++"), "headless MPEG tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class MpegProfileTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -29,9 +31,9 @@ class MpegProfileTests(unittest.TestCase):
         shutil.copyfile(ROOT / "tests/stubs/mpeg/dod_pcsx2_gs.h", gs / "dod_pcsx2_gs.h")
         shutil.copyfile(LIB / "gs/dod_perf.h", gs / "dod_perf.h")  # MPEG.cpp's DOD_PERF decode counter
         for name in ("ps2_stubs.h", "runtime/ee_scheduler.h", "Syscalls/Helpers/State.h"):
-            (directory / name).write_text('#pragma once\n#include "Common.h"\n')
+            (directory / name).write_text('#pragma once\n#include "Common.h"\n', encoding='utf-8')
         cls.exe = directory / "mpeg_tests"
-        result = subprocess.run(["g++", "-std=c++20", "-O1", "-g", "-DPS2X_HAS_FFMPEG=0",
+        result = cxx.run(["g++", "-std=c++20", "-O1", "-g", "-DPS2X_HAS_FFMPEG=0",
                                  "-fsanitize=address,undefined", *(["-fno-pie", "-no-pie"] if sys.platform.startswith("linux") else []), "-fno-sanitize-recover=all", "-Wall", "-Wextra",
                                  "-I", str(stubs), "-I", str(directory),
                                  str(ROOT / "tests/mpeg_profile_tests.cpp"), "-o", str(cls.exe)],

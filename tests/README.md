@@ -9,7 +9,9 @@ python -m unittest discover -s tests -v
 The sync tests use only Python's standard library and temporary directories. They exercise incomplete output,
 overlapping paths, dry runs, initial setup, pruning and preservation of hand-written files and timestamps.
 
-The cheat tests require `g++` with UndefinedBehaviorSanitizer. Without `g++`, unittest explicitly skips that class.
+The cheat tests, like every suite that compiles C++, need the test compiler with UndefinedBehaviorSanitizer: `g++` on
+Linux, `clang-cl` on Windows ([one compiler for the C++ suites](#one-compiler-for-the-c-suites-g-on-linux-clang-cl-on-windows-2026-12-08)).
+Without one, unittest explicitly skips those classes.
 They compile the production implementation against headless input stubs; they do not load graphics, audio or game
 data. Coverage includes malformed/overflowing numbers, RAM bounds, mirror addresses, repeated writes, BOM and
 trailing comments, literal help text, `skip_zero`, and disabling a cheat. Each binary invocation has a five-second
@@ -42,7 +44,7 @@ uploads. See [HOST_TIMING.md](../docs/HOST_TIMING.md) for the required per-port 
 
 ## Audio and patch parity
 
-Requires `g++` (resampler: C++17 + UndefinedBehaviorSanitizer; SPU2: C++20). The resampler checks output rates,
+Requires the test compiler (resampler: C++17 + UndefinedBehaviorSanitizer; SPU2: C++20). The resampler checks output rates,
 DC gain, stereo isolation, impulse delay, invalid steps and frequency response. On POSIX, initialization also
 runs with a 128 KiB stack, NRVO and compiler folding of trigonometric calls disabled, to detect large temporary
 coefficient tables during actual runtime construction. A patch parity check also verifies that the distributable
@@ -59,7 +61,7 @@ No game, graphics or audio device is needed. These tests do not replace a Window
 ## Per-game addresses
 
 IPU, MPEG and font tests compile the complete production translation units against recording host services, with
-UndefinedBehaviorSanitizer. They require C++20 `g++` and exercise missing/invalid profiles, instruction mismatch,
+UndefinedBehaviorSanitizer. They require the C++20 test compiler and exercise missing/invalid profiles, instruction mismatch,
 RAM bounds/aliases, IPU helper continuation, relocated MPEG callbacks/globals, optional movie metadata, repeat-safe
 HD hook installation/restoration, font GP arithmetic and font ID bounds. MPEG decoding and font rendering are not
 validated by these host stubs. The actual generic runner is also compiled and exercised for configuration errors,
@@ -146,7 +148,7 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
   - `test_pnach.py`: `.pnach` parsing, PCSX2 ELF CRC across disc formats, static patching/caves, and runtime toggles.
   - `test_explore_capture.py`: `explore_capture.py` `run` (timeout/env/RAM dumps, exit codes, `--fail-on-misses`), `merge-misses`, `apply-misses` (edits `recomp.toml` `entry_points` keeping comments and CRLF, dry run, rebuild command), and `inspect-ram` MIPS prologue scanning.
   - `test_ps2autotests.py`: `run_ps2autotests.py` log extraction, `PASS`/`DIFF`/`HANG`/`FAIL` classification, the per-test `--prepare-cmd` build hook, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail` (zero network access).
-  - `test_upstream_patch.py`: reverses and reapplies all **25** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
+  - `test_upstream_patch.py`: reverses and reapplies all **26** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
   - `test_pgo_train.py` (2026-12-08): `tools/pgo/pgo_train.py` workload loading and validation (TOML and JSON,
     defaults, timeouts, rejected files, the shipped example files), the per-run environment (cleared prefixes,
     layering), instrumented-build detection, `run` with a fake port (a Python script: good, crashed and hung runs,
@@ -156,3 +158,41 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
     subset selection, path safety and link handling on a synthetic archive. No LLVM is needed.
 - **Expanded CMake/CTest boundary suite (`build/boundaries`, 89 tests)**: adds `chd-zstd-frames`, `chd-inflate`, `chd-cli`, `disc-*` (6 cases), `audio-stretch-*` (3 cases), `host-*` (5 cases), `mc-*` (5 durability/locking cases), and `sio2-*` (5 ECC/mcfs/protocol/durability/2P pad cases).
 - **Standalone `ps2xIOP` CTest (`build/iop`, 9 suites, CI job `windows-iop`)**: builds `third_party/src/PS2Recomp/ps2xIOP` with `-DPS2X_IOP_BUILD_TESTS=ON` and zero external downloads, exercising all 9 IOP test executables including `ps2_iop_sio2_mc_tests` and `ps2_iop_sif_cdvd_romdir_tests`.
+
+## One compiler for the C++ suites: g++ on Linux, clang-cl on Windows (2026-12-08)
+
+The 14 suites that compile C++ fixtures (`test_audio`, `test_build_test_gate`, `test_dod_reference`,
+`test_font_profile`, `test_host_timing`, `test_ipu_init`, `test_mpeg_profile`, `test_neutral_base`,
+`test_overlay_registry`, `test_particle_edges`, `test_ps2_cheats`, `test_ps2_trainer`, `test_storage_boundaries`,
+`test_vfs_encoding`) write their compile commands in `g++` form and run them through `tests/cxx.py`.
+
+- **Linux**: `g++`, with the command unchanged.
+- **Windows**: `clang-cl`, found in this order: `PS2X_LLVM_DIR`, `third_party/_llvm/llvm-23.1.5`
+  (`python tools/fetch_llvm.py`), PATH, `C:\Program Files\LLVM`. It finds Visual Studio's headers and libraries by
+  itself; no developer prompt is needed. `PS2X_TEST_CXX=g++` or `PS2X_TEST_CXX=clang-cl` picks one when both exist.
+- **The same sanitizers**: the `-fsanitize` checks of each suite run with LLVM's Windows runtimes. What differs on
+  Windows:
+  - UBSan's `vptr` check needs the Itanium C++ ABI and does not exist with clang-cl. Every other check, including
+    `float-cast-overflow`, runs.
+  - There is no LeakSanitizer on Windows.
+  - The resampler's 128 KiB stack case uses POSIX resource limits and is skipped.
+- **Runtime libraries**: with UBSan alone a fixture is built `/MT`, because LLVM builds its stand-alone UBSan runtime
+  static. With ASan (a DLL) or without sanitizers it is built `/MD`. LLVM's runtime libraries are linked by full
+  path: Visual Studio 2022's `lib\x64` holds older `clang_rt.*` copies that would otherwise be linked first. An ASan
+  executable gets `clang_rt.asan_dynamic-x86_64.dll` copied next to it.
+- **CTest and CI**: when `cmake -S tests -B build/boundaries` finds clang-cl, it registers each suite as
+  `sanitizers-<suite>` with `PS2X_REQUIRE_TEST_CXX=1`, so a missing compiler fails the suite instead of skipping it.
+  The CI job `windows-boundaries` fetches LLVM (cached) and runs them with the other boundary tests. The Linux
+  `headless` job still runs the `g++` side and reports it, but does not fail the run.
+
+Running the suites on Windows found fixture problems that had been hidden by the skip. They also fail with `g++`:
+
+- The generic runner calls `PS2Runtime::setMissesFile` (Phase 4B) and `ps2x::pgoFlush` (the PGO route). The IPU
+  runner fixture's stub runtime lacked the first, and the fixture did not link the second. It now links the
+  production `ps2_pgo.cpp`.
+- Production sources copied into fixtures are read and written as UTF-8. Python on Windows otherwise uses the
+  locale's code page.
+- `ps2_pad.cpp` posts `WM_CLOSE` through `user32`, as the runtime's CMake links it. The input fixture links `user32`
+  on Windows.
+- The MiniTest gate reads the validator's report as UTF-8. On Windows a pipe got the locale's code page, and cp1252
+  cannot encode the test suite's name.
