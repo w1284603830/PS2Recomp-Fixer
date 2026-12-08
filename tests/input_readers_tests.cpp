@@ -1,5 +1,8 @@
 #include "ps2_input_readers.h"
+#include "ps2_host_menu.h"
+#include "gs/pcsx2gs_api.h"
 #include "runtime/ps2_pad.h"
+#include <raylib.h> // stubs/input: key and button codes
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,8 +17,16 @@ static bool pad=false,menu=false,trainer=false;static int heldKey=0;
 static std::deque<int> keys;
 static bool secondSdl=false, secondRaylib=false;
 static uint8_t secondButtons=0xff;
+static int padButton=-1; // the one raylib button held on 1P's controller
 bool IsWindowFocused(){return true;} bool IsGamepadAvailable(int port){return port ? secondRaylib : pad;}
-bool IsGamepadButtonDown(int,int){return false;}float GetGamepadAxisMovement(int,int){return 0;}
+bool IsGamepadButtonDown(int port,int b){return port==0&&pad&&b==padButton;}float GetGamepadAxisMovement(int,int){return 0;}
+// The in-game menu as ps2_pad.cpp sees it (ps2_host_menu.cpp has its own fixture, host_menu_tests.cpp).
+static bool menuOwns=false,menuOpen=false,escTap=false,startTap=false,menuStart=false;static uint32_t menuPad=0;
+namespace ps2_host_menu{
+ bool isOpen(){return menuOpen;} bool escapeOwned(){return menuOwns;} bool startOwned(){return menuOwns;}
+ bool takeEscapeTap(){bool t=escTap;escTap=false;return t;} bool takeStartTap(){bool t=startTap;startTap=false;return t;}
+ void setHostPad(uint32_t bits,bool start){menuPad=bits;menuStart=start;}
+}
 bool IsKeyDown(int key){return key==heldKey;}int GetKeyPressed(){if(keys.empty())return 0;int k=keys.front();keys.pop_front();return k;}
 double GetTime(){return 100;}
 void *GetWindowHandle(){return nullptr;}
@@ -103,6 +114,42 @@ int main(int argc,char**argv){
  }else if(mode=="threads"){
   std::atomic<bool> go{false};std::thread reader([&]{while(!go.load()){} for(int i=0;i<5000;++i){std::array<uint8_t,32> p{};assert(ps2input::readLatest(a,p.data(),32));}});
   go=true;for(int i=0;i<5000;++i)dodPollHostPadInput();reader.join();
+ }else if(mode=="menu-escape"){ // keyboard: the menu owns Escape (circle's second key); a tap comes back as circle
+  menuOwns=true;heldKey=KEY_ESCAPE;keys.push_back(KEY_ESCAPE);dodPollHostPadInput();
+  assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
+  heldKey=0;escTap=true;dodPollHostPadInput();
+  assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xdfff); // one circle press
+  dodPollHostPadInput();assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
+  heldKey=67;dodPollHostPadInput(); // circle's own key still works
+  assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xdfff);
+  heldKey=0;dodPollHostPadInput();
+  menuOwns=false;heldKey=KEY_ESCAPE;dodPollHostPadInput(); // menu off: Escape is circle again
+  assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xdfff);
+ }else if(mode=="menu-start"){ // controller: the menu owns START and gets the navigation bits
+  menuOwns=true;pad=true;padButton=GAMEPAD_BUTTON_MIDDLE_RIGHT;dodPollHostPadInput();
+  assert(menuStart&&menuPad==0u&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
+  padButton=GAMEPAD_BUTTON_RIGHT_FACE_RIGHT;dodPollHostPadInput();
+  assert(!menuStart&&menuPad==PCSX2GS_PAD_BACK&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xdfff);
+  padButton=GAMEPAD_BUTTON_RIGHT_FACE_DOWN;dodPollHostPadInput();
+  assert(menuPad==PCSX2GS_PAD_ACCEPT&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xbfff);
+  padButton=-1;startTap=true;dodPollHostPadInput(); // a short START press: one START for the game
+  assert(menuPad==0u&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xfff7);
+  dodPollHostPadInput();assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
+  menuOwns=false;padButton=GAMEPAD_BUTTON_MIDDLE_RIGHT;dodPollHostPadInput(); // menu off: START is the game's
+  assert(menuStart&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xfff7);
+ }else if(mode=="menu-open"){ // an open in-game menu captures input like the F2 / F3 panels
+  keys.push_back(88);dodPollHostPadInput();menuOpen=true;
+  assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
+  heldKey=88;dodPollHostPadInput();assert(dodReadHostPadInputForPoll(packet.data(),32)&&buttons(packet)==0xffff);
+  for(int i=4;i<8;++i)assert(packet[i]==128);
+  menuOpen=false;heldKey=0;dodPollHostPadInput();
+  assert(ps2input::readLatest(b,packet.data(),32)&&buttons(packet)==0xffff);
+ }else if(mode=="padstart-owned"){ // DOD_PAD_SCRIPT PADSTART: the controller's START, through the menu's hold
+  menuOwns=true;dodPollHostPadInput();
+  assert(menuStart&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
+ }else if(mode=="padstart-free"){
+  dodPollHostPadInput();
+  assert(menuStart&&ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xfff7);
  }else if(mode=="boot-neutral"){
   dodPollHostPadInput();assert(ps2input::readLatest(a,packet.data(),32)&&buttons(packet)==0xffff);
  }else if(mode=="boot-explicit"){

@@ -69,6 +69,8 @@ Ones with game-specific content now take that content from you instead of fixing
 | `PS2_RUMBLE_TRACE=1` | log libpad actuator alignment and motor values |
 | `PS2_IPU_SEGMENT_HASH=1` | one log line per IPU reset: `ipu-seg <n> bytes=<count> hash=<FNV-1a 64>` over the decoded bytes the game read since the previous reset. Compare two runs (a decoder change, two builds) movie by movie; a segment with no output logs nothing |
 | `PS2_EXIT_AFTER_SECONDS=<s>`, `PS2_EXIT_AFTER_FIELDS=<n>` | stop cleanly after s host seconds or n guest fields (PGO training and scripted runs, [PGO.md](PGO.md)) |
+| `PS2_HOST_MENU_TEST="s:action[:value];..."` | drive the in-game menu in a hidden run (section 9) |
+| `PS2_PERF_OVERLAY=1` | the performance line at the bottom left from the start (PCSX2 GS) |
 
 ## 4. What is still the first port's
 
@@ -251,3 +253,28 @@ cmake ... -DPS2X_REQUIRED_HOOKS=port/required_hooks.json
 - `--root` is stored relative to the manifest, so the manifest can be committed with the port. Keys are paths under
   that root, written with `/`.
 - Exit status 0 means all files match, 1 means a file changed or is missing, 2 means a bad manifest.
+
+## 9. In-game menu
+
+`ps2_host_menu.h` is a menu over the game: hold Escape for 0.75 s, or 1P's controller START for 1 s. It needs the PCSX2
+GS (`renderer = pcsx2`); the CPU raster cannot draw it, and the menu stays off there. The generic runner turns it on
+with `host_menu = 1` in `game.ini` and writes the settings the player changes back into that file. A port with its own
+runner fills `ps2_host_menu::Hooks` and calls `ps2_host_menu::enable(hooks)` once on the window thread, before the host
+loop:
+
+- A row is shown only when its hook is set: `setVolume`, `setRumble`, `setPlayers`, `setGlyphMode`. Leave a hook empty
+  to leave its row out.
+- `save(key, value)` keeps what the player changed; empty = this session only. The header lists the keys.
+- `exclusiveFullscreen = true` offers exclusive fullscreen. It applies at the next start, so the port reads
+  `fullscreen_mode` when it opens the GS.
+- `title`, `subtitle`, `theme` (colors in `PCSX2GS_THEME_*` order) and `text` (English text -> your text, UTF-8) give the
+  menu the port's look and language.
+- `exit` replaces the default, which closes the window the way the player would.
+- Ship the `pcsx2gs.dll` built from the same tree as the runtime. The runtime finds the menu table's fields by version
+  number, and the Onimusha 3 port numbered versions 4-7 differently ([IMPROVEMENTS.md](../IMPROVEMENTS.md) section 37).
+
+`perf_overlay = 1` in the generic runner's `game.ini` shows the performance line at the bottom left
+(`ps2_host_report.h`); unset, `PS2_PERF_OVERLAY=1` does the same.
+
+For hidden test runs, `PS2_HOST_MENU_TEST="seconds:action[:value];..."` drives the menu (the header lists the actions),
+and `DOD_PAD_SCRIPT` accepts `PADSTART`, 1P's controller START through the same path as a real controller.

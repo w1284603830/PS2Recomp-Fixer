@@ -74,6 +74,10 @@ workarounds. Particle-edge fixes require independent qualification per game. Dev
   so each test ELF needs its own recompile and build.
 - **Optional cheat tools (compiled out by default)**: F2 `cheats.ini` RAM menu (`-DPS2X_ENABLE_CHEAT_MENU=ON`) and F3
   port-registered trainer panel (`-DPS2X_ENABLE_TRAINER=ON`). No game cheats are shipped.
+- **In-game menu (off by default)**: `ps2_host_menu.h`, held Escape or 1P's START over the game, drawn by the PCSX2 GS:
+  display mode, window size, internal resolution, volume, rumble, controllers, the performance line and a diagnostics
+  package. A port enables it and gives a hook per row; the generic runner uses `host_menu = 1` in `game.ini`
+  ([docs/GAME_PORTING.md](docs/GAME_PORTING.md) section 9).
 - **Host ergonomics**: UTF-8 process code page, home-directory log redaction (`ps2_hide_home.h`), one-deadline frame
   pacer, and `tools/perf/` profiling/ISA-audit scripts.
 - **clang-cl release route with PGO and ThinLTO**: PS2Recomp builds with clang-cl by default, with the pinned LLVM
@@ -248,7 +252,7 @@ Both tools are compiled out unless explicitly requested: zero F2/F3 handling, ze
 
 ## Tests & Verification
 
-Latest local Windows full regression, clang-cl and MSVC (2026-12-08, branch `feat/20261208-port-harvest-small`; full history in
+Latest local Windows full regression, clang-cl and MSVC (2026-12-08, branch `feat/20261208-host-menu`; full history in
 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)):
 
 | Suite | Result (2026-12-08) |
@@ -256,10 +260,10 @@ Latest local Windows full regression, clang-cl and MSVC (2026-12-08, branch `fea
 | `ps2x_tests` (`build_all.ps1`) | **500 total / 476 passed / 24 reviewed historical exceptions / 0 new failures**, with clang-cl 23.1.5 (the default) and with `-Toolchain msvc`; the `-Pgo generate`, `-Pgo use`, `-Lto runtime` and `-Lto all` builds passed the same gate before upstream patch #26 added one case |
 | `ps2xIOP` suites (bundled & standalone `build/iop`) | **9 / 9 passed** (emulator, imports, compat 18/18, import version 6/6, SPU2, mailbox 6/6, SIF DMA/intr 10/10, SIO2 MC/2P 2/2, SIF/CDVD/ROMDIR 6/6) |
 | GS cache tests | **45 / 45 passed** |
-| Boundary CTest (`build/boundaries`) | **105 / 105 passed** (CHD/zstd, disc ISO/BIN+CUE/CSO/CHD/DVD9, WSOLA audio stretch, VFS/UTF-8/CP932/GBK/Big5, memory/VAG, overlays, host utils, MC durability, SIO2 ECC/mcfs/2P, and the 15 C++ suites with clang-cl ASan/UBSan, `sanitizers-*`) |
-| Python offline suites (`unittest discover -s tests`) | **317 tests on Windows: 316 passed, 0 failed, 1 skipped** (the POSIX stack-limit case); the C++ suites build with clang-cl and ASan/UBSan on Windows, `g++` on Linux ([tests/README.md](tests/README.md)); includes **27 / 27** upstream patch-series round-trip byte parity (`test_upstream_patch.py`) and the PGO / A/B tooling (`test_pgo_train.py`) |
+| Boundary CTest (`build/boundaries`) | **106 / 106 passed** (CHD/zstd, disc ISO/BIN+CUE/CSO/CHD/DVD9, WSOLA audio stretch, VFS/UTF-8/CP932/GBK/Big5, memory/VAG, overlays, host utils, MC durability, SIO2 ECC/mcfs/2P, and the 16 C++ suites with clang-cl ASan/UBSan, `sanitizers-*`) |
+| Python offline suites (`unittest discover -s tests`) | **332 tests on Windows: 331 passed, 0 failed, 1 skipped** (the POSIX stack-limit case); the C++ suites build with clang-cl and ASan/UBSan on Windows, `g++` on Linux ([tests/README.md](tests/README.md)); includes **28 / 28** upstream patch-series round-trip byte parity (`test_upstream_patch.py`) and the PGO / A/B tooling (`test_pgo_train.py`) |
 | PGO loop with `ps2x_tests` as the workload | instrumented build → `pgo_train.py run` / `merge` / `report` → `-Pgo use` build: tests pass, `pgo_train.py check` reports a deliberate control-flow change |
-| GitHub Actions CI ([neutral-base.yml](.github/workflows/neutral-base.yml)) | 4 jobs on every push / PR: `headless` (Ubuntu), `windows-gs`, `windows-boundaries` (+ Windows Python tooling & patch parity), `windows-iop` (9 standalone IOP suites); `headless` reports but does not fail the run (its C++ suites also run with clang-cl in `windows-boundaries`). The full `ps2x_tests` build runs in the manual [ps2x-tests.yml](.github/workflows/ps2x-tests.yml) workflow, in three jobs: `msvc`, `clang` and `clang-pgo` (the whole PGO loop). The last run of PR #19 and the push of `main` at `eb0b184` passed all 4 jobs, `headless` (`g++` on Linux) included ([BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)) |
+| GitHub Actions CI ([neutral-base.yml](.github/workflows/neutral-base.yml)) | 4 jobs on every push / PR: `headless` (Ubuntu), `windows-gs`, `windows-boundaries` (+ Windows Python tooling & patch parity), `windows-iop` (9 standalone IOP suites); `headless` reports but does not fail the run (its C++ suites also run with clang-cl in `windows-boundaries`). The full `ps2x_tests` build runs in the manual [ps2x-tests.yml](.github/workflows/ps2x-tests.yml) workflow, in three jobs: `msvc`, `clang` and `clang-pgo` (the whole PGO loop). The last run of PR #20 and the push of `main` at `759c4ba` passed all 4 jobs, `headless` (`g++` on Linux) included ([BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)) |
 
 > **Evidence boundary**: passing base builds, synthetic unit suites, and empty runners validate shared mechanisms only —
 > they never substitute for per-game progression, visual/audio review, or hardware/GPU testing. Follow

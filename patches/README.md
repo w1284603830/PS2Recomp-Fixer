@@ -35,6 +35,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_review_fixes_20261208.dif
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_clang_pgo_20261208.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_p5_fixes_20261208.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_port_harvest_20261208.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_host_menu_20261208.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -106,3 +107,11 @@ segment between IPU resets, off by default. `cmake/ps2x_required_hooks.py` with 
 default, checks nothing. The crash handler in `ps2_host_os.cpp` calls the `std::terminate` handler that was installed
 before it, after writing the minidump. The Fixer checkout carries the tests (`test_ipu_segment_hash`,
 `test_required_hooks`, CTest `host-terminate-chain`). No header that generated code includes changed.
+
+Patch 28 (2026-12-08 in-game menu) adds `ps2_host_menu.h/.cpp`, a game-neutral in-game menu that stays off until a
+runner calls `ps2_host_menu::enable`. Holding Escape or 1P's START opens it; the PCSX2 GS draws it through the menu
+table, which the runtime's copy of `pcsx2gs_api.h` extends to version 7 (the DLL's half is in `third_party/src/pcsx2gs`,
+outside this series). `ps2_pad.cpp` hands Escape and START to the menu while it owns them and gains the `PADSTART`
+script button; `dodpcsx2::setScale` changes the internal resolution at the next vsync; `ps2_runtime.cpp` runs the
+menu's tick before the report service's. The Fixer checkout carries the tests (`test_host_menu`, the `menu-*` and
+`padstart-*` input-reader cases, the generic runner's `host_menu` case). No header that generated code includes changed.

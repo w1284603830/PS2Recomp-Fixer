@@ -48,9 +48,11 @@ typedef struct Pcsx2GsPrivRegs
     uint64_t siglblid;
 } Pcsx2GsPrivRegs;
 
-// In-game menu (version 4): a small immediate-mode UI on top of the image, drawn with the DLL's own ImGui. The draw
-// callback set with set_menu runs on the GS thread at every present and builds the menu with these calls (UTF-8
-// strings; the bool results say "clicked" / "changed" / "open"). Mods will draw their panels with the same table.
+// In-game menu: a small immediate-mode UI on top of the image, drawn with the DLL's own ImGui. The draw callback set
+// with set_menu runs on the GS thread at every present and builds the menu with these calls (UTF-8 strings; the bool
+// results say "clicked" / "changed" / "open"). Mods will draw their panels with the same table. Fields are only ever
+// appended: check version before calling one that a newer table added (the F2 cheat menu needs 3, the host menu
+// ps2_host_menu.cpp draws its sidebar with 5 and falls back to centered panels below that).
 typedef struct Pcsx2GsUi
 {
     uint32_t version;
@@ -91,12 +93,64 @@ typedef struct Pcsx2GsUi
     int (*begin_panel)(const char *title, int *open, float width, float height, uint32_t flags);
     // Hover help for the item just drawn (wrapped, ~30 characters per line).
     void (*tooltip)(const char *text);
+    // version 4
+    // A button as wide as the window; height in the same 900-line units as begin_window (0 = the usual height).
+    int (*button_wide)(const char *label, float height);
+    // version 5: sidebar menus in the port's own look. Sizes are 900-line units (scaled with the image height).
+    // Colors for the following calls (PCSX2GS_THEME_* order, R in the low byte) until pop_theme; colors = NULL keeps
+    // the current set (the DLL's neutral dark one until a port pushes its own).
+    void (*push_theme)(const uint32_t *colors, int count);
+    void (*pop_theme)(void);
+    // Darkens the image behind the menu (0..1); once per frame, before the panels.
+    void (*dim)(float alpha);
+    // A full-height panel from x (negative while it slides in) and width wide: no title bar, fixed. style
+    // PCSX2GS_SIDEBAR_RAIL draws the rail gradient with the accent line on its right edge, _CONTENT the ground
+    // gradient with a hairline edge; alpha fades it; focus gives it the keyboard / controller focus. end_window closes.
+    int (*begin_sidebar)(const char *id, float x, float width, uint32_t style, float alpha, int focus);
+    // The rail's cap: a title and a small sub-title on the ground color, the accent line under it.
+    void (*rail_cap)(const char *title, const char *subtitle);
+    // A rail entry (a label over a small sub-label); the selected or focused one gets the accent band from the edge.
+    int (*rail_item)(const char *label, const char *sublabel, int selected);
+    // Moves the following rail items to the bottom of the rail, leaving room for count of them.
+    void (*rail_bottom)(int count);
+    // A page title and a section heading (bold).
+    void (*page_title)(const char *text);
+    void (*section)(const char *text);
+    // A segment button: raised with a hairline frame, the accent fill when selected, the focus ring when focused.
+    int (*segment)(const char *label, int selected);
+    // version 6: bounded sliders without text entry (the value is clamped to minimum..maximum; 0 = unchanged).
+    int (*slider_int)(const char *label, int *value, int minimum, int maximum);
+    int (*slider_float)(const char *label, float *value, float minimum, float maximum);
+    // version 7: HUD text that takes no input, drawn over everything at normalized image coordinates (0..1) and kept
+    // inside the image. overlay_text: a line on a dark box, x,y its top left. overlay_mark: outlined text, scale times
+    // the HUD text size (1..6), x,y the bottom centre of the mark.
+    void (*overlay_text)(float x, float y, uint32_t rgba, const char *text);
+    void (*overlay_mark)(float x, float y, float scale, uint32_t rgba, const char *text);
 } Pcsx2GsUi;
 
 enum
 {
     PCSX2GS_PANEL_LEFT = 1u << 0,
     PCSX2GS_PANEL_FOCUS = 1u << 1,
+    PCSX2GS_PANEL_CENTER = 1u << 2, // version 4: centered instead of at an edge (a modal-style menu)
+};
+
+// begin_sidebar styles and push_theme color slots (version 5).
+enum
+{
+    PCSX2GS_SIDEBAR_RAIL = 0u,
+    PCSX2GS_SIDEBAR_CONTENT = 1u,
+};
+enum
+{
+    PCSX2GS_THEME_RAIL_TOP, PCSX2GS_THEME_RAIL_BOTTOM,     // rail gradient
+    PCSX2GS_THEME_RAIL_INK, PCSX2GS_THEME_RAIL_INK_SOFT,   // text on the rail, its sub-labels
+    PCSX2GS_THEME_ACCENT, PCSX2GS_THEME_ACCENT_DEEP,       // selection band / fill (top, bottom), the rail's edge line
+    PCSX2GS_THEME_GROUND_TOP, PCSX2GS_THEME_GROUND_BOTTOM, // content gradient, the rail's cap
+    PCSX2GS_THEME_RAISED, PCSX2GS_THEME_HAIR,              // segment and slider ground, hairlines and frames
+    PCSX2GS_THEME_INK, PCSX2GS_THEME_INK_DIM,              // text, secondary text
+    PCSX2GS_THEME_FOCUS,                                   // keyboard / controller focus ring
+    PCSX2GS_THEME_COUNT
 };
 
 typedef void (*Pcsx2GsMenuFn)(const Pcsx2GsUi *ui, void *user);

@@ -35,6 +35,7 @@
 - **遺漏 PC 收集與無頭探索**：`PS2_MISSES_FILE`／`--misses` 去重紀錄遺漏重編譯目標 PC 並標註所屬 overlay、中立 `PS2_RAM_DUMP*` 別名，以及離線輔助工具 `tools/explore_capture.py`（`run`、`merge-misses`、可選擇執行重建指令並寫入 `recomp.toml` `entry_points` 的 `apply-misses`、`inspect-ram` 含 MIPS 函式序言掃描）。
 - **離線優先 `ps2autotests` 測試框架**：`tools/run_ps2autotests.py`（預設零網路、僅顯式 `--fetch` 下載鎖定版本的 `unknownbrackets/ps2autotests`），每個測試可用 `--prepare-cmd` 先重編譯與建置，自動過濾執行期日誌、產生 unified diff、`--known-diff`、`--reclassify` 與 Markdown 摘要。靜態重編譯器只能執行建置時納入的程式碼，因此每個測試 ELF 都要各自重編譯與建置。
 - **選用金手指與修改器（預設屏蔽編出）**：F2 `cheats.ini` 面板（`-DPS2X_ENABLE_CHEAT_MENU=ON`）與 F3 移植自訂修改器（`-DPS2X_ENABLE_TRAINER=ON`），倉庫本身不附任何遊戲金手指。
+- **遊戲內選單（預設關閉）**：`ps2_host_menu.h`，在遊戲中長按 Escape 或 1P 的 START 開啟，由 PCSX2 GS 繪製：顯示模式、視窗大小、內部解析度、音量、震動、手把、效能列與診斷包。由移植開啟並為每一列提供 hook；通用 runner 在 `game.ini` 設 `host_menu = 1`（見 [docs/GAME_PORTING.md](docs/GAME_PORTING.md) 第 9 節）。
 - **主機端最佳化**：UTF-8 程序代碼頁、日誌家目錄路徑隱碼（`ps2_hide_home.h`）、單一 deadline 限幀器，以及 `tools/perf/` 效能與 ISA 掃描腳本。
 - **clang-cl 正式版路線（PGO 與 ThinLTO）**：PS2Recomp 預設用 clang-cl 建置，LLVM 23.1.5 由 `tools/fetch_llvm.py` 取得；`build_all.ps1 -Pgo generate|use -Lto runtime|all`、讓訓練自行結束的 `ps2x::pgoFlush()` 與 `PS2_EXIT_AFTER_SECONDS`／`PS2_EXIT_AFTER_FIELDS`、`tools/pgo/pgo_train.py`（run／merge／report／check）與 `tools/perf/ab_cpu.py`（不重疊核心同時 A/B）。每個移植各自訓練自己的 profile：[docs/PGO.zh-TW.md](docs/PGO.zh-TW.md)。
 
@@ -173,17 +174,17 @@ python -I tools/new_port.py --iso D:\games\MyGame.chd --out D:\ports\mygame --ti
 
 ## 測試與驗證
 
-2026-12-08 於本地 Windows（clang-cl 與 MSVC）分支 `feat/20261208-port-harvest-small` 之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
+2026-12-08 於本地 Windows（clang-cl 與 MSVC）分支 `feat/20261208-host-menu` 之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
 
 | 測試套件 | 結果（2026-12-08） |
 |---|---|
 | `ps2x_tests`（`build_all.ps1`） | **500 項／476 通過／24 項既有具名例外／0 新增失敗**，clang-cl 23.1.5（預設）與 `-Toolchain msvc` 皆同；`-Pgo generate`、`-Pgo use`、`-Lto runtime`、`-Lto all` 建置在上游補丁 #26 新增一項測試之前通過同一道閘門 |
 | `ps2xIOP` 套件（整合與獨立 `build/iop`） | **9／9 全數通過**（emulator、imports、compat 18/18、import version 6/6、SPU2、mailbox 6/6、SIF DMA/intr 10/10、SIO2 MC/2P 2/2、SIF/CDVD/ROMDIR 6/6） |
 | GS 快取測試 | **45／45 通過** |
-| 邊界測試 CTest（`build/boundaries`） | **105／105 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P，以及 15 個以 clang-cl ASan／UBSan 編譯的 C++ 測試 `sanitizers-*`） |
-| 離線 Python 測試（`unittest discover -s tests`） | **Windows 上 317 項：316 通過、0 失敗、1 項跳過**（POSIX 堆疊上限測試）；C++ 測試在 Windows 用 clang-cl 加 ASan／UBSan 編譯，Linux 用 `g++`（見 [tests/README.md](tests/README.md)）；含 **27／27** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`）與 PGO／A/B 工具測試（`test_pgo_train.py`） |
+| 邊界測試 CTest（`build/boundaries`） | **106／106 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P，以及 16 個以 clang-cl ASan／UBSan 編譯的 C++ 測試 `sanitizers-*`） |
+| 離線 Python 測試（`unittest discover -s tests`） | **Windows 上 332 項：331 通過、0 失敗、1 項跳過**（POSIX 堆疊上限測試）；C++ 測試在 Windows 用 clang-cl 加 ASan／UBSan 編譯，Linux 用 `g++`（見 [tests/README.md](tests/README.md)）；含 **28／28** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`）與 PGO／A/B 工具測試（`test_pgo_train.py`） |
 | 以 `ps2x_tests` 為工作量的 PGO 流程 | 儀器化建置 → `pgo_train.py run`／`merge`／`report` → `-Pgo use` 建置：測試通過，`pgo_train.py check` 能抓到刻意加入的控制流程改動 |
-| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）；`headless` 只回報結果、不讓整體失敗（同一批 C++ 測試也在 `windows-boundaries` 以 clang-cl 執行）。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)，分 `msvc`、`clang`、`clang-pgo`（完整 PGO 流程）三個工作。PR #19 的最後一次執行與 `main` 在 `eb0b184` 的 push 皆 4 個工作全數通過，含 `headless`（Linux 上的 `g++`）（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
+| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）；`headless` 只回報結果、不讓整體失敗（同一批 C++ 測試也在 `windows-boundaries` 以 clang-cl 執行）。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)，分 `msvc`、`clang`、`clang-pgo`（完整 PGO 流程）三個工作。PR #20 的最後一次執行與 `main` 在 `759c4ba` 的 push 皆 4 個工作全數通過，含 `headless`（Linux 上的 `g++`）（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
 
 > **證據邊界聲明**：基底建置、合成單元測試與空 runner 通過僅代表共用機制正確，不能代替實際遊戲流程、畫面與聽感驗收，亦不保證其他顯卡或遊戲相容。各遊戲驗收請遵循 [docs/REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)（[English](docs/REGRESSION_TESTING.md)）、[docs/NEUTRAL_BASE_MIGRATION.md](docs/NEUTRAL_BASE_MIGRATION.md)、[docs/PARTICLE_EDGE_PROFILES.md](docs/PARTICLE_EDGE_PROFILES.md) 與 [docs/HOST_TIMING.md](docs/HOST_TIMING.md)。
 

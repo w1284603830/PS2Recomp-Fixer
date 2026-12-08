@@ -111,3 +111,34 @@ class IpuInitTests(unittest.TestCase):
             result = self.run_runner(*base)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("[test-runtime] ipu=0", result.stderr)
+
+    def test_runner_menu_is_opt_in_and_saves_into_game_ini(self):
+        settings = self.directory / "game.ini"  # the runner reads game.ini next to its executable
+        self.addCleanup(settings.unlink, missing_ok=True)
+        with tempfile.TemporaryDirectory() as directory:
+            elf, iso = (Path(directory) / name for name in ("boot.elf", "game.iso"))
+            elf.touch()
+            iso.touch()
+            base = ("--elf", str(elf), "--iso", str(iso))
+            result = self.run_runner(*base)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("[test-menu]", result.stderr)  # off by default
+            self.assertNotIn("[test-report]", result.stderr)  # unset: PS2_PERF_OVERLAY keeps deciding
+
+            original = (b"\xef\xbb\xbf# my settings\r\nwindow = 640x480\r\n; keep this\r\n"
+                        b"rumble=0\r\nwindow=320x240\r\nperf_overlay = 1\r\n")
+            settings.write_bytes(original)
+            result = self.run_runner(*base, "--host_menu", "1", "--title", "Sample")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("[test-report] overlay=1", result.stderr)
+            # No audio device in the stub raylib, so the volume hook stays empty; rumble always has one.
+            self.assertIn("[test-menu] enable display=0 volume=100 rumble=0 settings=game.ini title=Sample "
+                          "setVolume=0 setRumble=1", result.stderr)
+            # Every window line is rewritten in place (the last one is the one readIni keeps); the BOM, comments,
+            # other keys and CRLF endings stay; volume is appended.
+            self.assertEqual(settings.read_bytes(),
+                             b"\xef\xbb\xbf# my settings\r\nwindow = 800x600\r\n; keep this\r\n"
+                             b"rumble=0\r\nwindow = 800x600\r\nperf_overlay = 1\r\nvolume = 40\r\n")
+            self.assertFalse(settings.with_name("game.ini.tmp").exists())
+            result = self.run_runner(*base, "--host_menu", "1")
+            self.assertIn("[test-menu] enable display=0 volume=40 rumble=0", result.stderr)

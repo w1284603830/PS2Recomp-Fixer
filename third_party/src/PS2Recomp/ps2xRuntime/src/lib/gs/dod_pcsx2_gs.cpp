@@ -87,6 +87,7 @@ namespace
     std::string g_renderer = "pcsx2";
     int g_scale = 1;
     std::atomic<int> g_currentScale{1};
+    std::atomic<int> g_pendingScale{0}; // [Fixer] setScale (the in-game menu), taken by the GS thread at a vsync
     int g_vsync = 2;
     std::string g_options;
 
@@ -396,6 +397,14 @@ namespace dodpcsx2
             g_width = width;
             g_height = height;
             g_api->resize(width, height);
+        }
+        // [Fixer] The in-game menu's internal resolution (setScale): PCSX2's GSUpdateConfig on this thread.
+        if (const int pending = g_pendingScale.exchange(0, std::memory_order_acq_rel); pending > 0 && g_api->set_scale)
+        {
+            g_api->set_scale(static_cast<float>(pending));
+            g_scale = pending;
+            g_currentScale.store(pending, std::memory_order_relaxed);
+            std::fprintf(stderr, "[pcsx2-gs] internal scale now %d\n", pending);
         }
         const auto presentStart = std::chrono::steady_clock::now();
         g_api->vsync(&priv);
@@ -973,7 +982,14 @@ namespace dodpcsx2
 
     int scale()
     {
-        return g_currentScale.load(std::memory_order_relaxed);
+        const int pending = g_pendingScale.load(std::memory_order_acquire);
+        return pending > 0 ? pending : g_currentScale.load(std::memory_order_relaxed);
+    }
+
+    void setScale(int scale)
+    {
+        if (g_api)
+            g_pendingScale.store(std::clamp(scale, 1, 8), std::memory_order_release);
     }
 
     uint64_t presents()
@@ -1109,6 +1125,7 @@ namespace dodpcsx2
     void readFifo(uint8_t *, uint32_t) {}
     void requestSnapshot(const char *) {}
     int scale() { return 1; }
+    void setScale(int) {}
     void requestLineCapture(const char *, bool, bool, const char *) {}
     uint64_t presents() { return 0u; }
     uint64_t flips() { return 0u; }

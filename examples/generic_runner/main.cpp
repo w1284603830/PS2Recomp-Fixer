@@ -21,11 +21,16 @@
 //   ipu_vq       guest address of libipu's 32-byte VQ input (16-byte aligned) required with ipu_iq
 //   ipu_d4_chcr  optional guest helper for D4_CHCR; 0 writes it directly     default: 0
 //   misses       optional output path for missing recompiled target PCs      default: off (or PS2_MISSES_FILE)
+//   perf_overlay 0 / 1, the performance line at the bottom left (PCSX2 GS)     default: off (or PS2_PERF_OVERLAY=1)
+//   host_menu    0 / 1, the in-game menu (hold Esc or 1P's START; ps2_host_menu.h); it saves the settings it
+//                changes (window, fullscreen, volume, rumble, perf_overlay) back into game.ini   default: 0
 //
 // Per-game GS settings (PCSX2's GameIndex.yaml fixes such as half_pixel_offset / native_scaling / blending) go in
 // gs_options; nothing is applied by default.
 #include "ps2_host_cpu.h"
+#include "ps2_host_menu.h"
 #include "ps2_host_os.h"
+#include "ps2_host_report.h"
 #include "ps2_pgo.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_pad.h"
@@ -48,6 +53,7 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <vector>
 
 bool dodKzvuInstall(PS2Runtime &runtime, const char *mode); // lib/vu/dod_kzvu.cpp
 void dodConfigureGamepad(bool enabled);
@@ -111,6 +117,52 @@ namespace
         return (p.is_absolute() ? p : base / p).lexically_normal();
     }
 
+    // Sets key = value in a flat ini file: the lines with that key are rewritten in place (comments, other keys, a
+    // UTF-8 BOM, line endings and the line order stay), else the line is appended. Written to a temporary file, then
+    // renamed over the original.
+    bool saveIniValue(const fs::path &path, const std::string &key, const std::string &value)
+    {
+        std::vector<std::string> lines;
+        {
+            std::ifstream in(path, std::ios::binary); // binary on both ends: the file's own line endings stay
+            for (std::string line; std::getline(in, line);)
+                lines.push_back(line);
+        }
+        // Every line with the key is rewritten: readIni keeps the last one, so a duplicate must not hide the new value.
+        bool found = false;
+        for (size_t i = 0; i < lines.size(); ++i)
+        {
+            std::string line = lines[i];
+            const bool bom = i == 0 && line.rfind("\xEF\xBB\xBF", 0) == 0;
+            if (bom)
+                line.erase(0, 3);
+            const std::string t = trim(line);
+            const size_t eq = t.find('=');
+            if (t.empty() || t[0] == '#' || t[0] == ';' || eq == std::string::npos || trim(t.substr(0, eq)) != key)
+                continue;
+            const bool cr = !line.empty() && line.back() == '\r'; // keep a CRLF file CRLF
+            lines[i] = std::string(bom ? "\xEF\xBB\xBF" : "") + key + " = " + value + (cr ? "\r" : "");
+            found = true;
+        }
+        if (!found)
+        {
+            const bool cr = !lines.empty() && !lines.back().empty() && lines.back().back() == '\r';
+            lines.push_back(key + " = " + value + (cr ? "\r" : ""));
+        }
+        fs::path temporary = path;
+        temporary += ".tmp";
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            for (const std::string &line : lines)
+                out << line << '\n';
+            if (!out.flush())
+                return false;
+        }
+        std::error_code ec;
+        fs::rename(temporary, path, ec);
+        return !ec;
+    }
+
     bool parseWindowSize(const std::string &text, int &width, int &height)
     {
         int w = 0, h = 0;
@@ -135,7 +187,8 @@ int main(int argc, char *argv[])
         {
             const std::string key = argv[i];
             const char *known[] = {"elf", "iso", "title", "window", "fullscreen", "renderer", "gs_scale",
-                                   "gs_options", "vu1", "volume", "rumble", "gparam", "ipu_iq", "ipu_vq", "ipu_d4_chcr", "misses"};
+                                   "gs_options", "vu1", "volume", "rumble", "gparam", "ipu_iq", "ipu_vq", "ipu_d4_chcr", "misses",
+                                   "perf_overlay", "host_menu"};
             if (key.rfind("--", 0) != 0 || std::find(std::begin(known), std::end(known), key.substr(2)) == std::end(known))
             {
                 std::cerr << "unknown argument: " << key << std::endl;
@@ -272,6 +325,28 @@ int main(int argc, char *argv[])
         if (ipuConfigured)
             ps2_stubs::dodConfigureIpuInit(iq, vq, helper);
         // MPEG HLE needs an independently verified MpegGameProfile configured here; see GAME_PORTING.md.
+        if (ini.count("perf_overlay")) // unset: PS2_PERF_OVERLAY still decides, as before
+            ps2_host_report::setOverlay(ini["perf_overlay"] == "1");
+        if (get("host_menu", "0") == "1")
+        {
+            // The in-game menu (ps2_host_menu.h), off by default. Texts stay English; a port translates them with
+            // hooks.text and gives its own look with hooks.title / hooks.theme.
+            ps2_host_menu::Hooks hooks;
+            const fs::path settings = exeDir / "game.ini";
+            hooks.save = [settings](const std::string &key, const std::string &value) {
+                if (!saveIniValue(settings, key, value))
+                    std::cerr << "[runner] could not save " << key << " to " << settings.string() << std::endl;
+            };
+            hooks.settingsFile = "game.ini";
+            hooks.displayMode = fullscreen ? 1 : 0;
+            hooks.volume = std::clamp(std::atoi(get("volume", "100").c_str()), 0, 100);
+            if (IsAudioDeviceReady())
+                hooks.setVolume = [](int percent) { SetMasterVolume(static_cast<float>(percent) / 100.0f); };
+            hooks.rumble = get("rumble", "1") != "0";
+            hooks.setRumble = [](bool on) { dodConfigureGamepad(on); };
+            hooks.title = title;
+            ps2_host_menu::enable(hooks);
+        }
         runtime.run();
         const bool executionFailed = runtime.executionFailed();
         std::cout.flush();

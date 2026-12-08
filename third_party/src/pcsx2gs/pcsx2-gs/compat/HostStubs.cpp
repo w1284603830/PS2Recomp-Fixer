@@ -23,6 +23,7 @@
 #include "common/CrashHandler.h"
 #include "common/Image.h"
 #include "imgui.h"
+#include "imgui_internal.h" // the sidebar items: NavCursorVisible, item flags
 #include "imgui_freetype.h"
 
 #include <algorithm>
@@ -50,6 +51,7 @@ namespace
     uint32_t g_osdTopRgba = 0;
     float g_osdTopAlpha = 1.0f;
     ImFont *g_osdFont = nullptr;
+    ImFont *g_boldFont = nullptr; // sidebar headings (menu table version 5); null = the OSD font
 
     std::string g_textureSerial; // SetTextureFolder: the pack folder's name
     std::string g_gameTitle;
@@ -77,14 +79,42 @@ namespace
             *open = keep ? 1 : 0;
         return visible ? 1 : 0;
     }
-    void UiEndWindow() { ImGui::End(); }
+    int g_sidebarPops = 0; // style vars begin_sidebar left pushed for the next end_window
+    void UiEndWindow()
+    {
+        ImGui::End();
+        if (g_sidebarPops > 0)
+        {
+            ImGui::PopStyleVar(g_sidebarPops);
+            g_sidebarPops = 0;
+        }
+    }
     int UiBeginTabBar(const char *id) { return ImGui::BeginTabBar(id) ? 1 : 0; }
     void UiEndTabBar() { ImGui::EndTabBar(); }
     int UiBeginTab(const char *label) { return ImGui::BeginTabItem(label) ? 1 : 0; }
     void UiEndTab() { ImGui::EndTabItem(); }
     void UiText(const char *text) { ImGui::TextUnformatted(text ? text : ""); }
     void UiTextWrapped(const char *text) { ImGui::TextWrapped("%s", text ? text : ""); }
-    void UiTextDisabled(const char *text) { ImGui::TextDisabled("%s", text ? text : ""); }
+    // Theme of the sidebar menus (push_theme, version 5): a neutral dark set until a port pushes its own colors.
+    ImU32 g_theme[PCSX2GS_THEME_COUNT] = {
+        IM_COL32(222, 224, 228, 255), IM_COL32(170, 174, 182, 255), IM_COL32(20, 22, 28, 255), IM_COL32(80, 84, 94, 255),
+        IM_COL32(70, 120, 210, 255), IM_COL32(40, 70, 140, 255), IM_COL32(28, 30, 36, 255), IM_COL32(12, 13, 16, 255),
+        IM_COL32(36, 38, 46, 255), IM_COL32(64, 68, 80, 255), IM_COL32(236, 238, 242, 255), IM_COL32(140, 146, 158, 255),
+        IM_COL32(90, 170, 255, 255)};
+    int g_themePushed = 0;
+
+    // Inside a theme (the sidebar pages, fixed width) secondary text wraps instead of running past the panel's edge.
+    void UiTextDisabled(const char *text)
+    {
+        if (g_themePushed > 0)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", text ? text : "");
+            ImGui::PopStyleColor();
+        }
+        else
+            ImGui::TextDisabled("%s", text ? text : "");
+    }
     void UiTextColored(uint32_t rgba, const char *text)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(rgba));
@@ -150,8 +180,11 @@ namespace
         const bool left = (flags & PCSX2GS_PANEL_LEFT) != 0;
         const float margin = std::max(12.0f, display.x * 0.02f);
         ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Appearing);
-        ImGui::SetNextWindowPos(ImVec2(left ? margin : display.x - margin, display.y * 0.5f), ImGuiCond_Appearing,
-                                ImVec2(left ? 0.0f : 1.0f, 0.5f));
+        if (flags & PCSX2GS_PANEL_CENTER)
+            ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        else
+            ImGui::SetNextWindowPos(ImVec2(left ? margin : display.x - margin, display.y * 0.5f), ImGuiCond_Appearing,
+                                    ImVec2(left ? 0.0f : 1.0f, 0.5f));
         if (flags & PCSX2GS_PANEL_FOCUS)
             ImGui::SetNextWindowFocus();
         bool keep = open ? *open != 0 : true;
@@ -172,11 +205,323 @@ namespace
         }
     }
 
-    const Pcsx2GsUi g_ui = {3u, UiBeginWindow, UiEndWindow, UiBeginTabBar, UiEndTabBar, UiBeginTab, UiEndTab, UiText,
+    // Version 4.
+    int UiButtonWide(const char *label, float height)
+    {
+        const float h = height > 0.0f ? height * ImGui::GetStyle().FontScaleMain : 0.0f;
+        return ImGui::Button(label, ImVec2(-FLT_MIN, h)) ? 1 : 0;
+    }
+
+    // Version 5: sidebar menus (ps2_host_menu.cpp). Colors come from push_theme (g_theme above); sizes are 900-line
+    // units like UiBeginWindow. Taken from the in-game menus of the Ultraman, Dawn of Dreams and Onimusha 3 ports.
+    float g_sidebarAlpha = 1.0f;
+    bool g_sidebarFirst = false; // the next item is the panel's first: its default focus
+
+    float MenuScale()
+    {
+        return std::clamp(ImGui::GetIO().DisplaySize.y / 900.0f, 0.7f, 1.8f);
+    }
+
+    ImU32 Faded(ImU32 color, float alpha)
+    {
+        const ImU32 a = static_cast<ImU32>(((color >> IM_COL32_A_SHIFT) & 0xFFu) * std::clamp(alpha, 0.0f, 1.0f));
+        return (color & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
+    }
+
+    ImU32 Theme(int slot)
+    {
+        return Faded(g_theme[slot], g_sidebarAlpha);
+    }
+
+    ImFont *BoldFont()
+    {
+        return g_boldFont ? g_boldFont : ImGui::GetFont();
+    }
+
+    void UiPushTheme(const uint32_t *colors, int count)
+    {
+        for (int i = 0; colors && i < std::min(count, static_cast<int>(PCSX2GS_THEME_COUNT)); ++i)
+            g_theme[i] = colors[i];
+        if (g_themePushed > 0) // a push without its pop: start over instead of growing ImGui's color stack
+            ImGui::PopStyleColor(g_themePushed);
+        ImGui::PushStyleColor(ImGuiCol_Text, g_theme[PCSX2GS_THEME_INK]);
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, g_theme[PCSX2GS_THEME_INK_DIM]);
+        ImGui::PushStyleColor(ImGuiCol_Separator, g_theme[PCSX2GS_THEME_HAIR]);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, g_theme[PCSX2GS_THEME_HAIR]);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, g_theme[PCSX2GS_THEME_INK_DIM]);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(0, 0, 0, 0)); // rail items and segments draw their own ring
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, g_theme[PCSX2GS_THEME_RAISED]);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, g_theme[PCSX2GS_THEME_HAIR]);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, g_theme[PCSX2GS_THEME_HAIR]);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, g_theme[PCSX2GS_THEME_ACCENT]);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, g_theme[PCSX2GS_THEME_FOCUS]);
+        g_themePushed = 12;
+    }
+
+    void UiPopTheme()
+    {
+        if (g_themePushed > 0)
+            ImGui::PopStyleColor(g_themePushed);
+        g_themePushed = 0;
+    }
+
+    void UiDim(float alpha)
+    {
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), display,
+                                                      IM_COL32(0, 0, 0, static_cast<int>(255 * std::clamp(alpha, 0.0f, 1.0f))));
+    }
+
+    int UiBeginSidebar(const char *id, float x, float width, uint32_t style, float alpha, int focus)
+    {
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        const float scale = MenuScale();
+        ImGui::GetStyle().FontScaleMain = scale;
+        const float w = std::min(width * scale, display.x);
+        ImGui::SetNextWindowPos(ImVec2(x * scale, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(w, display.y), ImGuiCond_Always);
+        if (focus)
+            ImGui::SetNextWindowFocus();
+        g_sidebarAlpha = std::clamp(alpha, 0.0f, 1.0f);
+        g_sidebarFirst = true;
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26.0f * scale, 22.0f * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_sidebarAlpha);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * scale, 10.0f * scale));
+        const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                                       ImGuiWindowFlags_NoBackground;
+        const bool visible = ImGui::Begin(id, nullptr, flags);
+        ImGui::PopStyleVar(3); // padding, border and rounding are taken at Begin; alpha and spacing stay for the items
+        g_sidebarPops = 2;     // UiEndWindow pops them
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 a = ImGui::GetWindowPos();
+        const ImVec2 b(a.x + ImGui::GetWindowSize().x, a.y + ImGui::GetWindowSize().y);
+        if (style == PCSX2GS_SIDEBAR_RAIL)
+        {
+            dl->AddRectFilledMultiColor(a, b, Theme(PCSX2GS_THEME_RAIL_TOP), Theme(PCSX2GS_THEME_RAIL_TOP),
+                                        Theme(PCSX2GS_THEME_RAIL_BOTTOM), Theme(PCSX2GS_THEME_RAIL_BOTTOM));
+            dl->AddRectFilled(ImVec2(b.x - 5.0f * scale, a.y), b, Theme(PCSX2GS_THEME_ACCENT));
+        }
+        else
+        {
+            dl->AddRectFilledMultiColor(a, b, Theme(PCSX2GS_THEME_GROUND_TOP), Theme(PCSX2GS_THEME_GROUND_TOP),
+                                        Theme(PCSX2GS_THEME_GROUND_BOTTOM), Theme(PCSX2GS_THEME_GROUND_BOTTOM));
+            dl->AddRectFilled(ImVec2(b.x - 1.0f * scale, a.y), b, Theme(PCSX2GS_THEME_HAIR));
+        }
+        return visible ? 1 : 0;
+    }
+
+    void UiRailCap(const char *title, const char *subtitle)
+    {
+        const float scale = MenuScale();
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 a = ImGui::GetWindowPos();
+        const float w = ImGui::GetWindowSize().x - 5.0f * scale;
+        const float h = 118.0f * scale;
+        dl->AddRectFilledMultiColor(a, ImVec2(a.x + w, a.y + h), Theme(PCSX2GS_THEME_GROUND_TOP), Theme(PCSX2GS_THEME_GROUND_TOP),
+                                    Theme(PCSX2GS_THEME_GROUND_BOTTOM), Theme(PCSX2GS_THEME_GROUND_BOTTOM));
+        dl->AddRectFilled(ImVec2(a.x, a.y + h - 4.0f * scale), ImVec2(a.x + w + 5.0f * scale, a.y + h), Theme(PCSX2GS_THEME_ACCENT));
+        const float pad = 26.0f * scale;
+        // Text wider than the cap gets smaller (down to 60 %) instead of running past the rail's edge.
+        const auto fitted = [&](ImFont *font, float size, const char *text) {
+            const float width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x;
+            const float room = w - 2.0f * pad;
+            return width > room && width > 0.0f ? std::max(size * 0.6f, size * room / width) : size;
+        };
+        const char *t = title ? title : "";
+        dl->AddText(BoldFont(), fitted(BoldFont(), 26.0f * scale, t), ImVec2(a.x + pad, a.y + 30.0f * scale), Theme(PCSX2GS_THEME_INK), t);
+        if (subtitle && *subtitle)
+            dl->AddText(ImGui::GetFont(), fitted(ImGui::GetFont(), 12.0f * scale, subtitle), ImVec2(a.x + pad, a.y + 66.0f * scale),
+                        Theme(PCSX2GS_THEME_INK_DIM), subtitle);
+        ImGui::SetCursorScreenPos(ImVec2(a.x + pad, a.y + h + 22.0f * scale));
+    }
+
+    // A button-sized invisible item that takes keyboard / controller navigation; the caller paints it.
+    // focused: the panel's current item; ring: it is shown for keyboard / controller navigation (not the mouse).
+    bool NavItem(const char *id, ImVec2 size, bool &hovered, bool &focused, bool &ring)
+    {
+        const bool clicked = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
+        if (g_sidebarFirst)
+        {
+            ImGui::SetItemDefaultFocus(); // a panel that appears with the focus starts on its first item
+            g_sidebarFirst = false;
+        }
+        hovered = ImGui::IsItemHovered();
+        focused = ImGui::IsItemFocused();
+        ring = focused && ImGui::GetCurrentContext()->NavCursorVisible;
+        return clicked;
+    }
+
+    int UiRailItem(const char *label, const char *sublabel, int selected)
+    {
+        const float scale = MenuScale();
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float right = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - 5.0f * scale;
+        const ImVec2 size(right - start.x, 56.0f * scale);
+        bool hovered = false, focused = false, ring = false;
+        const bool clicked = NavItem(label, size, hovered, focused, ring);
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 a(start.x - 12.0f * scale, start.y), b(right, start.y + size.y);
+        const bool band = selected || focused;
+        if (band)
+            dl->AddRectFilled(a, b, Theme(PCSX2GS_THEME_ACCENT), size.y * 0.5f, ImDrawFlags_RoundCornersLeft);
+        else if (hovered)
+            dl->AddRectFilled(a, b, Faded(Theme(PCSX2GS_THEME_RAIL_INK), 0.10f), size.y * 0.5f, ImDrawFlags_RoundCornersLeft);
+        if (ring && !selected)
+            dl->AddRect(ImVec2(a.x + 1, a.y + 1), ImVec2(b.x - 1, b.y - 1), Theme(PCSX2GS_THEME_FOCUS), size.y * 0.5f,
+                        2.0f * scale, ImDrawFlags_RoundCornersLeft);
+        const ImU32 ink = band ? Theme(PCSX2GS_THEME_INK) : Theme(PCSX2GS_THEME_RAIL_INK);
+        const ImU32 soft = band ? Faded(Theme(PCSX2GS_THEME_INK), 0.8f) : Theme(PCSX2GS_THEME_RAIL_INK_SOFT);
+        const char *end = ImGui::FindRenderedTextEnd(label);
+        dl->AddText(BoldFont(), 18.0f * scale, ImVec2(start.x + 10.0f * scale, start.y + 8.0f * scale), ink, label, end);
+        if (sublabel && *sublabel)
+            dl->AddText(ImGui::GetFont(), 11.0f * scale, ImVec2(start.x + 10.0f * scale, start.y + 33.0f * scale), soft, sublabel);
+        return clicked ? 1 : 0;
+    }
+
+    void UiRailBottom(int count)
+    {
+        const float scale = MenuScale();
+        const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y - 26.0f * scale;
+        const float y = bottom - count * (56.0f * scale + ImGui::GetStyle().ItemSpacing.y);
+        if (y > ImGui::GetCursorScreenPos().y)
+            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, y));
+    }
+
+    void BoldText(const char *text, float size, ImU32 color)
+    {
+        ImGui::PushFont(BoldFont(), size);
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::TextUnformatted(text ? text : "");
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+    }
+
+    void UiPageTitle(const char *text)
+    {
+        ImGui::Dummy(ImVec2(0.0f, 18.0f * MenuScale()));
+        BoldText(text, 30.0f, Theme(PCSX2GS_THEME_INK));
+        ImGui::Dummy(ImVec2(0.0f, 6.0f * MenuScale()));
+    }
+
+    void UiSection(const char *text)
+    {
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * MenuScale()));
+        BoldText(text, 17.0f, Theme(PCSX2GS_THEME_INK));
+    }
+
+    int UiSegment(const char *label, int selected)
+    {
+        const float scale = MenuScale();
+        const char *end = ImGui::FindRenderedTextEnd(label);
+        const float fontSize = 15.0f * scale;
+        const ImVec2 text = ImGui::GetFont()->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label, end);
+        const ImVec2 size(std::max(76.0f * scale, text.x + 36.0f * scale), 40.0f * scale);
+        const ImVec2 a = ImGui::GetCursorScreenPos();
+        bool hovered = false, focused = false, ring = false;
+        const bool clicked = NavItem(label, size, hovered, focused, ring);
+        const bool disabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
+        const float fade = disabled ? 0.45f : 1.0f;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 b(a.x + size.x, a.y + size.y);
+        if (selected)
+            dl->AddRectFilledMultiColor(a, b, Faded(Theme(PCSX2GS_THEME_ACCENT), fade), Faded(Theme(PCSX2GS_THEME_ACCENT), fade),
+                                        Faded(Theme(PCSX2GS_THEME_ACCENT_DEEP), fade), Faded(Theme(PCSX2GS_THEME_ACCENT_DEEP), fade));
+        else
+        {
+            dl->AddRectFilled(a, b, Faded(hovered ? Theme(PCSX2GS_THEME_HAIR) : Theme(PCSX2GS_THEME_RAISED), fade), 3.0f * scale);
+            dl->AddRect(a, b, Faded(Theme(PCSX2GS_THEME_HAIR), fade), 3.0f * scale, 1.0f * scale);
+        }
+        if (ring)
+            dl->AddRect(ImVec2(a.x - 3.0f * scale, a.y - 3.0f * scale), ImVec2(b.x + 3.0f * scale, b.y + 3.0f * scale),
+                        Theme(PCSX2GS_THEME_FOCUS), 4.0f * scale, 2.0f * scale);
+        dl->AddText(ImGui::GetFont(), fontSize, ImVec2(a.x + (size.x - text.x) * 0.5f, a.y + (size.y - text.y) * 0.5f),
+                    Faded(Theme(PCSX2GS_THEME_INK), fade), label, end);
+        return clicked && !disabled ? 1 : 0;
+    }
+
+    // Version 6: sliders without text entry. Inside a theme the focus ring is the theme's (the theme hides ImGui's).
+    template <typename T, typename Draw>
+    int Slider(T *value, T minimum, T maximum, Draw draw)
+    {
+        if (!value || !(minimum <= maximum))
+            return 0;
+        const bool themed = g_themePushed > 0;
+        if (themed)
+            ImGui::PushStyleColor(ImGuiCol_NavCursor, g_theme[PCSX2GS_THEME_FOCUS]);
+        const bool changed = draw();
+        if (themed)
+            ImGui::PopStyleColor();
+        *value = std::clamp(*value, minimum, maximum);
+        return changed ? 1 : 0;
+    }
+
+    int UiSliderInt(const char *label, int *value, int minimum, int maximum)
+    {
+        return Slider(value, minimum, maximum, [&] {
+            return ImGui::SliderInt(label, value, minimum, maximum, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput);
+        });
+    }
+
+    int UiSliderFloat(const char *label, float *value, float minimum, float maximum)
+    {
+        return Slider(value, minimum, maximum, [&] {
+            return ImGui::SliderFloat(label, value, minimum, maximum, "%.2f",
+                                      ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput);
+        });
+    }
+
+    // Version 7: HUD text at normalized image coordinates, kept 6 px inside the image.
+    float HudTextSize()
+    {
+        return MenuScale() * 20.0f;
+    }
+
+    void UiOverlayText(float x, float y, uint32_t rgba, const char *text)
+    {
+        if (!text || !*text || !std::isfinite(x) || !std::isfinite(y))
+            return;
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        const float size = HudTextSize();
+        ImFont *font = ImGui::GetFont();
+        const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+        const ImVec2 p(std::clamp(x * display.x, 6.0f, std::max(6.0f, display.x - extent.x - 6.0f)),
+                       std::clamp(y * display.y, 6.0f, std::max(6.0f, display.y - extent.y - 6.0f)));
+        ImDrawList *draw = ImGui::GetForegroundDrawList();
+        draw->AddRectFilled(ImVec2(p.x - 5.0f, p.y - 3.0f), ImVec2(p.x + extent.x + 5.0f, p.y + extent.y + 3.0f),
+                            IM_COL32(12, 16, 20, 200), 3.0f);
+        draw->AddText(font, size, p, rgba, text);
+    }
+
+    void UiOverlayMark(float x, float y, float scale, uint32_t rgba, const char *text)
+    {
+        if (!text || !*text || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(scale))
+            return;
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        const float size = HudTextSize() * std::clamp(scale, 1.0f, 6.0f);
+        const float edge = std::max(1.0f, size / 24.0f);
+        ImFont *font = ImGui::GetFont();
+        const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+        const ImVec2 p(std::clamp(x * display.x - extent.x * 0.5f, 6.0f, std::max(6.0f, display.x - extent.x - 6.0f)),
+                       std::clamp(y * display.y - extent.y, 6.0f, std::max(6.0f, display.y - extent.y - 6.0f)));
+        ImDrawList *draw = ImGui::GetForegroundDrawList();
+        for (int i = -1; i <= 1; ++i)
+            for (int j = -1; j <= 1; ++j)
+                if (i != 0 || j != 0)
+                    draw->AddText(font, size, ImVec2(p.x + i * edge, p.y + j * edge), IM_COL32(12, 16, 20, 230), text);
+        draw->AddText(font, size, p, rgba, text);
+    }
+
+    const Pcsx2GsUi g_ui = {7u, UiBeginWindow, UiEndWindow, UiBeginTabBar, UiEndTabBar, UiBeginTab, UiEndTab, UiText,
                             UiTextWrapped, UiTextDisabled, UiTextColored, UiHeading, UiCheckbox, UiButton, UiSameLine,
                             UiSeparator, UiSpacing, UiBeginChild, UiEndChild, UiPushId, UiPopId, UiCombo, UiRadio,
                             UiSmallButton, UiSeparatorText, UiIndent, UiUnindent, UiSetNextWidth, UiBeginDisabled,
-                            UiEndDisabled, UiBeginPanel, UiTooltip};
+                            UiEndDisabled, UiBeginPanel, UiTooltip, UiButtonWide, UiPushTheme, UiPopTheme, UiDim,
+                            UiBeginSidebar, UiRailCap, UiRailItem, UiRailBottom, UiPageTitle, UiSection, UiSegment,
+                            UiSliderInt, UiSliderFloat, UiOverlayText, UiOverlayMark};
 
     // The menu's look: ImGui's dark style with the launcher's red.
     void ApplyMenuStyle()
@@ -588,6 +933,19 @@ bool ImGuiManager::Initialize()
                 config.MergeMode = true;
                 const std::u8string utf8 = path.u8string();
                 if (io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char *>(utf8.c_str()), 20.0f, &config))
+                    break;
+            }
+            // Bold headings of the sidebar menus: the system's bold YaHei / JhengHei (Latin and CJK), else SimHei; none
+            // of them = the OSD font above.
+            static const wchar_t *const kBoldFonts[] = {L"msyhbd.ttc", L"msjhbd.ttc", L"simhei.ttf"};
+            for (const wchar_t *name : kBoldFonts)
+            {
+                const std::filesystem::path path = std::filesystem::path(windows) / L"Fonts" / name;
+                std::error_code ec;
+                if (!std::filesystem::exists(path, ec))
+                    continue;
+                const std::u8string utf8 = path.u8string();
+                if ((g_boldFont = io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char *>(utf8.c_str()), 20.0f)))
                     break;
             }
         }
