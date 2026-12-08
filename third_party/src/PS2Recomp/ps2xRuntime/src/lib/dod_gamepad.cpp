@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +27,8 @@ struct Api {
     API(GameControllerName); API(GameControllerRumble); API(GameControllerHasRumble);
     API(GameControllerEventState); API(JoystickEventState);
     API(JoystickGetDeviceInstanceID); API(GameControllerGetJoystick); API(JoystickInstanceID);
+    // [Fixer] dodGamepadDescribe (optional: without them it lists nothing).
+    API(GameControllerNameForIndex); API(GameControllerTypeForIndex); API(LockJoysticks); API(UnlockJoysticks);
 #undef API
 } api;
 struct Controller {
@@ -71,6 +74,10 @@ bool initialize() {
     LOAD_OPTIONAL_SDL(JoystickGetDeviceInstanceID);
     LOAD_OPTIONAL_SDL(GameControllerGetJoystick);
     LOAD_OPTIONAL_SDL(JoystickInstanceID);
+    LOAD_OPTIONAL_SDL(GameControllerNameForIndex);
+    LOAD_OPTIONAL_SDL(GameControllerTypeForIndex);
+    LOAD_OPTIONAL_SDL(LockJoysticks);
+    LOAD_OPTIONAL_SDL(UnlockJoysticks);
 #undef LOAD_OPTIONAL_SDL
     SDL_version version{}; api.GetVersion(&version);
     if (version.major != 2 || SDL_VERSIONNUM(version.major, version.minor, version.patch) < SDL_VERSIONNUM(2, 0, 18)) {
@@ -123,9 +130,59 @@ void motors(Controller &c, bool focused, uint64_t now) {
     }
     c.lastMotors = value; c.lastOutput = now;
 }
+// [Fixer] Button layout family for a menu's button art. Pads without a known type (generic X-input pads, many
+// third-party controllers) report SDL_CONTROLLER_TYPE_UNKNOWN; SDL maps them to the A/B/X/Y positions, so they count
+// as the Xbox layout.
+int familyOfType(SDL_GameControllerType type) {
+    switch (type) {
+    case SDL_CONTROLLER_TYPE_PS3: case SDL_CONTROLLER_TYPE_PS4: case SDL_CONTROLLER_TYPE_PS5: return 1;
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return 3;
+    default: return 2;
+    }
+}
+// SDL's device-index calls race its hot-plug thread unless the joystick list is locked.
+struct JoystickLock {
+    JoystickLock() { if (api.LockJoysticks) api.LockJoysticks(); }
+    ~JoystickLock() { if (api.UnlockJoysticks) api.UnlockJoysticks(); }
+    JoystickLock(const JoystickLock &) = delete;
+    JoystickLock &operator=(const JoystickLock &) = delete;
+};
 }
 
 void dodConfigureGamepad(bool rumbleEnabled) { enabled = rumbleEnabled; }
+bool dodGamepadRumbleEnabled() { return enabled; }
+int dodGamepadDescribe(DodGamepadInfo *out, int max) {
+    if (!ready || !out || max <= 0 || !api.GameControllerNameForIndex || !api.GameControllerTypeForIndex) return 0;
+    const JoystickLock lock;
+    int n = 0;
+    for (int i = 0, count = api.NumJoysticks(); i < count && n < max; ++i) {
+        if (!api.IsGameController(i)) continue;
+        DodGamepadInfo &info = out[n++];
+        const char *name = api.GameControllerNameForIndex(i);
+        std::snprintf(info.name, sizeof(info.name), "%s", name ? name : "?");
+        info.family = familyOfType(api.GameControllerTypeForIndex(i));
+        const SDL_JoystickID id = api.JoystickGetDeviceInstanceID ? api.JoystickGetDeviceInstanceID(i) : -1;
+        info.slot = id < 0 ? -1 : id == pads[0].instanceId ? 0 : id == pads[1].instanceId ? 1 : -1;
+    }
+    return n;
+}
+bool dodGamepadSwap() {
+    if (!ready || !pads[0].pad || !pads[1].pad) return false;
+    if (!api.GameControllerGetAttached(pads[0].pad) || !api.GameControllerGetAttached(pads[1].pad)) return false;
+    // Stop both motors first: a request belongs to its port, not to the controller that moves away from it.
+    for (auto &c : pads) {
+        if (c.rumbleAvailable && c.lastMotors) api.GameControllerRumble(c.pad, 0, 0, 0);
+        c.request.store(0, std::memory_order_release);
+        c.lastMotors = 0; c.lastOutput = 0; c.failureLogged = false;
+    }
+    std::swap(pads[0].pad, pads[1].pad);
+    std::swap(pads[0].instanceId, pads[1].instanceId);
+    std::swap(pads[0].rumbleAvailable, pads[1].rumbleAvailable);
+    std::fprintf(stderr, "[gamepad] swapped: port 0 instance=%d, port 1 instance=%d\n",
+                 static_cast<int>(pads[0].instanceId), static_cast<int>(pads[1].instanceId));
+    return true;
+}
 void dodRequestPadRumble(int port, uint8_t large, uint8_t small) {
     if (port < 0 || port >= 2) return;
     auto &request = pads[port].request;
@@ -222,6 +279,9 @@ void dodShutdownGamepad() {
 }
 #else
 void dodConfigureGamepad(bool) {}
+bool dodGamepadRumbleEnabled() { return false; }
+int dodGamepadDescribe(DodGamepadInfo *, int) { return 0; }
+bool dodGamepadSwap() { return false; }
 void dodRequestPadRumble(int, uint8_t, uint8_t) {}
 bool dodPollGamepad(uint8_t *, bool) { return false; }
 bool dodPollGamepadPort(int, uint8_t *, bool) { return false; }

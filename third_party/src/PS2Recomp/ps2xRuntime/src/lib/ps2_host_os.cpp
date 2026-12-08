@@ -100,6 +100,7 @@ namespace
     std::atomic<bool> g_inCrash{false};
     std::atomic<bool> g_crashInstalled{false};
     LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
+    std::terminate_handler g_previousTerminate = nullptr;
     constexpr size_t kKeepDumps = 4u; // a crash loop must not fill the disk
 
     void pruneOldDumps()
@@ -201,6 +202,10 @@ namespace
     {
         if (!g_inCrash.exchange(true))
             writeDump(nullptr, "std::terminate (uncaught C++ exception)");
+        // [Fixer] Then the handler the runner installed before (e.g. dod_runner's, which prints the exception's
+        // message); it used to be replaced and never ran. Taken from the DoD and Onimusha 3 ports.
+        if (g_previousTerminate)
+            g_previousTerminate();
         std::abort();
     }
 #endif
@@ -472,7 +477,7 @@ namespace ps2host
         else
             g_dumpDir[0] = 0;
         g_previousFilter = SetUnhandledExceptionFilter(crashFilter);
-        std::set_terminate(onTerminate);
+        g_previousTerminate = std::set_terminate(onTerminate);
         // PS2_TEST_CRASH=<seconds> (tests only): an access violation on a worker thread after that many seconds.
         if (const char *v = std::getenv("PS2_TEST_CRASH"); v && std::atoi(v) > 0)
         {

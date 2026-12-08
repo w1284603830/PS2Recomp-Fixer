@@ -1,5 +1,21 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, small mechanisms from the Onimusha 3 port (`feat/20261208-port-harvest-small`, upstream patch 27):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 36. Same machine and tools as the entries below. The Onimusha 3 tree was
+only read.
+- `build_all.ps1 -Part ps2recomp` with clang-cl 23.1.5 (the default) and with `-Toolchain msvc`: `ps2x_tests` **500
+  cases, 476 passed, 24 named exceptions** in both, unchanged; IOP 9/9 suites; GS cache 45/45.
+- Boundary CTest (`build/boundaries`): **105/105**. New: `host-terminate-chain` and `sanitizers-ipu_segment_hash`.
+- Python:
+  - Full `unittest discover -s tests` on Windows: **317 tests, 316 passed, 1 skipped, 0 failed**, including patch
+    parity 27/27.
+  - The `windows-boundaries` list with `PS2_REQUIRE_CHDUNPACK=1`: 98 tests, 0 skipped (`test_required_hooks`
+    added).
+- Defaults: the new IPU log line and the required-hooks check are off unless their variable is set, and nothing in
+  the base calls the new `dod_gamepad` functions yet.
+- Not verified here: a game run with `PS2_IPU_SEGMENT_HASH` (the fixture decodes one synthetic macroblock), and
+  `dodGamepadDescribe` / `dodGamepadSwap` with real controllers. They come with the in-game menu change.
+
 **2026-12-08, the PGO route on a real port: weak-host A/B and an old-CPU check:** the first port in
 [PGO.md](docs/PGO.md) §1. It was rebuilt from its own sources with this base's route alone: the
 `PS2X_PGO=GENERATE` build, `pgo_train.py run` / `merge` / `check` over its 4 workloads, then `PS2X_PGO=USE`. This

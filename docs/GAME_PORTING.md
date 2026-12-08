@@ -67,6 +67,7 @@ Ones with game-specific content now take that content from you instead of fixing
 | `PS2_TRAINER`, `PS2_TRAINER_MENU_AT` | see [TRAINER.md](TRAINER.md) (F3 trainer builds only) |
 | `PS2_VU1_CLAMP`, `PS2_VU0_CLAMP` | microVU clamp mode 0..3 for VU1 / VU0, default 1 |
 | `PS2_RUMBLE_TRACE=1` | log libpad actuator alignment and motor values |
+| `PS2_IPU_SEGMENT_HASH=1` | one log line per IPU reset: `ipu-seg <n> bytes=<count> hash=<FNV-1a 64>` over the decoded bytes the game read since the previous reset. Compare two runs (a decoder change, two builds) movie by movie; a segment with no output logs nothing |
 | `PS2_EXIT_AFTER_SECONDS=<s>`, `PS2_EXIT_AFTER_FIELDS=<n>` | stop cleanly after s host seconds or n guest fields (PGO training and scripted runs, [PGO.md](PGO.md)) |
 
 ## 4. What is still the first port's
@@ -231,3 +232,22 @@ release. The full procedure is in [PGO.md](PGO.md); the short form:
 Retrain when the game code, the runtime or the compiler changes; updating the port to a newer base is covered in
 [SYNC_TO_PORT.md](SYNC_TO_PORT.md). Your runner must call `ps2x::pgoFlush()` before any
 `std::_Exit` it adds; the bundled runners already do.
+
+## 8. Hand-edited generated or vendored files
+
+A port sometimes edits a file it does not own: a hook in a recompiled function under `src/runner`, or a patched
+vendored stub. Regenerating or updating the base overwrites such an edit without a warning, and the build still
+succeeds. To stop the build instead, list those files with their SHA-256 in a manifest:
+
+```powershell
+python third_party/src/PS2Recomp/ps2xRuntime/cmake/ps2x_required_hooks.py record port/required_hooks.json --root ../src <file> ...
+cmake ... -DPS2X_REQUIRED_HOOKS=port/required_hooks.json
+```
+
+- With the cache variable set (a relative path is taken from the top CMake source folder), every build of
+  `ps2EntryRunner` first runs `check`. A changed or missing file stops
+  the build and is named. Re-apply your edit, or review the new file and `record` it again. The default (empty) adds
+  nothing to the build.
+- `--root` is stored relative to the manifest, so the manifest can be committed with the port. Keys are paths under
+  that root, written with `/`.
+- Exit status 0 means all files match, 1 means a file changed or is missing, 2 means a bad manifest.

@@ -97,7 +97,7 @@ foreach(case empty dispatch reject clear copy threads)
     add_test(NAME "overlay-${case}" COMMAND overlay_registry "${case}")
 endforeach()
 set_tests_properties(vfs-exclusive-race PROPERTIES TIMEOUT 20)
-foreach(case stick-map hide-home hide-home-full-paths hide-home-legacy-full-paths picture-pace)
+foreach(case stick-map hide-home hide-home-full-paths hide-home-legacy-full-paths picture-pace terminate-chain)
     add_test(NAME "host-${case}" COMMAND host_utils "${case}")
 endforeach()
 foreach(case unicode-open atomic-replace dir-rename cut-before-rename file-lock)
@@ -154,8 +154,8 @@ if(WIN32)
     if(PS2X_TEST_CLANG_CL)
         get_filename_component(PS2X_TEST_LLVM_BIN "${PS2X_TEST_CLANG_CL}" DIRECTORY)
         get_filename_component(PS2X_TEST_LLVM_ROOT "${PS2X_TEST_LLVM_BIN}" DIRECTORY)
-        foreach(suite audio build_test_gate dod_reference font_profile host_timing ipu_init mpeg_profile neutral_base
-                overlay_registry particle_edges ps2_cheats ps2_trainer storage_boundaries vfs_encoding)
+        foreach(suite audio build_test_gate dod_reference font_profile host_timing ipu_init ipu_segment_hash mpeg_profile
+                neutral_base overlay_registry particle_edges ps2_cheats ps2_trainer storage_boundaries vfs_encoding)
             add_test(NAME "sanitizers-${suite}" COMMAND "${Python3_EXECUTABLE}" -m unittest -v "test_${suite}"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
             set_tests_properties("sanitizers-${suite}" PROPERTIES TIMEOUT 900

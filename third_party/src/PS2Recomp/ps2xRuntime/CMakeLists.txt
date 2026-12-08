@@ -627,6 +627,24 @@ target_link_libraries(ps2EntryRunner
     ps2_runtime
 )
 
+# [Fixer] Optional: the port's hand-reviewed edits in generated or vendored sources must survive regeneration
+# (cmake/ps2x_required_hooks.py: a manifest of files and their SHA-256, checked before every runner build).
+# Empty, the default: no check. A relative path is taken from the top-level source folder.
+set(PS2X_REQUIRED_HOOKS "" CACHE FILEPATH "Manifest of hand-reviewed files checked before building ps2EntryRunner")
+if(PS2X_REQUIRED_HOOKS)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    get_filename_component(PS2X_REQUIRED_HOOKS_FILE "${PS2X_REQUIRED_HOOKS}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    if(NOT EXISTS "${PS2X_REQUIRED_HOOKS_FILE}")
+        message(FATAL_ERROR "PS2X_REQUIRED_HOOKS: ${PS2X_REQUIRED_HOOKS_FILE} does not exist")
+    endif()
+    add_custom_target(ps2x_required_hooks
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ps2x_required_hooks.py" check
+                "${PS2X_REQUIRED_HOOKS_FILE}"
+        COMMENT "Checking the port's required hooks"
+        VERBATIM)
+    add_dependencies(ps2EntryRunner ps2x_required_hooks)
+endif()
+
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp

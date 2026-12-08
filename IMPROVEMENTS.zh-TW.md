@@ -511,3 +511,22 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
   - input fixture 補齊 `ps2_pad.cpp` 呼叫到的東西：Windows 上連結 `user32`，所有平台都連結 `ps2_pgo.cpp`。
   - `test_pnach`、`test_new_port`、`test_pgo_train` 拿暫存目錄和工具印出的路徑比對之前，先把暫存目錄 resolve。GitHub 的 Windows runner 上 `TEMP` 是 8.3 短路徑。這是本次修改第一次跑 CI 時發現的。
   - MiniTest 閘門改以 UTF-8 解讀驗證程式的報告。
+
+## 36. 從鬼武者 3 移植回收的小型通用機制（2026-12-08）
+
+把鬼武者 3 移植尚未提交的工作樹逐檔和本基底比對。它的差異大多其實本基底已經有了，有些還是更新的版本：主機 CPU 檢查、GS 等待節拍（`PS2_GS_WAIT_PACING`）、非同步 GS 下 1 ms 的主機輪詢、紋理回讀失敗保護、著色器編譯計時、補零的 MPEG 解析輸入、輸出重取樣，以及 GS 開不起來時退回 CPU 光柵。其餘部分中，遊戲內選單另外處理，遊戲本身的內容留在移植，通用的部分就是下表。每一項預設都是關閉或行為不變。補丁增量：`patches/PS2Recomp_port_harvest_20261208.diff`（第 27 號補丁）。
+
+| 位置 | 內容 | 預設／理由 |
+|---|---|---|
+| `ps2xRuntime` `dod_gamepad.h/.cpp` | `dodGamepadDescribe`（列出每個已連接的手把：名稱、按鍵佈局家族 PlayStation／Xbox／任天堂、驅動哪個連接埠）、`dodGamepadSwap`（1 號和 2 號連接埠互換手把，先停震動）、`dodGamepadRumbleEnabled`。以裝置索引呼叫 SDL 時持有 `SDL_LockJoysticks` | 目前沒有呼叫端，遊戲內選單才會用到。這四個 SDL 函式以選用方式載入：舊版 `SDL2.dll` 照樣能驅動手把，只是清單是空的。SDL 判斷不出類型的手把（通用 X-input 手把）算作 Xbox 佈局，因為 SDL 把它們對應到 A/B/X/Y |
+| `ps2xRuntime` `ipu/ps2_ipu.c` | `PS2_IPU_SEGMENT_HASH=1`（保留 `DOD_IPU_SEGMENT_HASH=1`）：每次 IPU 重設時，針對上次重設以來遊戲收到的輸出，印一行 `ipu-seg <序號> bytes=<位元組數> hash=<FNV-1a>`。`ps2_ipu_init` 會把序號歸零 | 純診斷，預設關閉。影片解碼在重設時重新開始，所以即使影片之前與時間有關的部分送出的量不同，兩個解碼器版本仍能逐段比對。新測試 `test_ipu_segment_hash`，這是第一個直接驅動 `ps2_ipu.c` 的測試（一個 CSC 巨集區塊） |
+| `ps2xRuntime` `cmake/ps2x_required_hooks.py`、`CMakeLists.txt` | `PS2X_REQUIRED_HOOKS=<manifest.json>`：每次建置 `ps2EntryRunner` 前，清單裡的檔案必須符合記錄的 SHA-256。`record` 寫入清單；有檔案被改動或不見時建置停止，並指出是哪個檔案 | 預設為空，不檢查。給會手動修改生成碼或 vendored 檔案的移植：重新生成時若丟掉了手改，建置會失敗，而不是少了它照樣出貨。清單內容屬於各移植。新測試 `test_required_hooks` |
+| `ps2xRuntime` `ps2_host_os.cpp` | 當機處理器保留它之前安裝的 `std::terminate` 處理器，寫完 minidump 後呼叫它 | 以前 `installCrashHandler` 會把它換掉，所以 `dod_runner` 自己的處理器（會印出例外訊息）從來不會執行。最後仍是 `abort()`。新 CTest 案例 `host-terminate-chain` |
+
+`tests/cxx.py` 也接受 `-x c`（`/TC`），測試可以把 `ps2_ipu.c` 這類 C 原始碼當 C 編譯。
+
+比對過但沒有收的：
+- 一個有上限的延遲追蹤標頭：移植的樹裡沒有任何地方呼叫它，而且它的狀態快照讀的是遊戲的 RAM 位址。
+- Direct3D 11 開不起來時跳出訊息框：本基底在那個時間點已經會退回 CPU 光柵。
+- 針對一個熱點客體函式的原生函式接管，附帶影子重播比對模式：接管本身就是 `PS2Runtime::replaceFunction` 加上該函式自己的實作，比對模式則取決於那個函式的恢復點。上面的建置期檢查才是每個移植都用得到的部分。
+- 強制內聯 `Ps2IsSpecialAddress`：本基底刻意不內聯（MSVC 下最大的生成函式堆疊框會加倍）；用 clang-cl 加 PGO 時由 profile 決定。量測之前不改（`frame_sizes.py`、`ab_cpu.py`）。
