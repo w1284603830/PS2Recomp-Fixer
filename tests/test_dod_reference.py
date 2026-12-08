@@ -7,25 +7,27 @@ import sys
 import tempfile
 import unittest
 import zlib
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 from test_particle_edges import function
 ROOT=Path(__file__).resolve().parents[1]
 REF=ROOT/'examples/dod_runner'
 GS=ROOT/'third_party/src/pcsx2gs/pcsx2/pcsx2'
 
-@unittest.skipUnless(shutil.which('g++'),'reference C++ fixtures require g++')
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class DodReferenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup);cls.exe=Path(cls.temp.name)/'dod-reference-tests'
-        p=subprocess.run(['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-fsanitize=undefined','-fno-sanitize-recover=all','-I',str(REF),'-I',str(GS),str(ROOT/'tests/dod_reference_tests.cpp'),'-o',str(cls.exe)],capture_output=True,text=True)
+        p=cxx.run(['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-fsanitize=undefined','-fno-sanitize-recover=all','-I',str(REF),'-I',str(GS),str(ROOT/'tests/dod_reference_tests.cpp'),'-o',str(cls.exe)],capture_output=True,text=True)
         if p.returncode:raise RuntimeError(p.stderr)
-        main=(REF/'main.cpp').read_text();directory=Path(cls.temp.name)
-        (directory/'dod_runner_helpers_current.inc').write_text(function(main,'    std::string trim(')+function(main,'    std::map<std::string, std::string> readIni(')+function(main,'    fs::path resolveFrom('))
+        main=(REF/'main.cpp').read_text(encoding='utf-8');directory=Path(cls.temp.name)
+        (directory/'dod_runner_helpers_current.inc').write_text(function(main,'    std::string trim(')+function(main,'    std::map<std::string, std::string> readIni(')+function(main,'    fs::path resolveFrom('), encoding='utf-8')
         start=main.index('        // Optional reference rendering is preflighted')
         end=main.index('        // The game reads its data sectors',start)
-        (directory/'dod_runner_preflight_current.inc').write_text(main[start:end])
+        (directory/'dod_runner_preflight_current.inc').write_text(main[start:end], encoding='utf-8')
         cls.preflight=directory/'dod-preflight-tests'
-        p=subprocess.run(['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-fsanitize=undefined','-fno-sanitize-recover=all','-I',str(REF),'-I',str(directory),str(ROOT/'tests/dod_preflight_tests.cpp'),'-o',str(cls.preflight)],capture_output=True,text=True)
+        p=cxx.run(['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-fsanitize=undefined','-fno-sanitize-recover=all','-I',str(REF),'-I',str(directory),str(ROOT/'tests/dod_preflight_tests.cpp'),'-o',str(cls.preflight)],capture_output=True,text=True)
         if p.returncode:raise RuntimeError(p.stderr)
     def run_case(self,case,*args,extra=None):
         env={k:v for k,v in os.environ.items() if k not in ('PS2_GS_OPTIONS','DOD_GS_OPTIONS','PS2_UI_HD_DIR','DOD_UI_HD_DIR')};env.update(extra or {})
@@ -72,8 +74,8 @@ class DodPackPreparationTests(unittest.TestCase):
             self.assertEqual((p/'texture_exclusions.txt').read_bytes(),(REF/'texture_exclusions.txt').read_bytes());self.assertEqual(texture.read_bytes(),before)
     def test_existing_different_manifest_is_preserved(self):
         with tempfile.TemporaryDirectory() as d:
-            p=Path(d);(p/'texture_exclusions.txt').write_text('my-own.dds\n');result=self.run_tool(p,'--apply')
-            self.assertNotEqual(result.returncode,0);self.assertEqual((p/'texture_exclusions.txt').read_text(),'my-own.dds\n')
+            p=Path(d);(p/'texture_exclusions.txt').write_text('my-own.dds\n', encoding='utf-8');result=self.run_tool(p,'--apply')
+            self.assertNotEqual(result.returncode,0);self.assertEqual((p/'texture_exclusions.txt').read_text(encoding='utf-8'),'my-own.dds\n')
     def test_same_manifest_is_idempotent_and_missing_pack_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);self.assertNotEqual(self.run_tool(p/'missing','--apply').returncode,0);shutil.copyfile(REF/'texture_exclusions.txt',p/'texture_exclusions.txt')

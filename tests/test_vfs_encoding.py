@@ -1,18 +1,20 @@
 """POSIX iconv tests do not certify Windows API behavior."""
 from pathlib import Path
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
 from prepare_encoding_fixtures import prepare
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 RT = ROOT / 'third_party/src/PS2Recomp/ps2xRuntime'
 IOP = ROOT / 'third_party/src/PS2Recomp/ps2xIOP'
 
 
-@unittest.skipUnless(shutil.which('g++'), 'encoding fixtures require g++')
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class VfsEncodingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -26,7 +28,7 @@ class VfsEncodingTests(unittest.TestCase):
                    '-I', str(ROOT / 'examples/generic_runner'), '-I', str(path),
                    str(ROOT / 'tests/vfs_encoding_tests.cpp'), str(RT / 'src/lib/ps2_vfs.cpp'),
                    str(RT / 'src/lib/ps2_rom_device.cpp'), str(IOP / 'src/ps2_path.cpp'), '-o', str(cls.exe)]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = cxx.run(command, capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
 

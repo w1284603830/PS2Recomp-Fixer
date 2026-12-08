@@ -2,15 +2,18 @@
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(shutil.which("g++"), "audio tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class OutputResamplerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -18,7 +21,7 @@ class OutputResamplerTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.exe = Path(cls.temp.name) / "resampler_tests"
         # Exercise runtime construction without NRVO or GCC's compile-time folding of libm calls.
-        result = subprocess.run(["g++", "-std=c++17", "-O0", "-fno-elide-constructors", "-Wall", "-Wextra",
+        result = cxx.run(["g++", "-std=c++17", "-O0", "-fno-elide-constructors", "-Wall", "-Wextra",
                                  "-fno-builtin-sin", "-fno-builtin-cos",
                                  "-fsanitize=undefined", "-fno-sanitize-recover=all",
                                  str(ROOT / "tests/output_resampler_tests.cpp"), "-o", str(cls.exe)],
@@ -55,13 +58,13 @@ class OutputResamplerTests(unittest.TestCase):
         self.run_case("construct", preexec_fn=limit_stack)
 
 
-@unittest.skipUnless(shutil.which("g++") and platform.machine().lower() in ("x86_64", "amd64", "i686"),
-                     "SSE differential test requires x86 g++")
+@unittest.skipUnless(cxx.available() and platform.machine().lower() in ("x86_64", "amd64", "i686"),
+                     "SSE differential test requires an x86 C++ compiler (tests/cxx.py)")
 class ReverbFirTests(unittest.TestCase):
     def test_production_fir_matches_pinned_pcsx2_sse(self):
         with tempfile.TemporaryDirectory() as directory:
             exe = Path(directory) / "fir_tests"
-            result = subprocess.run(["g++", "-std=c++20", "-O2", "-pthread",
+            result = cxx.run(["g++", "-std=c++20", "-O2", "-pthread",
                                      str(ROOT / "tests/spu2_reverb_fir_tests.cpp"), "-o", str(exe)],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

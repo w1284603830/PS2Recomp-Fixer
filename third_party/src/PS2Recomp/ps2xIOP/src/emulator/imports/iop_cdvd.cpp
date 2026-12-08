@@ -793,25 +793,20 @@ namespace ps2x::iop::detail
                 return false;
 
             const std::string guestPath = memory.readString(nameAddress, 1024u);
-            DiscFileEntry entry;
-            std::string leaf;
             if (const auto disc = activeDisc())
             {
+                // [Fixer] A disc image: the record's own identifier and date (packCdlFile, as cdvdman fills them).
+                DiscFileEntry entry;
                 if (!disc->findFile(guestPath, entry, layer)) return false;
-                std::string_view name(guestPath);
-                name = name.substr(0, name.find_last_not_of(" \t\r\n") + 1);
-                name.remove_prefix(name.find_last_of("/\\:") + 1);
-                leaf = normalizedIsoComponent(name);
+                const auto result = packCdlFile(entry);
+                return memory.writeRam(resultAddress, result.data(), result.size());
             }
-            else
-            {
-                IsoNode *node = findVirtualIsoNode(guestPath);
-                if (!node) return false;
-                entry = {node->lsn, node->size, node->directory};
-                leaf = normalizedIsoComponent(node->identifier);
-            }
+            IsoNode *node = findVirtualIsoNode(guestPath);
+            if (!node) return false;
+            const DiscFileEntry entry{node->lsn, node->size, node->directory};
+            const std::string leaf = normalizedIsoComponent(node->identifier);
 
-            // sceCdlFILE: lsn, size, name[16], date/flags[8].
+            // sceCdlFILE: lsn, size, name[16], date/flags[8]. A host folder has no directory records, so no date.
             std::array<uint8_t, 32u> result{};
             writeLe32(result.data(), entry.lbn);
             writeLe32(result.data() + 4u, entry.size);

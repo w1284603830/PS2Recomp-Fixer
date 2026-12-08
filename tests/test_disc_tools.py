@@ -24,7 +24,11 @@ disc = extractor["disc_toolkit"]()
 NATIVE = None
 
 
-def native_executable():
+BUILD_HINT = ("Build chdunpack first: cmake -S tools/chdunpack -B build/chdunpack "
+              "&& cmake --build build/chdunpack --config Release")
+
+
+def find_native():
     if NATIVE:
         return NATIVE
     name = "chdunpack.exe" if os.name == "nt" else "chdunpack"
@@ -33,8 +37,14 @@ def native_executable():
             path = ROOT / folder / config / name
             if path.is_file():
                 return path
-    raise AssertionError("Build chdunpack first: cmake -S tools/chdunpack -B build/chdunpack "
-                         "&& cmake --build build/chdunpack --config Release")
+    return None
+
+
+def native_executable():
+    path = find_native()
+    if path is None:
+        raise AssertionError(BUILD_HINT)
+    return path
 
 
 def run_native(*args):
@@ -206,6 +216,15 @@ class DiscToolsTests(TemporaryDiscTests):
 
 
 class NativeDiscTests(TemporaryDiscTests):
+    # A source-only checkout (the Linux headless CI job builds nothing) has no chdunpack binary. Jobs that build it set
+    # PS2_REQUIRE_CHDUNPACK=1 so a missing binary fails there instead of silently dropping the native coverage.
+    def setUp(self):
+        super().setUp()
+        if find_native() is None:
+            if os.environ.get("PS2_REQUIRE_CHDUNPACK") == "1":
+                self.fail(BUILD_HINT)
+            self.skipTest("native chdunpack is not built (" + BUILD_HINT + ")")
+
     def test_damaged_cd_subchannel_and_single_hunk_checksums(self):
         source = write_chd(self.folder, "cd1-cdzl")
         raw = bytearray(source.read_bytes())

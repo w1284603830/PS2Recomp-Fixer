@@ -1,12 +1,13 @@
 """Real file/ROM/path and audio TUs, production HLE bodies; synthetic data only."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from prepare_boundary_fixtures import prepare
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 ROOT=Path(__file__).resolve().parents[1]
 RT=ROOT/'third_party/src/PS2Recomp/ps2xRuntime'
 IOP=ROOT/'third_party/src/PS2Recomp/ps2xIOP'
@@ -14,7 +15,7 @@ VFS_CASES=('create-preserve','create-readonly','missing','permissions','append',
 MEMORY_CASES=('segments','spans','vu','gs','mc-string','sif-mirror','sif-scratch-invalid','sif-metadata')
 VAG_CASES=('header-bounds','complete','partial','rate-empty','transfer-overflow')
 
-@unittest.skipUnless(shutil.which('g++'),'requires g++ with ASan/UBSan')
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class StorageBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -29,7 +30,7 @@ class StorageBoundaryTests(unittest.TestCase):
             if sys.platform.startswith('linux'):cmd+=['-fno-pie','-no-pie']
             for path in [ROOT/'tests/stubs/audio',RT/'include',IOP/'include',cls.directory]:cmd+=['-I',str(path)]
             cmd+=[str(ROOT/f'tests/{name}_tests.cpp'),*map(str,extra),'-o',str(cls.directory/name)]
-            p=subprocess.run(cmd,capture_output=True,text=True)
+            p=cxx.run(cmd,capture_output=True,text=True)
             if p.returncode:raise RuntimeError(p.stderr)
     def run_case(self,target,case):
         with tempfile.TemporaryDirectory() as directory:

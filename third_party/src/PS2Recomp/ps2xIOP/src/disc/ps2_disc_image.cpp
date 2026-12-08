@@ -259,6 +259,28 @@ namespace
     };
 }
 
+std::array<uint8_t, 32> packCdlFile(const DiscFileEntry &entry)
+{
+    std::array<uint8_t, 32> out{};
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        out[i] = static_cast<uint8_t>(entry.lbn >> (i * 8));
+        out[4 + i] = static_cast<uint8_t>(entry.size >> (i * 8));
+    }
+    std::memcpy(out.data() + 8, entry.identifier.data(), std::min<size_t>(16, entry.identifier.size()));
+    const auto &r = entry.recorded;
+    const unsigned year = 1900u + r[0];
+    out[24] = entry.isDirectory ? 2u : 0u;
+    out[25] = r[5]; // second
+    out[26] = r[4]; // minute
+    out[27] = r[3]; // hour
+    out[28] = r[2]; // day
+    out[29] = r[1]; // month
+    out[30] = static_cast<uint8_t>(year);
+    out[31] = static_cast<uint8_t>(year >> 8);
+    return out;
+}
+
 struct Ps2DiscImage::Impl
 {
     std::filesystem::path path;
@@ -462,7 +484,9 @@ struct Ps2DiscImage::Impl
                 const uint64_t absolute = uint64_t{base} + lba;
                 if (absolute > UINT32_MAX) continue;
                 const bool dirFlag = (record[25] & 2) != 0;
-                files.try_emplace(key, DiscFileEntry{static_cast<uint32_t>(absolute), bytes, dirFlag});
+                DiscFileEntry entry{static_cast<uint32_t>(absolute), bytes, dirFlag, std::string(name), {}};
+                std::copy_n(record + 18, entry.recorded.size(), entry.recorded.begin());
+                files.try_emplace(key, std::move(entry));
                 if (dirFlag) walk(files, seen, base, lba, bytes, key, depth + 1);
             }
         }

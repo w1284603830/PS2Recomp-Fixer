@@ -35,6 +35,9 @@ namespace ps2x::iop::detail
         m_queuedCalls.clear();
         m_loopThreads.clear();
         m_nextQueuedCall = 1u;
+        for (const EeCallInFlight &call : m_eeCalls)
+            m_host.forgetEeRpcCall(call.token);
+        m_eeCalls.clear();
     }
 
     bool IopRpcBridge::dispatchSifManImport(uint16_t ordinal, IopCpuState &cpu)
@@ -263,16 +266,40 @@ namespace ps2x::iop::detail
                     return true;
                 }
             }
-            std::vector<uint8_t> recvBytes;
-            if (recvSize != 0u)
+            if (recvSize != 0u && (recvAddr == 0u || !m_memory.ownsRamRange(recvAddr, recvSize)))
             {
-                if (recvAddr == 0u || !m_memory.ownsRamRange(recvAddr, recvSize))
+                setV0(static_cast<uint32_t>(-1));
+                return true;
+            }
+            const bool wait = (mode & 1u) == 0u;
+            const int caller = m_kernel.currentThreadId();
+            // [Fixer] A host whose EE runs on another thread takes the call without blocking the IOP: the caller
+            // sleeps (wait mode) while the other IOP threads keep running, and pollEeCalls finishes it. A wait-mode
+            // call from outside any IOP thread (a module entry routine) has nothing to put to sleep: it blocks below.
+            if (!wait || caller != 0)
+            {
+                const uint64_t token = m_host.beginEeRpcCall(server,
+                                                             rpcNum,
+                                                             sendBytes.empty() ? nullptr : sendBytes.data(),
+                                                             sendBytes.size(),
+                                                             recvSize);
+                if (token != 0u)
                 {
-                    setV0(static_cast<uint32_t>(-1));
+                    EeCallInFlight call;
+                    call.token = token;
+                    call.threadId = wait ? caller : 0;
+                    call.recvAddr = recvAddr;
+                    call.recvSize = recvSize;
+                    if (endFunc != 0u)
+                        call.end = CompletionCallback{endFunc, cpu.gpr[28], endParam};
+                    m_eeCalls.push_back(call);
+                    if (wait)
+                        m_kernel.sleepCurrent(cpu);
+                    setV0(0u);
                     return true;
                 }
-                recvBytes.resize(recvSize, 0u);
             }
+            std::vector<uint8_t> recvBytes(recvSize, 0u);
             size_t replySize = 0u;
             const bool called = m_host.callEeRpcServer(server,
                                                        rpcNum,
@@ -304,7 +331,7 @@ namespace ps2x::iop::detail
             {
                 m_pendingCallback = CompletionCallback{endFunc, cpu.gpr[28], endParam};
             }
-            if ((mode & 1u) == 0u)
+            if (wait)
             {
                 m_kernel.delayCurrentUntil(currentCycle + kReplyCycles, cpu);
             }
@@ -456,6 +483,43 @@ namespace ps2x::iop::detail
         std::optional<CompletionCallback> pending = m_pendingCallback;
         m_pendingCallback.reset();
         return pending;
+    }
+
+    bool IopRpcBridge::pollEeCalls(std::vector<CompletionCallback> &ended)
+    {
+        bool finished = false;
+        std::vector<uint8_t> reply;
+        for (size_t index = 0u; index < m_eeCalls.size();)
+        {
+            EeCallInFlight &call = m_eeCalls[index];
+            bool ok = false;
+            const IopHost::EeRpcPoll state = m_host.pollEeRpcCall(call.token, ok, reply);
+            if (state == IopHost::EeRpcPoll::Pending)
+            {
+                ++index;
+                continue;
+            }
+            // Done, or Unknown (the host lost the call): either way the call is over. The guest saw 0 from
+            // sceSifCallRpc already, so a failed call still wakes its caller and runs its end function.
+            ok = ok && state == IopHost::EeRpcPoll::Done;
+            if (ok && call.recvSize != 0u && !reply.empty())
+            {
+                const size_t count = std::min<size_t>(reply.size(), call.recvSize);
+                ok = m_memory.writeRam(call.recvAddr, reply.data(), count);
+            }
+            if (!ok && !m_warnedCallRpc)
+            {
+                m_warnedCallRpc = true;
+                m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to EE server failed or was unhandled");
+            }
+            if (call.threadId != 0)
+                (void)m_kernel.wakeSleepingThread(call.threadId);
+            if (call.end)
+                ended.push_back(*call.end);
+            m_eeCalls.erase(m_eeCalls.begin() + static_cast<std::ptrdiff_t>(index));
+            finished = true;
+        }
+        return finished;
     }
 
     RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)

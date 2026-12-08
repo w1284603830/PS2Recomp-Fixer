@@ -1,0 +1,66 @@
+# PGO training workloads for a PS2Recomp-Fixer port: a template to copy (docs/PGO.md, "Choosing workloads").
+#
+# One [[workload]] is one run of the instrumented (-Pgo generate) build that plays one part of the game and then stops
+# itself; the optimised build is tuned to the sum of all runs. Code the workloads never reach gets no help, so cover
+# what players spend their time in: menus and movies, normal play, battles or effects-heavy scenes, loading.
+#
+#   python tools/pgo/pgo_train.py run   --workloads my_workloads.toml --out pgo-train
+#   python tools/pgo/pgo_train.py merge --out pgo-train
+#
+# Paths are relative to this file. {run_dir} expands to the run's own folder (pgo-train/runs/<id>): point saves,
+# memory cards, shader caches and captures there, so training never touches the player's real ones. Everything marked
+# REPLACE is specific to your port.
+
+[train]
+# REPLACE: the -Pgo generate build of your port.
+exe = "../build/clang-pgogen/mygame/mygame.exe"
+# REPLACE: the folder the port runs from (game.ini, boot ELF, assets). Default: the exe's folder.
+cwd = "../test-copy"
+# Arguments for every run (examples/generic_runner/main.cpp flags; game.ini supplies the rest). Native resolution
+# keeps the instrumented build fast enough; the GS plugin is a separate, uninstrumented DLL anyway.
+args = ["--fullscreen", "0", "--volume", "0", "--rumble", "0", "--gs_scale", "1"]
+# Seconds added to exit_after_seconds before a run that has not stopped is killed (a killed run leaves no profile).
+timeout_margin = 60
+# merge refuses to build a profile from fewer usable workloads.
+min_workloads = 3
+# Inherited environment variables with these prefixes are dropped first, so switches left in the caller's shell
+# cannot change a run. REPLACE: add your port's own prefix if it has one.
+clear_env_prefixes = ["PS2_", "DOD_"]
+
+[train.env]
+PS2_MUTE = "1"                                # no sound
+PS2_WINDOW_UNFOCUSED = "1"                    # the window opens without taking the keyboard focus
+PS2_FPS = "1"                                 # "[fps]" lines in stderr.log show how far each run got
+PS2_FRAME_CAPTURE_DIR = "{run_dir}/frames"    # a picture now and then: check that the run played what you meant
+PS2_FRAME_CAPTURE_EVERY = "300"
+
+# Scripted input: PS2_PAD_SCRIPT="seconds:BUTTON[:ms];..." holds BUTTON (UP DOWN LEFT RIGHT START SELECT CROSS CIRCLE
+# SQUARE TRIANGLE L1 R1 L2 R2 L3 R3) for ms (default 120) from that host time on. An instrumented build runs slower
+# than the release build: leave generous gaps, and check the frames of every run before merging.
+
+[[workload]]
+id = "boot_menu"
+description = "boot, logos, opening movie (IPU / MPEG), title screen and main menu"
+exit_after_seconds = 70
+env = { PS2_PAD_SCRIPT = "35:START:150;40:CROSS:150" }          # REPLACE
+
+[[workload]]
+id = "gameplay"
+description = "new game: the first playable area, walking, camera, a door or two"
+# Guest fields instead of seconds: the same amount of game time however slow the instrumented build runs.
+exit_after_fields = 9000                                          # about 150 s of game time at 59.94 fields/s
+weight = 2                                                        # counts twice: where players spend most time
+env = { PS2_PAD_SCRIPT = "35:START:150;40:CROSS:150;60:UP:4000;66:LEFT:2000;70:UP:6000" }   # REPLACE
+
+[[workload]]
+id = "battle"
+description = "a fight or an effects-heavy scene (particles, transparency, many models)"
+exit_after_fields = 7200
+env = { PS2_PAD_SCRIPT = "35:START:150;40:CROSS:150;60:SQUARE:130;61:SQUARE:130;62:SQUARE:130" }   # REPLACE
+
+[[workload]]
+id = "save_load"
+description = "memory card save and load, options screens"
+exit_after_seconds = 120
+args = []                                                         # REPLACE: point the port's memory card into {run_dir}
+env = { PS2_PAD_SCRIPT = "35:START:150;40:DOWN:150;42:CROSS:150" }   # REPLACE

@@ -1,0 +1,5 @@
+# tests/test_upstream_patch.py reverses and reapplies the ordered LF patch series against the vendored PS2Recomp
+# source and compares the result byte for byte. Check both out exactly as stored, whatever core.autocrlf says
+# (Git for Windows and the GitHub Windows runners default to true, which turns the patches into "corrupt patch").
+/patches/*.diff -text
+/third_party/src/PS2Recomp/** -text

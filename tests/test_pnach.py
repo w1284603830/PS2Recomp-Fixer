@@ -72,7 +72,7 @@ class PnachTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        self.dir = Path(tmp.name).resolve()  # resolve(): on GitHub runners TEMP is an 8.3 short path (RUNNER~1); the tools print resolved paths
         self.elf = self.dir / "TEST_000.01"
         self.elf.write_bytes(loadable_elf())
         self.patched = self.dir / "patched.elf"

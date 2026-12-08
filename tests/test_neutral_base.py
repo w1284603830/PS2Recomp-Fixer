@@ -1,27 +1,29 @@
 """Compile production input and diagnostic code with recording host/GPU services."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 from test_particle_edges import function
 
 ROOT=Path(__file__).resolve().parents[1]
 RT=ROOT/'third_party/src/PS2Recomp/ps2xRuntime'
 GS=ROOT/'third_party/src/pcsx2gs/pcsx2/pcsx2'
 
-@unittest.skipUnless(shutil.which('g++'),'requires g++')
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class NeutralBaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup)
         cls.directory=Path(cls.temp.name)
-        host=(ROOT/'third_party/src/pcsx2gs/pcsx2-gs/compat/HostStubs.cpp').read_text()
-        (cls.directory/'png_capture_current.inc').write_text(function(host,'bool GSPng::Save('))
+        host=(ROOT/'third_party/src/pcsx2gs/pcsx2-gs/compat/HostStubs.cpp').read_text(encoding='utf-8')
+        (cls.directory/'png_capture_current.inc').write_text(function(host,'bool GSPng::Save('), encoding='utf-8')
         (cls.directory/'host_identity_current.inc').write_text(''.join(function(host,sig) for sig in (
             'void pcsx2gs::SetTextureFolder(', 'void pcsx2gs::SetGameTitle(',
-            'std::string VMManager::GetDiscSerial()', 'std::string VMManager::GetTitle(')))
+            'std::string VMManager::GetDiscSerial()', 'std::string VMManager::GetTitle(')), encoding='utf-8')
         for name,extra in {
             'neutral_policy':[RT/'src/lib/gs',ROOT/'third_party/src/kzvu/include'],
             'input_readers':[ROOT/'tests/stubs/input',RT/'src/lib'],
@@ -32,9 +34,11 @@ class NeutralBaseTests(unittest.TestCase):
             cmd=['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-pthread','-fsanitize=undefined,float-cast-overflow','-fno-sanitize-recover=all']
             for path in [*extra,RT/'include',GS,cls.directory]:cmd+=['-I',str(path)]
             cmd+=[str(ROOT/f'tests/{name}_tests.cpp')]
-            if name=='input_readers':cmd+=[str(RT/'src/lib/ps2_pad.cpp')]
+            # ps2_pad.cpp posts WM_CLOSE on Windows (user32, as the runtime's CMake links it) and elsewhere flushes the
+            # PGO profile before std::_Exit (ps2_pgo.cpp).
+            if name=='input_readers':cmd+=[str(RT/'src/lib/ps2_pad.cpp'),str(RT/'src/lib/ps2_pgo.cpp')]+(['-luser32'] if os.name=='nt' else [])
             cmd+=['-o',str(cls.directory/name)]
-            result=subprocess.run(cmd,capture_output=True,text=True)
+            result=cxx.run(cmd,capture_output=True,text=True)
             if result.returncode:raise RuntimeError(result.stderr)
     def run_case(self,exe,mode,extra=None):
         env={k:v for k,v in os.environ.items() if not k.startswith(('DOD_PAD_','DOD_TEST_','PS2_PAD_','DOD_CG_','PS2_CG_'))}

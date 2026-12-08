@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -172,6 +173,50 @@ namespace
             return true;
         }
 
+        // asyncEeRpc: take sceSifCallRpc through beginEeRpcCall, as a host whose EE runs on another thread does.
+        // A call stays Pending until the test marks it ready; its reply is eeReply with the RPC number in byte 0.
+        uint64_t beginEeRpcCall(uint32_t serverAddr,
+                                uint32_t rpcNum,
+                                const void *sendData,
+                                size_t sendSize,
+                                size_t recvSize) override
+        {
+            if (!asyncEeRpc || !eeServerRegistered || serverAddr != eeServerAddr)
+                return 0u;
+            AsyncCall call;
+            call.rpcNum = rpcNum;
+            if (sendData && sendSize != 0u)
+                call.send.assign(static_cast<const uint8_t *>(sendData), static_cast<const uint8_t *>(sendData) + sendSize);
+            call.recvSize = recvSize;
+            const uint64_t token = nextAsyncToken++;
+            asyncCalls.emplace(token, std::move(call));
+            return token;
+        }
+
+        EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply) override
+        {
+            ok = false;
+            reply.clear();
+            const auto it = asyncCalls.find(token);
+            if (it == asyncCalls.end())
+                return EeRpcPoll::Unknown;
+            if (!it->second.ready)
+                return EeRpcPoll::Pending;
+            ok = true;
+            reply.assign(eeReply.begin(), eeReply.begin() + static_cast<std::ptrdiff_t>(
+                                                                std::min(it->second.recvSize, eeReply.size())));
+            if (!reply.empty())
+                reply[0] = static_cast<uint8_t>(it->second.rpcNum);
+            asyncCalls.erase(it);
+            return EeRpcPoll::Done;
+        }
+
+        void forgetEeRpcCall(uint64_t token) override
+        {
+            forgottenTokens.push_back(token);
+            asyncCalls.erase(token);
+        }
+
         void log(LogLevel, std::string_view message) override { logs.emplace_back(message); }
 
         uint32_t guestWord(uint32_t address) const
@@ -202,6 +247,18 @@ namespace
         uint32_t eeRpcCalls = 0u;
         uint32_t lastRpcNum = 0u;
         std::vector<uint8_t> lastSend;
+
+        struct AsyncCall
+        {
+            uint32_t rpcNum = 0u;
+            std::vector<uint8_t> send;
+            size_t recvSize = 0u;
+            bool ready = false;
+        };
+        bool asyncEeRpc = false;
+        std::map<uint64_t, AsyncCall> asyncCalls;
+        uint64_t nextAsyncToken = 1u;
+        std::vector<uint64_t> forgottenTokens;
     };
 
     uint32_t immOp(uint32_t op, uint32_t rs, uint32_t rt, uint16_t value)
@@ -447,6 +504,155 @@ namespace
         require(readIopU32(iop, b2 + 0x620u) == 0xCAFEBABEu, "sceSifCallRpc endFunc(endParam) did not run");
     }
 
+    // [Fixer] sceSifCallRpc to an EE server on a host whose EE runs on another thread (IopHost::beginEeRpcCall): the
+    // IOP does not block. A NOWAIT call returns at once and its reply and end function come when the EE answers; a
+    // wait-mode caller sleeps until its own reply while the IOP goes on. An IOP reset gives the calls still out back.
+    void testIopSifCallRpcWithoutBlocking()
+    {
+        constexpr uint32_t kBase = 0x10000u;
+        constexpr uint32_t kThread = kBase + 0x100u;
+        constexpr uint32_t kCallback = kBase + 0x240u;
+        constexpr uint32_t kBindImport = kBase + 0x414u;
+        constexpr uint32_t kCallImport = kBase + 0x41Cu;
+        constexpr uint32_t kCreateThreadImport = kBase + 0x454u;
+        constexpr uint32_t kStartThreadImport = kBase + 0x45Cu;
+        constexpr uint32_t kClient = kBase + 0x500u;
+        constexpr uint32_t kSend = kBase + 0x540u;
+        constexpr uint32_t kRecv = kBase + 0x560u;
+        constexpr uint32_t kRecvWait = kBase + 0x570u;
+        constexpr uint32_t kThreadParam = kBase + 0x580u;
+        constexpr uint32_t kResults = kBase + 0x600u;
+        constexpr uint32_t kUnset = 0xFFFFFFFFu;
+
+        Irx image(kBase, 0x900u);
+        const auto callRpc = [&](Emitter &e, uint32_t rpcNum, uint32_t mode, uint32_t recv, uint32_t endFunc,
+                                 uint32_t endParam)
+        {
+            e.li(4u, kClient);
+            e.li(5u, rpcNum);
+            e.li(6u, mode);
+            e.li(7u, kSend);
+            e.li(8u, 8u);
+            e.sw(8u, 16u, 29u);
+            e.li(8u, recv);
+            e.sw(8u, 20u, 29u);
+            e.li(8u, 8u);
+            e.sw(8u, 24u, 29u);
+            e.li(8u, endFunc);
+            e.sw(8u, 28u, 29u);
+            e.li(8u, endParam);
+            e.sw(8u, 32u, 29u);
+            e.jal(kCallImport);
+        };
+
+        // Module entry (no IOP thread): bind, a NOWAIT call with an end function, then start the waiting thread.
+        Emitter entry(image, 0u);
+        entry.emit(0x27BDFFC0u); // addiu sp, sp, -64
+        entry.sw(31u, 60u, 29u);
+        entry.li(4u, kClient);
+        entry.li(5u, 0x77777779u);
+        entry.li(6u, 0u);
+        entry.jal(kBindImport);
+        callRpc(entry, 0x42u, 1u, kRecv, kCallback, 0xCAFEBABEu);
+        entry.li(25u, kResults);
+        entry.sw(2u, 0u);
+        entry.li(4u, kThreadParam);
+        entry.jal(kCreateThreadImport);
+        entry.li(25u, kResults);
+        entry.sw(2u, 4u);
+        entry.emit(0x00402021u); // move a0, v0
+        entry.li(5u, 0u);
+        entry.jal(kStartThreadImport);
+        entry.lw(31u, 60u, 29u);
+        entry.li(2u, 0u);
+        entry.emit(0x03E00008u);
+        entry.emit(0x27BD0040u);
+
+        // The thread: a wait-mode call, then the first word of its receive buffer and a marker.
+        Emitter thread(image, 0x100u);
+        thread.emit(0x27BDFFC0u);
+        thread.sw(31u, 60u, 29u);
+        callRpc(thread, 0x43u, 0u, kRecvWait, 0u, 0u);
+        thread.li(25u, kResults);
+        thread.sw(2u, 8u);
+        thread.li(25u, kRecvWait);
+        thread.lw(8u, 0u);
+        thread.li(25u, kResults);
+        thread.sw(8u, 12u);
+        thread.li(8u, 1u);
+        thread.sw(8u, 16u);
+        thread.lw(31u, 60u, 29u);
+        thread.li(2u, 0u);
+        thread.emit(0x03E00008u);
+        thread.emit(0x27BD0040u);
+
+        Emitter callback(image, 0x240u); // end function: results + 32 = its argument
+        callback.li(25u, kResults);
+        callback.sw(4u, 32u);
+        callback.emit(0x03E00008u);
+        callback.emit(0u);
+
+        image.words(0x400u, {0x41E00000u, 0u, 0x0101u, 0x63666973u, 0x0000646Du, // "sifcmd"
+                             0x03E00008u, 0x2400000Fu,                           // sceSifBindRpc
+                             0x03E00008u, 0x24000010u, 0u, 0u});                 // sceSifCallRpc
+        image.words(0x440u, {0x41E00000u, 0u, 0x0101u, 0x61626874u, 0x00006573u, // "thbase"
+                             0x03E00008u, 0x24000004u,                           // CreateThread
+                             0x03E00008u, 0x24000006u, 0u, 0u});                 // StartThread
+        image.words(0x540u, {0x01020304u, 0x05060708u});
+        image.words(0x580u, {0u, 0u, kThread, 0x800u, 20u});
+        image.words(0x600u, {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset});
+
+        const auto start = [&](Phase4Host &host, IopSubsystem &iop)
+        {
+            host.eeServerRegistered = true;
+            host.asyncEeRpc = true;
+            require(host.writeGuest(0x4000u, image.bytes.data(), image.bytes.size()), "install async RPC IRX");
+            const auto loaded = iop.loadModuleBuffer(0x4000u);
+            require(loaded.handled && loaded.moduleId > 0, "async RPC IRX failed to load");
+            iop.runEeCycles(8u * 1024u);
+            require(readIopU32(iop, kResults) == 0u, "NOWAIT sceSifCallRpc must return 0 at once");
+            require(static_cast<int32_t>(readIopU32(iop, kResults + 4u)) > 0, "CreateThread failed");
+            require(host.asyncCalls.size() == 2u && host.eeRpcCalls == 0u,
+                    "both calls must go through beginEeRpcCall, none through the blocking callEeRpcServer");
+            require(host.asyncCalls.begin()->second.rpcNum == 0x42u && host.asyncCalls.rbegin()->second.rpcNum == 0x43u,
+                    "calls begun out of order");
+            require(host.asyncCalls.begin()->second.send.size() == 8u && host.asyncCalls.begin()->second.send[0] == 0x04u,
+                    "send payload mismatch");
+            require(readIopU32(iop, kRecv) == 0u && readIopU32(iop, kResults + 32u) == kUnset,
+                    "a NOWAIT call must not finish before the EE answers");
+            require(readIopU32(iop, kResults + 16u) == kUnset, "the wait-mode caller must sleep until the EE answers");
+        };
+
+        {
+            Phase4Host host;
+            IopSubsystem iop(host);
+            start(host, iop);
+
+            // The NOWAIT reply comes first: reply written, end function run, the waiting thread still asleep.
+            host.asyncCalls.begin()->second.ready = true;
+            iop.runEeCycles(8u * 1024u);
+            require(readIopU32(iop, kRecv) == 0xEFBEAD42u && readIopU32(iop, kRecv + 4u) == 0x44332211u,
+                    "NOWAIT reply was not written into IOP RAM");
+            require(readIopU32(iop, kResults + 32u) == 0xCAFEBABEu, "NOWAIT endFunc(endParam) did not run");
+            require(readIopU32(iop, kResults + 16u) == kUnset, "the thread must sleep until its own reply");
+
+            host.asyncCalls.begin()->second.ready = true;
+            iop.runEeCycles(8u * 1024u);
+            require(readIopU32(iop, kResults + 8u) == 0u, "wait-mode sceSifCallRpc must return 0");
+            require(readIopU32(iop, kResults + 12u) == 0xEFBEAD43u, "the thread must find its reply when it wakes");
+            require(readIopU32(iop, kResults + 16u) == 1u, "the waiting thread did not resume");
+            require(host.asyncCalls.empty() && host.forgottenTokens.empty(), "no call may be left over");
+        }
+        {
+            Phase4Host host;
+            IopSubsystem iop(host);
+            start(host, iop);
+            iop.reset();
+            require(host.forgottenTokens.size() == 2u && host.asyncCalls.empty(),
+                    "an IOP reset must give back the calls in flight");
+        }
+    }
+
     void testCdvdmanOrdinalsAndStream()
     {
         ScopedTempDir tmp("cdvd_stream");
@@ -642,11 +848,24 @@ namespace
         std::memcpy(pkt.data() + 0x24u, path, sizeof(path));
         const uint32_t layer0 = 0u;
         std::memcpy(pkt.data() + 0x128u, &layer0, 4u);
+        constexpr uint32_t kEeFile = 0x6000u; // the EE-side sceCdlFILE the packet's eeAddr points to
+        const uint32_t eeFile = kEeFile;
+        std::memcpy(pkt.data() + 0x124u, &eeFile, 4u);
         require(host.writeGuest(kSend, pkt.data(), pkt.size()), "write layer0 search packet");
         call(0x80000597u, 0u, 0x12Cu, 4u);
         require(host.guestWord(kRecv) == 1u, "layer 0 search failed");
         require(host.guestWord(kSend + 0u) == disc_test::payload && host.guestWord(kSend + 4u) == 16u,
                 "layer 0 search lsn/size mismatch");
+        // The whole sceCdlFILE: the record's identifier (";1" kept) and date {flags, s, min, h, day, month, year}.
+        const uint8_t wantDate[8] = {0u, 30u, 45u, 13u, 8u, 12u, 0xEAu, 0x07u}; // 2026 = 0x07EA
+        for (const uint32_t at : {kSend, kEeFile})
+        {
+            require(std::memcmp(host.guest.data() + at + 8u, "SAME.BIN;1\0", 11u) == 0,
+                    "CDVDFSV search must return the record's file name");
+            require(std::memcmp(host.guest.data() + at + 24u, wantDate, sizeof(wantDate)) == 0,
+                    "CDVDFSV search must return the record's date");
+        }
+        require(host.guestWord(kEeFile + 0u) == disc_test::payload, "CDVDFSV search must copy the file to the EE");
 
         const uint32_t layer1 = 1u;
         std::memcpy(pkt.data() + 0x128u, &layer1, 4u);
@@ -685,10 +904,25 @@ namespace
         call(0x80000595u, 0x0Du, 16u, 4u);
         require(host.iopShadow[0x1000u] == 0xA1u, "CDVDFSV IOP read payload mismatch");
 
-        // Huge bad count must clamp cleanly without OOM.
+        // Huge bad count must clamp cleanly without OOM; the readable sectors arrive, the rest is a read error.
         setNCmd(disc_test::payload, 0x7FFFFFFFu, kData, 0u);
         call(0x80000595u, 0x01u, 16u, 4u);
         require(host.guest[kData] == 0xA1u, "CDVDFSV clamped EE read mismatch");
+        call(0x80000593u, 0x04u, 0u, 4u);
+        require(host.guestWord(kRecv) == 0x30u, "read past the end of the disc must report SCECdErREAD");
+
+        // A read that fails outright writes nothing; the next good read clears the error.
+        const uint32_t pastEnd = static_cast<uint32_t>(std::filesystem::file_size(isoPath) / disc_test::sector) + 8u;
+        host.guest[kData + 0x10000u] = 0x5Cu;
+        setNCmd(pastEnd, 1u, kData + 0x10000u, 0u);
+        call(0x80000595u, 0x01u, 16u, 4u);
+        require(host.guest[kData + 0x10000u] == 0x5Cu, "failed read must not write zero-filled data");
+        call(0x80000593u, 0x04u, 0u, 4u);
+        require(host.guestWord(kRecv) == 0x30u, "failed read must report SCECdErREAD");
+        setNCmd(disc_test::payload, 1u, kData, 0u);
+        call(0x80000595u, 0x01u, 16u, 4u);
+        call(0x80000593u, 0x04u, 0u, 4u);
+        require(host.guestWord(kRecv) == 0u, "a good read clears the error");
     }
 
     void testRomdirParser()
@@ -761,6 +995,8 @@ int main()
     const iop_test::Test tests[] = {
         {"formatPs2ClockJst handles day, leap-year, month, and year rollovers", testClockJstRollover},
         {"IOP sceSifCallRpc (ord 16), bind retry, and EE Scratchpad SIF DMA", testIopSifCallRpcAndScratchpadDma},
+        {"IOP sceSifCallRpc to a threaded EE host does not block the IOP (NOWAIT, waiting thread, reset)",
+         testIopSifCallRpcWithoutBlocking},
         {"IOP cdvdman stream, clock, model, console ID, and sceCdSC ordinals", testCdvdmanOrdinalsAndStream},
         {"CDVDFSV HLE RPC module (init/S/N/stream/DVD9 search/bounds)", testCdvdfsvHleRpc},
         {"IOPRP ROMDIR parser and diagnostic description", testRomdirParser},

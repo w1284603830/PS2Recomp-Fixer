@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "ps2_pgo.h"
 #include "games_database.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
@@ -233,6 +234,7 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
+        ps2x::pgoFlush(); // PS2X_PGO=GENERATE: std::_Exit skips the profile runtime's atexit writer
         std::_Exit(0);
     }
     catch (const std::exception &e)
@@ -246,5 +248,6 @@ int main(int argc, char *argv[])
 
     std::cout.flush();
     std::cerr.flush();
+    ps2x::pgoFlush();
     std::_Exit(1);
 }

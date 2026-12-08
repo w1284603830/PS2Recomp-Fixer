@@ -233,10 +233,9 @@ namespace ps2_syscalls
         setReturnS32(ctx, loaded.moduleId);
     }
 
-    void SifInitRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    namespace
     {
-        std::lock_guard<std::mutex> lock(g_rpc_mutex);
-        if (!g_rpc_initialized)
+        void clearRpcRegistryLocked()
         {
             g_rpc_servers.clear();
             g_rpc_clients.clear();
@@ -253,6 +252,25 @@ namespace ps2_syscalls
             {
                 g_sif_rpc_debug_history[i] = SifRpcDebugEvent{};
             }
+        }
+    }
+
+    void resetEeRpcStateForExec()
+    {
+        // [Fixer] LoadExecPS2 / ExecPS2: the old program's servers, clients and queues lived in RAM the new program
+        // replaces. Forget them, so an IOP->EE call cannot reach a stale server address, and let the new program's
+        // SifInitRpc start from scratch.
+        std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        clearRpcRegistryLocked();
+        g_rpc_initialized = false;
+    }
+
+    void SifInitRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        if (!g_rpc_initialized)
+        {
+            clearRpcRegistryLocked();
             g_rpc_initialized = true;
             RUNTIME_LOG("[SifInitRpc] Initialized");
         }

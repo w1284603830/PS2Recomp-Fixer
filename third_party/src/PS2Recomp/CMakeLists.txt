@@ -79,6 +79,9 @@ if(PS2X_IS_ARM_TARGET)
     endif()
 endif()
 
+# [Fixer] clang-cl release route: SSE4.1 flag for clang, PS2X_PGO and PS2X_LTO (no effect on MSVC builds).
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PS2XClangRelease.cmake")
+
 if(PS2X_BUILD_RECOMP)
     add_subdirectory("ps2xRecomp")
 endif()

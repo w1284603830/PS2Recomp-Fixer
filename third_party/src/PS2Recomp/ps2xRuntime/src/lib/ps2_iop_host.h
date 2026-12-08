@@ -3,6 +3,7 @@
 #include "ps2x/iop/iop_host.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -104,6 +105,15 @@ public:
                          void *recvData,
                          size_t recvSize,
                          size_t &replySize) override;
+    // [Fixer] Threaded IOP only (setPostSifCommands(true), IOP thread): the call goes to the same queue as a posted
+    // callEeRpcServer, but the IOP thread does not wait for it and no timeout applies.
+    uint64_t beginEeRpcCall(uint32_t serverAddr,
+                            uint32_t rpcNum,
+                            const void *sendData,
+                            size_t sendSize,
+                            size_t recvSize) override;
+    EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply) override;
+    void forgetEeRpcCall(uint64_t token) override;
 
     void log(ps2x::iop::LogLevel level, std::string_view message) override;
 
@@ -111,6 +121,12 @@ public:
     // drainPosted() (EE thread) applies the queue in order. See ps2_iop_post.h.
     void setPostSifCommands(bool enable);
     void drainPosted();
+    // How long an IOP->EE RPC call posted from the IOP thread waits for the EE thread (default 250 ms). A call the EE
+    // has not started by then is withdrawn and never runs; one it is running finishes there but its reply is dropped.
+    // Either way the IOP sees a failed call. Tests shorten it. [Fixer] Only a callEeRpcServer call waits like this
+    // (sceSifCallRpc from outside any IOP thread, such as a module entry); IOP threads use beginEeRpcCall.
+    void setPostedRpcTimeout(std::chrono::milliseconds timeout);
+    size_t postedRpcCallCount(); // calls queued for the EE thread, withdrawn ones included until the next drain
 
 private:
     friend class CallScope;
@@ -125,16 +141,32 @@ private:
 
     struct PostedEeRpcCall
     {
+        // Queued -> Running -> Done on the EE thread; Queued or Running -> Abandoned when the IOP thread stops
+        // waiting. The EE thread skips an Abandoned call that has not started and drops the reply of one that has.
+        enum class State
+        {
+            Queued,
+            Running,
+            Done,
+            Abandoned,
+        };
         uint32_t serverAddr = 0u;
         uint32_t rpcNum = 0u;
+        uint64_t execGeneration = 0u; // [Fixer] EeScheduler::execGeneration() when posted
         std::vector<uint8_t> sendData;
         size_t recvSize = 0u;
         std::vector<uint8_t> replyData;
         bool ok = false;
-        bool done = false;
+        State state = State::Queued;
         std::mutex mutex;
         std::condition_variable cv;
     };
+    void finishPostedRpcCall(PostedEeRpcCall &call, bool ok, std::vector<uint8_t> reply);
+    std::shared_ptr<PostedEeRpcCall> postRpcCall(uint32_t serverAddr,
+                                                 uint32_t rpcNum,
+                                                 const void *sendData,
+                                                 size_t sendSize,
+                                                 size_t recvSize);
 
     PS2Runtime &m_runtime;
     std::atomic<bool> m_postSifCommands{false};
@@ -142,6 +174,10 @@ private:
     std::vector<PostedSifCommand> m_posted;
     std::vector<std::shared_ptr<PostedEeRpcCall>> m_postedRpcCalls;
     bool m_postWakeQueued = false;
+    std::atomic<int64_t> m_postedRpcTimeoutMs{250};
+    std::mutex m_eeCallMutex; // [Fixer] beginEeRpcCall tokens
+    std::unordered_map<uint64_t, std::shared_ptr<PostedEeRpcCall>> m_eeCallsInFlight;
+    uint64_t m_nextEeCallToken = 1u;
     std::recursive_mutex m_callMutex;
     R5900Context *m_activeContext = nullptr;
     uint8_t *m_activeRdram = nullptr;

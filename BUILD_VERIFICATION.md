@@ -1,5 +1,150 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, the PGO route on a real port: weak-host A/B and an old-CPU check:** the first port in
+[PGO.md](docs/PGO.md) §1. It was rebuilt from its own sources with this base's route alone: the
+`PS2X_PGO=GENERATE` build, `pgo_train.py run` / `merge` / `check` over its 4 workloads, then `PS2X_PGO=USE`. This
+was done on a test copy; the deployed game was only read.
+- `tools/perf/ab_cpu.py`, 4 swapped pairs on disjoint CPU halves, one 3D fight workload, a 50 s sample. The baseline
+  is the port's hand-built clang-cl + PGO release. It predates `PS2_EXIT_AFTER_*`, so it ran with `--no-exit-after`.
+
+  | CPU cap (Job Object) | Release fps | Rebuilt fps | Game-thread CPU, release → rebuilt |
+  | --- | --- | --- | --- |
+  | none | 28.68 | 28.70 | 27.23% → 27.68% |
+  | 0.5 | 23.47 | 23.45 | 20.77% → 20.50% |
+  | 0.35 | 16.12 | 15.57 | 11.35% → 10.78% |
+
+  - Under a cap the game is CPU bound. The per-pair fps differences straddle zero: at 0.35 they average −0.55, with
+    a paired t of about −0.8.
+  - The rebuilt build reproduces the hand-built one. It is not faster.
+- Old CPU: Intel SDE 10.13.1, `-wsm -chip_check WESTMERE`, CPU raster (`PS2_GS_TEST_OPEN_FAIL=1`), game window hidden.
+  - A positive control that executes one `vpaddd ymm` was stopped (`SDE-ERROR`). The same program without it
+    finished.
+  - Both builds ran 900 s with **0 violations**. Each got through boot, all 8 IRX modules, the memory-card module and
+    the first IPU data, and ended in the same EE thread state.
+  - `tools/perf/isa_scan.py` counts the same hits in both executables: AVX 159, AVX2 114, BMI 44, AES 20.
+- Not verified:
+  - Boot coverage only under SDE: no 3D scene and no VU1 program ran there.
+  - D3D11 presentation on a real Westmere CPU (the SDE `-wsm` DXGI artifact), and physical old or low-end hardware.
+
+**2026-12-08, the sanitizer suites on Windows with clang-cl (`maint/20261208-review-fixes`, after `d0e575a`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 35. Same machine as the entries below: VS 2022 Build Tools with its CMake,
+LLVM 23.1.5 from `PS2X_LLVM_DIR`, no `g++`. No vendored source changed, so `ps2x_tests` and the IOP suites were not
+rebuilt for this entry.
+- Each of the 14 converted suites, run alone with `PS2X_TEST_CXX=clang-cl PS2X_REQUIRE_TEST_CXX=1`: all pass. One case
+  is skipped: the resampler's POSIX stack-limit case.
+- A probe program with a signed overflow was built with `-fsanitize=undefined` and with `-fsanitize=address,undefined`.
+  UBSan reported the overflow and stopped the program in both builds.
+- Boundary CTest (`build/boundaries`, Visual Studio generator, as CI `windows-boundaries`): **103/103**. That is the 89
+  existing cases and the 14 `sanitizers-*` suites.
+- Python:
+  - Full `unittest discover -s tests` on Windows: **309 tests, 308 passed, 1 skipped, 0 failed**. Before, 199 were
+    skipped there for lack of `g++`. This includes patch parity 26/26.
+  - The `windows-boundaries` Python list with `PS2_REQUIRE_CHDUNPACK=1` and `core.autocrlf=false`: 93 tests, 0
+    skipped. `test_build_test_gate` moved from this list to CTest.
+- `tools/fetch_llvm.py` retries the final rename for up to about 10 s on a permission error. One full discover run,
+  made while 14 suites were compiling, failed `test_extract_with_links` that way (`WinError 5` on renaming the
+  extracted folder). Run alone it passed 6 of 6 times. A new test covers the retry.
+- First CI run (PR #19 at `212fbd6`):
+  - `windows-gs` and `windows-iop` passed.
+  - `windows-boundaries` fetched LLVM and passed its CTest 103/103, including the `sanitizers-*` suites, but 15
+    Python cases failed. On the runner `TEMP` is an 8.3 short path (`RUNNER~1`). `test_pnach`, `test_new_port`
+    and `test_pgo_train` compared it with the resolved path a tool printed; they now resolve their temporary
+    directory first.
+    - With `TEMP` set to an 8.3 short path on this machine, the same 15 failures reproduced before the fix.
+    - After it, the three suites pass 50/50, and the full discover passes 309 (308 passed, 1 skipped).
+  - `headless` (g++) failed only `test_neutral_base`. On Linux `ps2_pad.cpp` calls `ps2x::pgoFlush`, so the input
+    fixture now links `ps2_pgo.cpp`.
+- Not verified locally: the Linux `g++` side. This machine has no `g++`, WSL distro or Docker; the CI run of these
+  fixes decides it.
+
+**2026-12-08, remaining Windows fixes (`maint/20261208-review-fixes`, after `da7d77a`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 34 and upstream patch #26. Same machine and tools as the entry below, on
+existing build folders:
+- `build_all.ps1 -Part ps2recomp` (clang-cl 23.1.5) and `-Toolchain msvc`: `ps2x_tests` **500 total, 476 passed, 24
+  reviewed historical exceptions, 0 new failures**, the 9 bundled IOP suites (`ps2_iop_sif_cdvd_romdir_tests` 6/6 with
+  the new non-blocking `sceSifCallRpc` case), GS cache 45/45.
+- Standalone `ps2xIOP` CTest (`build/iop`, Visual Studio generator, as CI `windows-iop`): 9/9.
+- `tests.test_upstream_patch`: the series with patch #26 reproduces the vendored source byte for byte.
+- Python, the Windows CI list: 102 OK (10 skipped).
+- No header that generated code includes changed, so a port that takes patch #26 does not rebuild its generated code.
+
+**2026-12-08, clang-cl release route with PGO and ThinLTO (`maint/20261208-review-fixes`, after `6701bdb`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 33 and upstream patch #25. Windows, VS 2022 Build Tools with its CMake and
+Ninja, LLVM 23.1.5 (the official package, unpacked outside the repository and given with `PS2X_LLVM_DIR`), on existing
+build folders:
+- Every kind of PS2Recomp build passes the same gate: `ps2x_tests` **499 total, 475 passed, 24 reviewed historical
+  exceptions, 0 new failures** (the two new cases are the exit-after limits and `pgoFlush`), the 9 bundled IOP suites,
+  GS cache 45/45. The builds checked:
+  - `build_all.ps1 -Part ps2recomp` with no toolchain option (now clang-cl), and with `-Toolchain msvc`.
+  - The clang-cl builds `-Pgo generate`, `-Pgo use`, `-Lto runtime` and `-Lto all`.
+- Without LLVM, the default build stops before configuring and names `tools\fetch_llvm.py`, `-LlvmDir` /
+  `PS2X_LLVM_DIR` and `-Toolchain msvc` (exit 1).
+- The PGO loop of [docs/PGO.md](docs/PGO.md) §3.1, with `ps2x_tests` as the workload
+  (`examples/pgo/ci_ps2x_tests.toml`), ran end to end: instrumented build, `pgo_train.py run`, `merge`, `report`,
+  `-Pgo use` build, then `check` on its log.
+  - `check` reports only the expected mismatches: each test program's `main`, and `pgoFlush`, which compiles
+    differently in the two builds.
+  - A deliberate control-flow change in a profiled runtime function was reported as a mismatch.
+  - Building again with the same profile rebuilt 0 units. A profile under a new name (the content-hash copy) rebuilt
+    all 287 units.
+- `tools/fetch_llvm.py` downloaded the real package. Its size and SHA-256 matched the pinned values. It extracted the
+  build subset (346 files), whose `clang-cl` reports 23.1.5.
+- `tools/perf/ab_cpu.py`, with a synthetic two-build A/A run (a Python script standing in for a port, `GameThread`
+  named, `[fps]` lines):
+  - Two swapped pairs on disjoint CPU halves gave a CPU delta of −2.1%.
+  - The `--cap` step's Job Object limits were read back.
+- Python:
+  - The `windows-boundaries` list with `PS2_REQUIRE_CHDUNPACK=1`, now including `tests.test_pgo_train`: 101 tests
+    run, 0 failed, 10 skipped.
+  - Full `unittest discover -s tests`: 307 tests, 108 passed, 199 skipped (Linux `g++`/ASan/UBSan), 0 failed. This
+    includes patch parity 25/25.
+- Not verified:
+  - The changed `ps2x-tests.yml` jobs have not run on GitHub: nothing is pushed yet.
+  - No game was trained or measured in this repository. The port numbers in PGO.md §1 come from the ports.
+  - The ThinLTO builds were checked for correctness only, not for speed.
+  - The walkthrough of PGO.md §3.1 was done by the guide's author, not by an independent reader.
+
+**2026-12-08, review fixes for Phases 4A–4C (`maint/20261208-review-fixes`, branched from `main` `5e59a2d`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 32 and upstream patch #24. Windows/MSVC (VS 2022 Build Tools, its bundled
+CMake), on the working tree before commit, with the pinned dependencies already fetched:
+- `build_all.ps1 -Part ps2recomp`: exit 0. `ps2x_tests` **497 total, 473 passed, 24 reviewed historical exceptions, 0 new
+  failures**. That is two new cases: the threaded IOP-to-EE RPC states and the exec code/SIF-state check. The existing
+  `LoadExecPS2` / `ExecPS2` and ROMVER cases pass with the changed behavior. The bundled IOP suites pass 9/9, with
+  `sif_cdvd_romdir` 5/5 including the new `CDVDFSV` read-error checks. GS cache 45/45.
+- Standalone `ps2xIOP` (`build/iop`): CTest 9/9. Boundary CTest (`build/boundaries`): 89/89. Both use the configure,
+  build and test commands of the `windows-iop` and `windows-boundaries` jobs, on existing build folders.
+- Python:
+  - The `windows-boundaries` step with `PS2_REQUIRE_CHDUNPACK=1`: 81 tests run, 0 failed. The native `chdunpack`
+    tests ran against `build/boundaries/chdunpack/Release`. The 10 skips are the g++-only MiniTest gate tests.
+  - Full `unittest discover -s tests`: 287 tests, 88 passed, 199 skipped (Linux `g++`/ASan/UBSan), 0 failed. This
+    includes patch parity 24/24.
+- Checked by hand: a clean clone of the commit made with `core.autocrlf=true`, the Git for Windows and GitHub Windows
+  runner default, passes `test_upstream_patch`. Before `.gitattributes` it failed with "corrupt patch".
+- clang-cl, after the commit (`15162c5`): LLVM 23.1.5 (the official Windows tarball, not on PATH) with Ninja, in
+  `build/clangcl-review`. The flags are the ones the game ports ship with: no `CMAKE_BUILD_TYPE`,
+  `/O2 /DNDEBUG -msse4.1 -Wno-everything`, `kzvu.lib` from MSVC.
+  - All 321 targets built. `ps2x_tests` 497 / 473 / 24 named exceptions, IOP 9/9, GS cache 45/45: the same as MSVC.
+  - `tools/perf/isa_scan.py` over the clang-built libraries (`ps2_runtime`, `ps2_iop`, `ps2_test_lib`, recompiler,
+    analyzer, fmt, libdwarf, raylib): no AVX, AVX2 or POPCNT. The BMI hits are all `tzcnt` encoded as `F3 0F BC`
+    (`rep bsf`), which runs as `bsf` on CPUs without BMI1. The linked runner still shows 153 AVX / 108 AVX2 hits (MSVC
+    build: 163 / 123). None of them comes from a clang-built library; they were not checked address by address.
+  - Phase 0's acceptance list asked for "VS 2022 and Ninja + clang-cl"; its Ninja rows (`build/phase0/verification.md`)
+    used MSVC `cl`. This is the first clang-cl build of the Phase 0–4C code.
+- Not verified:
+  - The Linux `headless` job: there is no g++, WSL distro or Docker on this machine. Its 199 g++ suites have only
+    been reviewed statically against this change.
+  - The new manual `ps2x-tests.yml` workflow: it needs a push to run.
+  - No game was run.
+
+**Correction to the 2026-12-07 entry below:** it said the 199 `g++`/ASan/UBSan tests "run in CI `headless`". The first CI
+run of that merge (Actions run 47723291900 on `5e59a2d`) failed in two jobs:
+- `windows-boundaries`: the patch series was checked out with CRLF line endings, and `test_disc_tools` needed a
+  `chdunpack` binary.
+- `headless`: no `chdunpack` binary.
+
+Neither job reached a green state. The Phase 0 plan's Intel SDE Westmere run and the `cpu_cap` A/B timing comparison
+were not done in that pass either. Only the default SSE4.1 build was compiled and tested.
+
 **2026-12-07, Phases 0–4C upgrade bundle (`maint/20261207-fixer-upgrades`, merged into `main` at `229b895`):**
 full hardware, storage, disc, audio, SIO2, SIF/CDVD/VU, exploration, multi-ELF, and CI upgrade series
 ([IMPROVEMENTS.md](IMPROVEMENTS.md) sections 20–31; upstream patches #14–#23). Windows/MSVC (VS 2022 Build Tools 17.14,

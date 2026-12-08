@@ -1,3 +1,6 @@
+// Optional HLE CDVDFSV RPC service (SIDs 0x80000592-0x8000059C), active once the game loads the module.
+// Ported from exoteric33/ps2-native-recomp f6d3068 (MIT, docs/licenses/ps2-native-recomp-MIT.txt); RPC layouts
+// follow ps2sdk libcdvd (AFL-2.0).
 #include "../iop_service.h"
 #include "../rpc_reply.h"
 #include "ps2x/iop/ps2_cdvd.h"
@@ -35,6 +38,10 @@ namespace ps2x::iop::detail
         constexpr uint32_t kIopRamSize = 2u * 1024u * 1024u;
         constexpr uint32_t kStreamBufferDefault = 16u;
         constexpr uint32_t kCdStatusPause = 0x0Au;
+        // libcdvd sceCdGetError codes (SCECdErNO / SCECdErNODISC / SCECdErREAD)
+        constexpr uint32_t kCdErrNone = 0x00u;
+        constexpr uint32_t kCdErrNoDisc = 0x12u;
+        constexpr uint32_t kCdErrRead = 0x30u;
 
         class CdvdfsvService final : public IopService
         {
@@ -54,6 +61,7 @@ namespace ps2x::iop::detail
                 m_streamBanks = 0u;
                 m_readsCompleted = 0u;
                 m_searchesCompleted = 0u;
+                m_lastError = kCdErrNone;
             }
 
             [[nodiscard]] RpcResult handleRpc(const RpcRequest &request) override
@@ -168,27 +176,7 @@ namespace ps2x::iop::detail
                 const uint32_t remaining = remainingEeBytes(dst);
                 if (remaining == 0u || count == 0u)
                     return 0u;
-                const uint32_t maxSectors = (remaining + kSectorSize - 1u) / kSectorSize;
-                const uint32_t clamped = std::min(count, maxSectors);
-                constexpr uint32_t kChunkSectors = 32u;
-                std::vector<uint8_t> chunk(static_cast<size_t>(std::min(clamped, kChunkSectors)) * kSectorSize, 0u);
-                const auto disc = m_host.sharedDiscImage();
-                uint32_t doneSectors = 0u;
-                uint32_t bytesLeft = remaining;
-                while (doneSectors < clamped && bytesLeft != 0u)
-                {
-                    const uint32_t batch = std::min<uint32_t>(clamped - doneSectors, kChunkSectors);
-                    const size_t batchBytes = static_cast<size_t>(batch) * kSectorSize;
-                    std::fill_n(chunk.begin(), batchBytes, uint8_t{0});
-                    if (disc && disc->isOpen())
-                        (void)disc->readSectors(sector + doneSectors, batch, chunk.data());
-                    const size_t copyBytes = std::min<size_t>(batchBytes, bytesLeft);
-                    if (!m_host.writeGuest(dst + doneSectors * kSectorSize, chunk.data(), copyBytes))
-                        break;
-                    bytesLeft -= static_cast<uint32_t>(copyBytes);
-                    doneSectors += batch;
-                }
-                return doneSectors;
+                return readSectorsTo(sector, count, dst, remaining, false);
             }
 
             uint32_t readToIop(uint32_t sector, uint32_t count, uint32_t dst)
@@ -196,27 +184,63 @@ namespace ps2x::iop::detail
                 const uint32_t remaining = remainingIopBytes(dst);
                 if (remaining == 0u || count == 0u)
                     return 0u;
+                return readSectorsTo(sector, count, dst, remaining, true);
+            }
+
+            // [Fixer] A failed disc read used to hand the guest zero-filled sectors as if they had been read. Now the
+            // readable leading sectors are delivered, the transfer stops at the first one that fails (nothing is
+            // written for it), and sceCdGetError reports SCECdErREAD (SCECdErNODISC without a disc) until the next
+            // N-command.
+            uint32_t readSectorsTo(uint32_t sector, uint32_t count, uint32_t dst, uint32_t remaining, bool toIop)
+            {
                 const uint32_t maxSectors = (remaining + kSectorSize - 1u) / kSectorSize;
                 const uint32_t clamped = std::min(count, maxSectors);
                 constexpr uint32_t kChunkSectors = 32u;
                 std::vector<uint8_t> chunk(static_cast<size_t>(std::min(clamped, kChunkSectors)) * kSectorSize, 0u);
                 const auto disc = m_host.sharedDiscImage();
+                if (!disc || !disc->isOpen())
+                {
+                    setLastError(kCdErrNoDisc);
+                    return 0u;
+                }
                 uint32_t doneSectors = 0u;
                 uint32_t bytesLeft = remaining;
                 while (doneSectors < clamped && bytesLeft != 0u)
                 {
                     const uint32_t batch = std::min<uint32_t>(clamped - doneSectors, kChunkSectors);
-                    const size_t batchBytes = static_cast<size_t>(batch) * kSectorSize;
-                    std::fill_n(chunk.begin(), batchBytes, uint8_t{0});
-                    if (disc && disc->isOpen())
-                        (void)disc->readSectors(sector + doneSectors, batch, chunk.data());
-                    const size_t copyBytes = std::min<size_t>(batchBytes, bytesLeft);
-                    if (!m_host.writeIopMemory(dst + doneSectors * kSectorSize, chunk.data(), copyBytes))
-                        break;
+                    uint32_t got = batch;
+                    if (!disc->readSectors(sector + doneSectors, batch, chunk.data()))
+                    {
+                        // Find how far the batch is readable, one sector at a time.
+                        got = 0u;
+                        while (got < batch &&
+                               disc->readSectors(sector + doneSectors + got, 1u, chunk.data() + static_cast<size_t>(got) * kSectorSize))
+                            ++got;
+                    }
+                    const size_t copyBytes = std::min<size_t>(static_cast<size_t>(got) * kSectorSize, bytesLeft);
+                    if (copyBytes != 0u)
+                    {
+                        const uint32_t at = dst + doneSectors * kSectorSize;
+                        const bool written = toIop ? m_host.writeIopMemory(at, chunk.data(), copyBytes)
+                                                   : m_host.writeGuest(at, chunk.data(), copyBytes);
+                        if (!written)
+                            break;
+                    }
                     bytesLeft -= static_cast<uint32_t>(copyBytes);
-                    doneSectors += batch;
+                    doneSectors += got;
+                    if (got < batch)
+                    {
+                        setLastError(kCdErrRead);
+                        break;
+                    }
                 }
                 return doneSectors;
+            }
+
+            void setLastError(uint32_t error)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_lastError = error;
             }
 
             void handleInit(const RpcRequest &request)
@@ -248,8 +272,11 @@ namespace ps2x::iop::detail
                     break;
                 }
                 case 0x04u: // sceCdGetError
-                    writeWord(request.receive, 0u, 0u);
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    writeWord(request.receive, 0u, m_lastError);
                     break;
+                }
                 case 0x05u: // sceCdTrayReq
                     writeWord(request.receive, 0u, 1u);
                     writeWord(request.receive, 4u, 0u);
@@ -291,6 +318,7 @@ namespace ps2x::iop::detail
                         (void)readGuestU32(request.send.address + 8u, dst);
                 }
 
+                setLastError(kCdErrNone);
                 switch (request.function)
                 {
                 case 0x01u: // sceCdRead (to EE)
@@ -435,16 +463,14 @@ namespace ps2x::iop::detail
                 const bool found = disc && disc->isOpen() && !path.empty() && disc->findFile(path, entry, layer);
                 if (found)
                 {
-                    (void)writeGuestU32(request.send.address + 0u, entry.lbn);
-                    (void)writeGuestU32(request.send.address + 4u, entry.size);
+                    // [Fixer] The whole sceCdlFILE, as cdvdman fills it: name and date too, not just lsn and size.
+                    const auto file = packCdlFile(entry);
+                    (void)m_host.writeGuest(request.send.address, file.data(), file.size());
                     if (request.send.size >= 0x128u)
                     {
                         uint32_t eeFileAddr = 0u;
                         if (readGuestU32(request.send.address + 0x124u, eeFileAddr) && eeFileAddr != 0u)
-                        {
-                            (void)writeGuestU32(eeFileAddr + 0u, entry.lbn);
-                            (void)writeGuestU32(eeFileAddr + 4u, entry.size);
-                        }
+                            (void)m_host.writeGuest(eeFileAddr, file.data(), file.size());
                     }
                     std::lock_guard<std::mutex> lock(m_mutex);
                     ++m_searchesCompleted;
@@ -458,6 +484,7 @@ namespace ps2x::iop::detail
             uint32_t m_streamPos = 0u;
             uint32_t m_streamBuffer = 0u;
             uint32_t m_streamBanks = 0u;
+            uint32_t m_lastError = kCdErrNone; // sceCdGetError: error of the last N-cmd
             uint64_t m_readsCompleted = 0u;
             uint64_t m_searchesCompleted = 0u;
             const std::array<uint32_t, 7> m_sids = {

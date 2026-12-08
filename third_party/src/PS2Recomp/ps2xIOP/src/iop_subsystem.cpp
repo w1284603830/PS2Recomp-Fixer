@@ -90,6 +90,17 @@ namespace ps2x::iop
         return t_onIopThread;
     }
 
+    IopThreadScopeForTests::IopThreadScopeForTests() noexcept
+        : m_previous(t_onIopThread)
+    {
+        t_onIopThread = true;
+    }
+
+    IopThreadScopeForTests::~IopThreadScopeForTests()
+    {
+        t_onIopThread = m_previous;
+    }
+
     class IopSubsystem::Impl
     {
     public:

@@ -104,13 +104,25 @@ def find_analyzer(explicit):
         if not path.is_file():
             raise PortError(f"--analyzer {explicit}: no such file")
         return path
-    for candidate in (ROOT / "build/ps2recomp/ps2xAnalyzer/Release/ps2_analyzer.exe",
+    for candidate in (ROOT / "build/clang/ps2recomp/ps2xAnalyzer/ps2_analyzer.exe",
+                      ROOT / "build/ps2recomp/ps2xAnalyzer/Release/ps2_analyzer.exe",
                       ROOT / "build/ps2recomp/ps2xAnalyzer/ps2_analyzer",
                       ROOT / "build/ps2recomp/ps2xAnalyzer/Release/ps2_analyzer"):
         if candidate.is_file():
             return candidate
     found = shutil.which("ps2_analyzer")
     return Path(found) if found else None
+
+
+def build_outputs(repo):
+    """ps2_recomp, ps2_analyzer and the runner folder that build_all.ps1 produces: the clang-cl tree (the default)
+    unless only a -Toolchain msvc tree exists (Visual Studio generator, Release subfolders)."""
+    clang = repo / "build/clang/ps2recomp"
+    msvc = repo / "build/ps2recomp"
+    if msvc.is_dir() and not clang.is_dir():
+        return (msvc / "ps2xRecomp/Release/ps2_recomp.exe", msvc / "ps2xAnalyzer/Release/ps2_analyzer.exe",
+                msvc / "ps2xRuntime/Release")
+    return clang / "ps2xRecomp/ps2_recomp.exe", clang / "ps2xAnalyzer/ps2_analyzer.exe", clang / "ps2xRuntime"
 
 
 def toml_string(value):
@@ -146,9 +158,7 @@ NATIVE_NOTE = """
 def write_steps(out, info, analyzer_used):
     repo = ROOT
     runtime = repo / "third_party/src/PS2Recomp/ps2xRuntime"
-    exe_dir = repo / "build/ps2recomp/ps2xRuntime/Release"
-    recomp = repo / "build/ps2recomp/ps2xRecomp/Release/ps2_recomp.exe"
-    analyzer = repo / "build/ps2recomp/ps2xAnalyzer/Release/ps2_analyzer.exe"
+    recomp, analyzer, exe_dir = build_outputs(repo)
     lines = [
         f"# Port of {info['title']} ({info['serial']})",
         "",
@@ -158,8 +168,10 @@ def write_steps(out, info, analyzer_used):
         "## Steps",
         "",
         "1. Build the tools once (PowerShell, in the repository): `powershell -NoProfile -ExecutionPolicy Bypass -File "
-        f"\"{repo / 'build_all.ps1'}\"` (`fetch_deps.ps1` first in a fresh clone). Add `-CheatMenu` / `-Trainer` only "
-        "if this port wants the optional F2 cheat menu / F3 trainer (both off by default).",
+        f"\"{repo / 'build_all.ps1'}\"` (in a fresh clone first `fetch_deps.ps1` and `python tools/fetch_llvm.py`, "
+        "the LLVM of the default clang-cl build; `-Toolchain msvc` builds with Visual Studio instead). Add "
+        "`-CheatMenu` / `-Trainer` only if this port wants the optional F2 cheat menu / F3 trainer (both off by "
+        "default).",
     ]
     if not analyzer_used:
         lines.append(f"2. Generate the full configuration: `\"{analyzer}\" \"{out / 'game' / info['elf']}\" "
@@ -173,6 +185,8 @@ def write_steps(out, info, analyzer_used):
         f"5. Copy `{repo / 'examples/generic_runner/main.cpp'}` to `{runtime / 'src/runner/main.cpp'}` (once).",
         "6. Build again (step 1) and copy `game.ini` from this folder next to "
         f"`{exe_dir / 'ps2EntryRunner.exe'}`, then run it.",
+        "7. Before a release: build with a profile trained on this game (instrumented build, scripted training runs, "
+        f"optimised build, A/B): `{repo / 'docs/PGO.md'}`.",
         "",
         "## When something goes wrong",
         "",

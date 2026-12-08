@@ -272,6 +272,23 @@ namespace ps2_stubs
         seedDefaultSifRegsLocked();
     }
 
+    void resetSifCmdStateForExec()
+    {
+        // [Fixer] LoadExecPS2 / ExecPS2: the old program's command handlers and buffers lived in RAM the new program
+        // replaces, and every guest invocation that held a packet slot was dropped with the old threads. SIF registers
+        // stay: they describe the IOP, which an EE exec does not reboot.
+        {
+            std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
+            g_sifCmdHandlers.clear();
+            g_sifCmdBuffer = 0u;
+            g_sifSysCmdBuffer = 0u;
+            g_sifCmdInitialized = false;
+        }
+        std::lock_guard<std::mutex> lock(g_sifCmdPacketMutex);
+        g_sifCmdPacketSlotsInUse.reset();
+        g_sifCmdPacketsExhaustedReported = false;
+    }
+
     bool dispatchSifCommand(uint8_t *rdram,
                             PS2Runtime *runtime,
                             uint32_t commandId,

@@ -9,6 +9,13 @@ diagnostic prefixes, diffing against ``.expected`` files, classifying results
 into PASS / DIFF / HANG / FAIL, and writing per-test JSON/diff files plus a
 Markdown ``summary.md`` report.
 
+PS2Recomp is a static recompiler: a runner only executes the code it was built
+from, so each test ELF has to be recompiled and built before it can run. Pass
+``--prepare-cmd`` with a command that does that for one test (it runs before
+the test's runner command, with the same placeholders); a test whose prepare
+step fails is reported as FAIL. Without it every test runs the same runner
+binary, which only makes sense when the runner command itself recompiles.
+
 No network traffic occurs unless ``--fetch`` is explicitly passed.
 Python 3 standard library only.
 """
@@ -334,6 +341,31 @@ def classify_run(
     return result
 
 
+def _substitutions(spec: TestSpec, out_dir: Path) -> Dict[str, str]:
+    return {
+        "elf": str(spec.elf_path),
+        "expected": str(spec.expected_path),
+        "name": spec.name,
+        "path": spec.rel_path,
+        "out_dir": str(out_dir),
+    }
+
+
+def _template_command(template: str, subs: Dict[str, str]) -> List[str]:
+    # Windows: non-POSIX splitting keeps backslashes in paths but also keeps the quotes around a token, which
+    # would make a quoted executable path unstartable; drop one surrounding pair.
+    tokens = shlex.split(template, posix=(os.name != "nt"))
+    if os.name == "nt":
+        tokens = [tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] == '"' else tok for tok in tokens]
+    return [tok.format(**subs) for tok in tokens]
+
+
+def build_prepare_command(spec: TestSpec, out_dir: Path, prepare_cmd: Optional[str]) -> Optional[List[str]]:
+    if not prepare_cmd:
+        return None
+    return _template_command(prepare_cmd, _substitutions(spec, out_dir))
+
+
 def build_runner_command(
     spec: TestSpec,
     out_dir: Path,
@@ -341,21 +373,60 @@ def build_runner_command(
     runner_args: Sequence[str],
     runner_cmd: Optional[str],
 ) -> List[str]:
-    subs = {
-        "elf": str(spec.elf_path),
-        "expected": str(spec.expected_path),
-        "name": spec.name,
-        "path": spec.rel_path,
-        "out_dir": str(out_dir),
-    }
+    subs = _substitutions(spec, out_dir)
     if runner:
         if runner_args:
             return [runner] + [arg.format(**subs) for arg in runner_args]
         return [runner, "--elf", str(spec.elf_path)]
     if runner_cmd:
-        tokens = shlex.split(runner_cmd, posix=(os.name != "nt"))
-        return [tok.format(**subs) for tok in tokens]
+        return _template_command(runner_cmd, subs)
     raise ValueError("either --runner or --runner-cmd is required to execute tests")
+
+
+def _run_logged(cmd: Sequence[str], log_path: Path, timeout: float) -> Tuple[Optional[int], bool]:
+    """Run cmd with stdout+stderr in log_path; returns (exit code, timed out)."""
+    timed_out = False
+    with log_path.open("wb") as log_file:
+        try:
+            proc = subprocess.Popen(list(cmd), stdout=log_file, stderr=subprocess.STDOUT)
+        except OSError as exc:
+            log_file.write(f"cannot start {cmd[0] if cmd else '<empty>'}: {exc}\n".encode("utf-8", "replace"))
+            return 127, False
+        try:
+            exit_code: Optional[int] = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.terminate()
+            try:
+                exit_code = proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                exit_code = proc.wait()
+    return exit_code, timed_out
+
+
+def _write_prepare_failure(
+    spec: TestSpec, out_dir: Path, exit_code: Optional[int], timed_out: bool, elapsed_seconds: float, commit: str
+) -> Dict[str, object]:
+    for stale in ("run.log", "test.out", "test.diff"):
+        if (out_dir / stale).is_file():
+            (out_dir / stale).unlink()
+    note = "prepare command timed out" if timed_out else f"prepare command exited with code {exit_code}"
+    result: Dict[str, object] = {
+        "name": spec.name,
+        "path": spec.rel_path,
+        "commit": commit,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "seconds": round(elapsed_seconds, 3),
+        "expected_lines": 0,
+        "got_lines": 0,
+        "dropped_runtime_lines": 0,
+        "status": "FAIL",
+        "note": note + " (see prepare.log)",
+    }
+    (out_dir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return result
 
 
 def execute_one_test(
@@ -366,27 +437,22 @@ def execute_one_test(
     runner_cmd: Optional[str],
     timeout: float,
     commit: str,
+    prepare_cmd: Optional[str] = None,
+    prepare_timeout: float = 1800.0,
 ) -> Dict[str, object]:
     out_dir = out_root / spec.name
     out_dir.mkdir(parents=True, exist_ok=True)
-    log_path = out_dir / "run.log"
-    cmd = build_runner_command(spec, out_dir, runner, runner_args, runner_cmd)
 
+    prepare = build_prepare_command(spec, out_dir, prepare_cmd)
+    if prepare is not None:
+        start = time.monotonic()
+        code, timed_out = _run_logged(prepare, out_dir / "prepare.log", prepare_timeout)
+        if timed_out or code != 0:
+            return _write_prepare_failure(spec, out_dir, code, timed_out, time.monotonic() - start, commit)
+
+    cmd = build_runner_command(spec, out_dir, runner, runner_args, runner_cmd)
     start = time.monotonic()
-    timed_out = False
-    exit_code: Optional[int] = None
-    with log_path.open("wb") as log_file:
-        proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
-        try:
-            exit_code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            proc.terminate()
-            try:
-                exit_code = proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                exit_code = proc.wait()
+    exit_code, timed_out = _run_logged(cmd, out_dir / "run.log", timeout)
     elapsed = time.monotonic() - start
     return classify_run(spec, out_dir, exit_code, timed_out, elapsed, commit)
 
@@ -473,6 +539,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--runner-cmd",
         help="Alternative full command template with placeholders ({elf}, {expected}, {name}, {path}, {out_dir}).",
     )
+    parser.add_argument(
+        "--prepare-cmd",
+        help="Command template run before each test to recompile and build a runner for {elf} (same placeholders; "
+        "output in <out>/<name>/prepare.log; a non-zero exit marks the test FAIL).",
+    )
+    parser.add_argument(
+        "--prepare-timeout",
+        type=float,
+        default=1800.0,
+        help="Per-test timeout for --prepare-cmd in seconds (default: 1800).",
+    )
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-test timeout in seconds (default: 120).")
     parser.add_argument("--jobs", "-j", type=int, default=1, help="Parallel worker count (default: 1).")
     parser.add_argument("--list", action="store_true", help="List discovered tests and exit.")
@@ -535,6 +612,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.fetch and not args.runner and not args.runner_cmd:
         return 0
 
+    if not args.prepare_cmd:
+        print(
+            "note: no --prepare-cmd, so every test runs the same runner binary. PS2Recomp only runs code it was "
+            "recompiled from: give a --prepare-cmd that recompiles and builds {elf}, or a runner command that does "
+            "(tools/README.md).",
+            file=sys.stderr,
+        )
     out_root.mkdir(parents=True, exist_ok=True)
     workers = max(1, args.jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -548,6 +632,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.runner_cmd,
                 args.timeout,
                 args.commit,
+                args.prepare_cmd,
+                args.prepare_timeout,
             )
             for spec in selected
         ]

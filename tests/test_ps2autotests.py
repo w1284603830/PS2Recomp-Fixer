@@ -193,6 +193,55 @@ class Ps2AutotestsHarnessTests(unittest.TestCase):
             )
             self.assertEqual(rc_nofail, 0)
 
+    def test_prepare_cmd_builds_each_test_before_running_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            out = Path(tmp) / "results"
+            _write_synthetic_test(corpus, "cpu/ee/built", "-- TEST BEGIN\nbuilt\n-- TEST END\n")
+            _write_synthetic_test(corpus, "cpu/ee/broken", "-- TEST BEGIN\nbuilt\n-- TEST END\n")
+
+            # "Recompiles" each ELF by writing a marker next to the per-test output; refuses the broken one.
+            prepare = Path(tmp) / "prepare.py"
+            prepare.write_text(
+                "import pathlib, sys\n"
+                "elf, out_dir, name = sys.argv[1:4]\n"
+                "assert pathlib.Path(elf).is_file()\n"
+                "if name.endswith('broken'):\n"
+                "    print('recompile failed')\n"
+                "    sys.exit(3)\n"
+                "pathlib.Path(out_dir, 'runner.txt').write_text('built\\n')\n",
+                encoding="utf-8",
+            )
+            runner = Path(tmp) / "runner.py"
+            runner.write_text(
+                "import pathlib, sys\n"
+                "print('-- TEST BEGIN')\n"
+                "print(pathlib.Path(sys.argv[1], 'runner.txt').read_text().strip())\n"
+                "print('-- TEST END')\n",
+                encoding="utf-8",
+            )
+
+            def quoted(path: Path) -> str:
+                return f'"{path}"'
+
+            rc = harness.main(
+                [
+                    "--dir", str(corpus),
+                    "--out", str(out),
+                    "--prepare-cmd", f"{quoted(Path(sys.executable))} {quoted(prepare)} {{elf}} {{out_dir}} {{name}}",
+                    "--runner-cmd", f"{quoted(Path(sys.executable))} {quoted(runner)} {{out_dir}}",
+                    "--timeout", "30",
+                ]
+            )
+            self.assertEqual(rc, 1)
+            built = json.loads((out / "cpu-ee-built" / "result.json").read_text(encoding="utf-8"))
+            broken = json.loads((out / "cpu-ee-broken" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(built["status"], "PASS")
+            self.assertEqual(broken["status"], "FAIL")
+            self.assertIn("prepare command exited with code 3", broken["note"])
+            self.assertIn("recompile failed", (out / "cpu-ee-broken" / "prepare.log").read_text(encoding="utf-8"))
+            self.assertFalse((out / "cpu-ee-broken" / "run.log").exists(), "runner must not start after a failed prepare")
+
 
 if __name__ == "__main__":
     unittest.main()

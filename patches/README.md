@@ -31,6 +31,9 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase3b_sio2_mc_2p_202612
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4a_sif_cdvd_vu_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4b_misses_execps2_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4c_iop_utf8_20261207.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_review_fixes_20261208.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_clang_pgo_20261208.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_p5_fixes_20261208.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -60,3 +63,35 @@ and `0x07` (`ExecPS2`) backed by `EeScheduler::resetForExec`, plus their runtime
 Patch 23 (Phase 4C, Y5) adds MSVC `/utf-8` (`PUBLIC`) to `ps2xIOP/CMakeLists.txt` so standalone `ps2xIOP` builds (and
 the Unicode memory-card filename test in `ps2_iop_sio2_mc_tests`) compile reliably on non-UTF-8 Windows locales and in
 the `windows-iop` CI job.
+
+Patch 24 (2026-12-08 review fixes) corrects Phases 4A and 4B. An IOP-to-EE RPC call posted from the IOP thread that
+times out is withdrawn and never runs later, and a server that leaves through an exception fails only its own call
+while the calls behind it are requeued. `EeScheduler::resetForExec` re-arms the threaded IOP's wake-up event.
+`LoadExecPS2` refuses an ELF that has no recompiled code (boot ELF CRC32, `trustExecElfCrc32` /
+`PS2_EXEC_TRUSTED_CRC32`, or an overlay image matching the staged load) before touching EE RAM, and `ExecPS2` refuses
+an entry without a function. Both forget the old program's SIF command handlers, packet slots and EE RPC registry.
+`CDVDFSV` reports read failures through `sceCdGetError` instead of returning zero-filled sectors. Korean serials map
+to ROMVER zone `H`. Two source files gain provenance comments. The patch adds tests for each change and the
+`IopThreadScopeForTests` test hook.
+
+Patch 25 (2026-12-08 clang-cl release route) adds `cmake/PS2XClangRelease.cmake`: the `-msse4.1` flag clang-cl needs
+for the SSE4.1 baseline, `PS2X_PGO=OFF|GENERATE|USE` with `PS2X_PGO_PROFILE` (instrumented build with the LLVM profile
+runtime, or an optimised build that keeps the two profile diagnostics on), and `PS2X_LTO=OFF|runtime|all` (ThinLTO with
+an lld-link cache). PGO and LTO need clang-cl and are refused for MSVC. `ReleaseMode.cmake` no longer turns on
+`/fp:fast` unless `PS2X_ENABLE_FAST_MATH` is set, passes `/Qspectre-` only to MSVC, and leaves link-time optimisation
+of clang-cl builds to `PS2X_LTO`. The runtime gains `ps2x::pgoFlush()` (`ps2_pgo.h`), called before every
+`std::_Exit` of `ps2EntryRunner` and the pad test exit so a training run writes its profile, and
+`PS2_EXIT_AFTER_SECONDS` / `PS2_EXIT_AFTER_FIELDS` (`ps2_exit_after.h`), which stop `PS2Runtime::run()` through the
+normal shutdown. Two `ps2x_tests` cases cover the limits and the flush. The Fixer checkout carries the build route
+(`build_all.ps1 -Toolchain clang -Pgo -Lto`), `tools/pgo/pgo_train.py`, `tools/fetch_llvm.py` and `docs/PGO.md`.
+
+Patch 26 (2026-12-08 remaining fixes) fills `sceCdlFILE` from the disc's directory record in all three disc searches
+(EE `sceCdSearchFile`, the IOP `cdvdman` import and `CDVDFSV`, which also writes the EE copy at request offset
+`0x124`): `packCdlFile` (`ps2_disc_image.h`) copies the identifier as stored, `;1` included, and the recording date as
+ps2sdk's `CD_cachefile` lays it out. `IopHost` gains `beginEeRpcCall` / `pollEeRpcCall` / `forgetEeRpcCall`, and an
+IOP thread's `sceSifCallRpc` to an EE server no longer blocks the IOP on a host that implements them
+(`PS2IopHostAdapter` with the threaded IOP): the caller sleeps in wait mode, the IOP scheduler polls the calls in flight
+and wakes the caller, and an IOP reset hands the tokens back. `EeScheduler::execGeneration()` (atomic) tags posted
+IOP-to-EE calls so a call posted before an exec fails at the drain instead of running in the new program. A comment in
+`execPs2Entry` states what `ExecPS2` cannot detect. The patch adds an IOP test for the non-blocking call, extends the
+posted-RPC, disc-search and `PS2_EXEC_TRUSTED_CRC32` tests, and changes no header that generated code includes.

@@ -5,12 +5,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "third_party/src/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs"
 
 
-@unittest.skipUnless(shutil.which("g++"), "headless font tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class FontProfileTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -20,9 +22,9 @@ class FontProfileTests(unittest.TestCase):
         for name in ("Font.cpp", "Font.h", "GuestAddress.h"):
             shutil.copyfile(LIB / name, directory / name)
         shutil.copyfile(ROOT / "tests/stubs/mpeg/Common.h", directory / "Common.h")
-        (directory / "ps2_stubs.h").write_text('#pragma once\n#include "Common.h"\n')
+        (directory / "ps2_stubs.h").write_text('#pragma once\n#include "Common.h"\n', encoding='utf-8')
         cls.exe = directory / "font_tests"
-        result = subprocess.run(["g++", "-std=c++20", "-O1", "-fsanitize=address,undefined", *(["-fno-pie", "-no-pie"] if sys.platform.startswith("linux") else []),
+        result = cxx.run(["g++", "-std=c++20", "-O1", "-fsanitize=address,undefined", *(["-fno-pie", "-no-pie"] if sys.platform.startswith("linux") else []),
                                  "-fno-sanitize-recover=all", "-I", str(directory),
                                  str(ROOT / "tests/font_profile_tests.cpp"), "-o", str(cls.exe)],
                                 capture_output=True, text=True)

@@ -16,6 +16,7 @@
 #include "ps2_host_os.h"
 #include "ps2_iop_lead.h"
 #include "ps2_host_report.h"
+#include "ps2_exit_after.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/Font.h"
 #include "Kernel/Stubs/GS.h"
@@ -33,6 +34,7 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -54,6 +56,12 @@ static_assert(ps2_overlays::kGuestRamSize == PS2_RAM_SIZE, "overlay bounds must 
 namespace ps2_stubs
 {
     void resetSifState();
+    void resetSifCmdStateForExec();
+}
+
+namespace ps2_syscalls
+{
+    void resetEeRpcStateForExec();
 }
 
 #include "ps2_input_readers.h"
@@ -139,14 +147,9 @@ namespace
 
     thread_local DispatchHistory g_dispatchHistory;
 
-    bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
+    // Running CRC-32 (IEEE, reflected); start from 0xFFFFFFFF and invert the result.
+    uint32_t crc32Update(uint32_t crc, const uint8_t *data, size_t size)
     {
-        std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
-        {
-            return false;
-        }
-
         static const std::array<uint32_t, 256> table = []
         {
             std::array<uint32_t, 256> values{};
@@ -161,6 +164,20 @@ namespace
             }
             return values;
         }();
+        for (size_t i = 0; i < size; ++i)
+        {
+            crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8u);
+        }
+        return crc;
+    }
+
+    bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
+    {
+        std::ifstream file(path, std::ios::binary);
+        if (!file.is_open())
+        {
+            return false;
+        }
 
         uint32_t crc = 0xFFFFFFFFu;
         std::array<uint8_t, 16 * 1024> buffer{};
@@ -168,10 +185,7 @@ namespace
         {
             file.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
             const std::streamsize count = file.gcount();
-            for (std::streamsize i = 0; i < count; ++i)
-            {
-                crc = table[(crc ^ buffer[static_cast<size_t>(i)]) & 0xFFu] ^ (crc >> 8u);
-            }
+            crc = crc32Update(crc, buffer.data(), static_cast<size_t>(count));
         }
         if (file.bad())
         {
@@ -1287,6 +1301,11 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     {
         std::cerr << "[ps2xIOP] failed to compute ELF CRC32 for '" << elfPath << "'" << std::endl;
     }
+    {
+        std::lock_guard<std::mutex> lock(m_execTrustMutex);
+        m_bootElfCrc32 = elfCrc32;
+        m_bootElfCrc32Valid = elfCrc32Valid;
+    }
     ps2x::iop::GameIdentity identity;
     identity.elfName = module.name;
     identity.entryPoint = m_cpuContext.pc;
@@ -1499,6 +1518,18 @@ namespace
         }
         return &g_kernelAreaFunctions[address >> 2];
     }
+
+    // The main function table (and the kernel-area trampolines), without the overlay registry.
+    bool staticFunctionAt(uint32_t address)
+    {
+        uint32_t slot = 0u;
+        if (generatedFunctionTableSlot(address, slot))
+        {
+            return g_ps2RecompiledFunctionTable[slot] != nullptr;
+        }
+        const PS2Runtime::RecompiledFunction *native = kernelAreaFunctionSlot(address);
+        return native != nullptr && *native != nullptr;
+    }
 }
 
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
@@ -1536,14 +1567,7 @@ bool PS2Runtime::hasFunction(uint32_t address) const
         if (overlay.resolution != ps2_overlays::Resolution::NotCovered)
             return overlay.resolution == ps2_overlays::Resolution::Found;
     }
-
-    uint32_t slot = 0u;
-    if (generatedFunctionTableSlot(address, slot))
-    {
-        return g_ps2RecompiledFunctionTable[slot] != nullptr;
-    }
-    const RecompiledFunction *native = kernelAreaFunctionSlot(address);
-    return native != nullptr && *native != nullptr;
+    return staticFunctionAt(address);
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
@@ -1767,6 +1791,44 @@ void PS2Runtime::flushMissesFile()
     m_missesHeaderWritten = true;
 }
 
+void PS2Runtime::trustExecElfCrc32(uint32_t crc32)
+{
+    std::lock_guard<std::mutex> lock(m_execTrustMutex);
+    if (std::find(m_execTrustedCrc32.begin(), m_execTrustedCrc32.end(), crc32) == m_execTrustedCrc32.end())
+        m_execTrustedCrc32.push_back(crc32);
+}
+
+bool PS2Runtime::execElfTrusted(uint32_t crc32) const
+{
+    {
+        std::lock_guard<std::mutex> lock(m_execTrustMutex);
+        if (m_bootElfCrc32Valid && m_bootElfCrc32 == crc32)
+            return true;
+        if (std::find(m_execTrustedCrc32.begin(), m_execTrustedCrc32.end(), crc32) != m_execTrustedCrc32.end())
+            return true;
+    }
+    // PS2_EXEC_TRUSTED_CRC32=<hex>[,<hex>...] (with or without 0x), read on every exec: execs are rare.
+    const char *env = std::getenv("PS2_EXEC_TRUSTED_CRC32");
+    if (!env)
+        return false;
+    std::string_view list(env);
+    while (!list.empty())
+    {
+        const size_t comma = list.find(',');
+        std::string item(list.substr(0, comma));
+        list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1u);
+        item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) { return std::isspace(c) != 0; }),
+                   item.end());
+        if (item.empty())
+            continue;
+        char *end = nullptr;
+        const unsigned long value = std::strtoul(item.c_str(), &end, 16);
+        if (end && *end == '\0' && static_cast<uint32_t>(value) == crc32)
+            return true;
+    }
+    return false;
+}
+
 bool PS2Runtime::execPs2Elf(uint8_t *rdram,
                             R5900Context *ctx,
                             std::string_view filename,
@@ -1911,8 +1973,39 @@ bool PS2Runtime::execPs2Elf(uint8_t *rdram,
         return false;
     }
 
-    // Clear user EE RAM [0x00080000, PS2_RAM_SIZE) while keeping kernel space < 0x00080000 intact.
     constexpr uint32_t kExecUserRamBase = 0x00080000u;
+
+    // [Fixer] Only code recompiled ahead of time can run. Stage the EE RAM this load would produce and ask what
+    // hasFunction() will answer at the entry afterwards: a registered overlay image that matches the staged bytes,
+    // or, for the boot ELF itself or a port-declared ELF (same file CRC32), the main function table. Anything else
+    // would run the boot ELF's functions over another program's memory, so refuse while EE RAM is still intact.
+    const uint32_t elfCrc32 = ~crc32Update(0xFFFFFFFFu, elfBytes.data(), elfBytes.size());
+    {
+        std::vector<uint8_t> staged(PS2_RAM_SIZE, 0u);
+        std::memcpy(staged.data(), rdram, kExecUserRamBase);
+        for (const ValidSegment &seg : segments)
+        {
+            if (!seg.scratch && seg.ph.filesz != 0u)
+                std::memcpy(staged.data() + seg.physAddr, elfBytes.data() + seg.ph.offset, seg.ph.filesz);
+        }
+        ps2_overlays::Lookup overlay{};
+        if (ps2_overlays::mayCover(header.entry))
+            overlay = ps2_overlays::resolve(staged.data(), header.entry);
+        const bool covered = overlay.resolution == ps2_overlays::Resolution::Found ||
+                             (overlay.resolution == ps2_overlays::Resolution::NotCovered &&
+                              execElfTrusted(elfCrc32) && staticFunctionAt(header.entry));
+        if (!covered)
+        {
+            std::cerr << "[exec] LoadExecPS2 refused " << filename << " (CRC32 0x" << std::hex << elfCrc32
+                      << ", entry 0x" << header.entry << std::dec
+                      << "): no recompiled code for this ELF. Recompile it as an [overlay] image and register it,"
+                      << " or, if the port's function table already holds it, declare its CRC32 with"
+                      << " PS2Runtime::trustExecElfCrc32 or PS2_EXEC_TRUSTED_CRC32" << std::endl;
+            return false;
+        }
+    }
+
+    // Clear user EE RAM [0x00080000, PS2_RAM_SIZE) while keeping kernel space < 0x00080000 intact.
     std::memset(rdram + kExecUserRamBase, 0, PS2_RAM_SIZE - kExecUserRamBase);
 
     uint32_t maxLoadedRdramEnd = kGuestHeapDefaultBase;
@@ -1977,6 +2070,18 @@ bool PS2Runtime::execPs2Entry(uint8_t *rdram,
     {
         return false;
     }
+    // [Fixer] This only checks that some function answers at the entry, not whose code it is: a program the game's
+    // loader put over the boot ELF's range, with no overlay image registered for it, passes with the boot ELF's own
+    // function there and then runs the wrong code (docs/GAME_PORTING.md section 6 in PS2Recomp-Fixer).
+    if (!hasFunction(entry))
+    {
+        // [Fixer] ExecPS2 into code that was never recompiled would only reach the missing-function path after the
+        // old program's threads and state are gone; refuse while the caller can still handle the error.
+        std::cerr << "[exec] ExecPS2 refused entry 0x" << std::hex << entry << std::dec
+                  << ": no recompiled function there (add it as an entry point or register its overlay image)"
+                  << std::endl;
+        return false;
+    }
 
     // Kernel-reserved argument area (8 KiB) above native trampolines (0x1000) and well below SIF slots (0x78000).
     constexpr uint32_t kExecArgvBase = 0x00002000u;
@@ -2006,6 +2111,9 @@ bool PS2Runtime::execPs2Entry(uint8_t *rdram,
         m_eeExitHandlers.clear();
         m_eeSyscallOverrides.clear();
     }
+    // The old program's SIF command handlers, packet slots and RPC servers/clients lived in its RAM and threads.
+    ps2_stubs::resetSifCmdStateForExec();
+    ps2_syscalls::resetEeRpcStateForExec();
 
     R5900Context nextCtx{};
     nextCtx.pc = entry;
@@ -3492,6 +3600,13 @@ void PS2Runtime::run()
 
     std::atomic<bool> gameThreadFinished{false};
 
+    // [Fixer] PS2_EXIT_AFTER_SECONDS / PS2_EXIT_AFTER_FIELDS (ps2_exit_after.h): automated runs stop themselves cleanly.
+    const ps2x::ExitAfter exitAfter = ps2x::ExitAfter::fromEnvironment();
+    const auto runStartedAt = std::chrono::steady_clock::now();
+    if (exitAfter.enabled())
+        std::fprintf(stderr, "[run] exit-after: armed (seconds %.1f, fields %llu; 0 = off)\n", exitAfter.seconds,
+                     static_cast<unsigned long long>(exitAfter.fields));
+
     // [DoD] PCSX2's GS presents into a child window over this one (dod_pcsx2_gs.h); the host loop then only pumps
     // the window and input. Attached before the game thread sends its first GIF data.
     // [Fixer] No EcoQoS for the port, a minidump on crashes (ps2_host_os.h); before any worker thread exists.
@@ -3736,6 +3851,20 @@ void PS2Runtime::run()
         dodperf::end(dodperf::HostFrame, hostFrameStart);
         g_dodHostFrames.fetch_add(1u, std::memory_order_relaxed);
         dodperf::report();
+
+        if (exitAfter.enabled())
+        {
+            const double hostSeconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - runStartedAt).count();
+            const std::string reached = exitAfter.reached(hostSeconds, g_dodField.load(std::memory_order_relaxed));
+            if (!reached.empty())
+            {
+                std::fprintf(stderr, "[run] exit-after: %s reached, stopping cleanly\n", reached.c_str());
+                std::fflush(stderr);
+                requestStop();
+                break;
+            }
+        }
 
         if (WindowShouldClose())
         {

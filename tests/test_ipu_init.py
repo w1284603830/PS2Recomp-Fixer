@@ -4,13 +4,16 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 STUBS = ROOT / "tests/stubs/ipu"
 LIB = ROOT / "third_party/src/PS2Recomp/ps2xRuntime/src/lib"
 
 
-@unittest.skipUnless(shutil.which("g++"), "headless C++ tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class IpuInitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -31,8 +34,9 @@ class IpuInitTests(unittest.TestCase):
         common = ["g++", "-std=c++20", "-Wall", "-Wextra", "-fsanitize=undefined",
                   "-fno-sanitize-recover=all", "-I", str(STUBS), "-I", str(ipu), "-I", str(LIB.parents[1] / "include")]
         for files, output in (([ROOT / "tests/ipu_init_tests.cpp"], cls.exe),
-                              ([runner / "main.cpp", ipu / "IPU.cpp", ROOT / "tests/generic_runner_stubs.cpp"], cls.runner)):
-            result = subprocess.run([*common, *map(str, files), "-o", str(output)], capture_output=True, text=True)
+                              ([runner / "main.cpp", ipu / "IPU.cpp", LIB / "ps2_pgo.cpp",  # the runner flushes PGO profiles before exiting
+                               ROOT / "tests/generic_runner_stubs.cpp"], cls.runner)):
+            result = cxx.run([*common, *map(str, files), "-o", str(output)], capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError(result.stderr)
 

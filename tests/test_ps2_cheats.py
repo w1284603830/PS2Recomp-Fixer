@@ -1,22 +1,24 @@
-"""Headless production-parser tests: python -m unittest discover -s tests -v (requires g++)."""
+"""Headless production-parser tests: python -m unittest discover -s tests -v (g++, or clang-cl on Windows: tests/cxx.py)."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cxx  # noqa: E402  g++ on Linux, clang-cl on Windows
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(shutil.which("g++"), "headless C++ tests require g++")
+@unittest.skipUnless(cxx.available(), cxx.REASON)
 class CheatsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
         cls.exe = Path(cls.temp.name) / "cheats_tests"
-        result = subprocess.run([
+        result = cxx.run([
             "g++", "-std=c++17", "-Wall", "-Wextra", "-fsanitize=undefined",
             "-fno-sanitize-recover=all", "-I", str(ROOT / "tests/stubs"),
             "-I", str(ROOT / "third_party/src/PS2Recomp/ps2xRuntime/include"),

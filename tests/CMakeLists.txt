@@ -143,3 +143,25 @@ endforeach()
 add_test(NAME sio2-pad-2p COMMAND "${Python3_EXECUTABLE}" "-c"
     "import subprocess, sys; subprocess.run([sys.argv[1], 'pad-2p'], check=True); subprocess.run([sys.argv[2], 'ports'], check=True)"
     "$<TARGET_FILE:sio2_mc_tests>" "$<TARGET_FILE:sio2_host_pad_tests>")
+
+# The headless C++ suites (tests/test_*.py) compile their fixtures with clang-cl and AddressSanitizer / UBSan through
+# tests/cxx.py, as the Linux job does with g++. They are registered when clang-cl is found (PS2X_LLVM_DIR, then
+# third_party/_llvm from tools/fetch_llvm.py, then PATH and C:/Program Files/LLVM); PS2X_REQUIRE_TEST_CXX makes a suite
+# fail instead of skip if the compiler goes missing.
+if(WIN32)
+    find_program(PS2X_TEST_CLANG_CL clang-cl
+        HINTS "$ENV{PS2X_LLVM_DIR}/bin" "${ROOT}/third_party/_llvm/llvm-23.1.5/bin" "C:/Program Files/LLVM/bin")
+    if(PS2X_TEST_CLANG_CL)
+        get_filename_component(PS2X_TEST_LLVM_BIN "${PS2X_TEST_CLANG_CL}" DIRECTORY)
+        get_filename_component(PS2X_TEST_LLVM_ROOT "${PS2X_TEST_LLVM_BIN}" DIRECTORY)
+        foreach(suite audio build_test_gate dod_reference font_profile host_timing ipu_init mpeg_profile neutral_base
+                overlay_registry particle_edges ps2_cheats ps2_trainer storage_boundaries vfs_encoding)
+            add_test(NAME "sanitizers-${suite}" COMMAND "${Python3_EXECUTABLE}" -m unittest -v "test_${suite}"
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+            set_tests_properties("sanitizers-${suite}" PROPERTIES TIMEOUT 900
+                ENVIRONMENT "PS2X_LLVM_DIR=${PS2X_TEST_LLVM_ROOT};PS2X_TEST_CXX=clang-cl;PS2X_REQUIRE_TEST_CXX=1")
+        endforeach()
+    else()
+        message(STATUS "clang-cl not found: the sanitizer suites (tests/test_*.py) are not registered with CTest")
+    endif()
+endif()

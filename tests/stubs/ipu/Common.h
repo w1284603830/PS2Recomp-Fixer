@@ -80,6 +80,7 @@ public:
     }
     static IoPaths getIoPaths() { return {}; }
     static void setIoPaths(const IoPaths &) {}
+    void setMissesFile(const std::filesystem::path &) {}
     bool initialize(const char *) { std::fprintf(stderr, "[test-runtime] initialize\n"); return true; }
     bool loadELF(const std::string &) { ps2_stubs::resetIpuInitConfig(); return true; }
     void run() { std::fprintf(stderr, "[test-runtime] ipu=%d\n", ps2_stubs::hasValidIpuInitConfig()); }

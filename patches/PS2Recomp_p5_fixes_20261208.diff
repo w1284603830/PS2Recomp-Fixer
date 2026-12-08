@@ -1,0 +1,939 @@
+diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+index e50e46a..3d64034 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h
+@@ -10,0 +11 @@
++#include <vector>
+@@ -171,0 +173,33 @@ namespace ps2x::iop
++        // [Fixer] The same call without waiting, for hosts whose EE runs on another thread. beginEeRpcCall queues it
++        // and returns a token, or 0 when the host only has callEeRpcServer (the IOP then uses that). The IOP polls the
++        // token between its threads: Pending, or Done with ok and the reply (the host then forgets the token). The
++        // calling IOP thread sleeps meanwhile, so the IOP keeps running and the EE server may use it.
++        enum class EeRpcPoll : uint8_t
++        {
++            Unknown,
++            Pending,
++            Done,
++        };
++        virtual uint64_t beginEeRpcCall(uint32_t serverAddr,
++                                        uint32_t rpcNum,
++                                        const void *sendData,
++                                        size_t sendSize,
++                                        size_t recvSize)
++        {
++            (void)serverAddr;
++            (void)rpcNum;
++            (void)sendData;
++            (void)sendSize;
++            (void)recvSize;
++            return 0u;
++        }
++        virtual EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply)
++        {
++            (void)token;
++            ok = false;
++            reply.clear();
++            return EeRpcPoll::Unknown;
++        }
++        // The IOP no longer wants the reply (IOP reset): a call not yet started never runs.
++        virtual void forgetEeRpcCall(uint64_t token) { (void)token; }
++
+diff --git a/ps2xIOP/include/ps2x/iop/ps2_disc_image.h b/ps2xIOP/include/ps2x/iop/ps2_disc_image.h
+index 83a4eef..d445a46 100644
+--- a/ps2xIOP/include/ps2x/iop/ps2_disc_image.h
++++ b/ps2xIOP/include/ps2x/iop/ps2_disc_image.h
+@@ -2,0 +3 @@
++#include <array>
+@@ -20,0 +22,4 @@ namespace ps2x::iop
++        // [Fixer] From the disc's directory record, for sceCdlFILE: the identifier as stored (version suffix kept)
++        // and the recording date (ECMA-119 9.1.5: years since 1900, month, day, hour, minute, second, GMT offset).
++        std::string identifier;
++        std::array<uint8_t, 7> recorded{};
+@@ -22,0 +28,6 @@ namespace ps2x::iop
++    // [Fixer] The sceCdlFILE that cdvdman's search fills for a disc file (ps2sdk iop/cdvd/cdvdman CD_cachefile):
++    // u32 lsn, u32 size, char name[16] (the record's identifier, not case-folded, ";1" kept), u8 date[8] =
++    // {flags, second, minute, hour, day, month, year low, year high} with the full year (1900 + the record's year).
++    // date[0] is 2 for a directory and 0 for a file, as libcdvd-common.h documents ("iso file flags").
++    std::array<uint8_t, 32> packCdlFile(const DiscFileEntry &entry);
++
+diff --git a/ps2xIOP/src/disc/ps2_disc_image.cpp b/ps2xIOP/src/disc/ps2_disc_image.cpp
+index 2e280bb..fdf5ac5 100644
+--- a/ps2xIOP/src/disc/ps2_disc_image.cpp
++++ b/ps2xIOP/src/disc/ps2_disc_image.cpp
+@@ -261,0 +262,22 @@ namespace
++std::array<uint8_t, 32> packCdlFile(const DiscFileEntry &entry)
++{
++    std::array<uint8_t, 32> out{};
++    for (unsigned i = 0; i < 4; ++i)
++    {
++        out[i] = static_cast<uint8_t>(entry.lbn >> (i * 8));
++        out[4 + i] = static_cast<uint8_t>(entry.size >> (i * 8));
++    }
++    std::memcpy(out.data() + 8, entry.identifier.data(), std::min<size_t>(16, entry.identifier.size()));
++    const auto &r = entry.recorded;
++    const unsigned year = 1900u + r[0];
++    out[24] = entry.isDirectory ? 2u : 0u;
++    out[25] = r[5]; // second
++    out[26] = r[4]; // minute
++    out[27] = r[3]; // hour
++    out[28] = r[2]; // day
++    out[29] = r[1]; // month
++    out[30] = static_cast<uint8_t>(year);
++    out[31] = static_cast<uint8_t>(year >> 8);
++    return out;
++}
++
+@@ -465 +487,3 @@ struct Ps2DiscImage::Impl
+-                files.try_emplace(key, DiscFileEntry{static_cast<uint32_t>(absolute), bytes, dirFlag});
++                DiscFileEntry entry{static_cast<uint32_t>(absolute), bytes, dirFlag, std::string(name), {}};
++                std::copy_n(record + 18, entry.recorded.size(), entry.recorded.begin());
++                files.try_emplace(key, std::move(entry));
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index 424c884..1438db7 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -796,2 +795,0 @@ namespace ps2x::iop::detail
+-            DiscFileEntry entry;
+-            std::string leaf;
+@@ -799,0 +798,2 @@ namespace ps2x::iop::detail
++                // [Fixer] A disc image: the record's own identifier and date (packCdlFile, as cdvdman fills them).
++                DiscFileEntry entry;
+@@ -801,11 +801,2 @@ namespace ps2x::iop::detail
+-                std::string_view name(guestPath);
+-                name = name.substr(0, name.find_last_not_of(" \t\r\n") + 1);
+-                name.remove_prefix(name.find_last_of("/\\:") + 1);
+-                leaf = normalizedIsoComponent(name);
+-            }
+-            else
+-            {
+-                IsoNode *node = findVirtualIsoNode(guestPath);
+-                if (!node) return false;
+-                entry = {node->lsn, node->size, node->directory};
+-                leaf = normalizedIsoComponent(node->identifier);
++                const auto result = packCdlFile(entry);
++                return memory.writeRam(resultAddress, result.data(), result.size());
+@@ -812,0 +804,4 @@ namespace ps2x::iop::detail
++            IsoNode *node = findVirtualIsoNode(guestPath);
++            if (!node) return false;
++            const DiscFileEntry entry{node->lsn, node->size, node->directory};
++            const std::string leaf = normalizedIsoComponent(node->identifier);
+@@ -814 +809 @@ namespace ps2x::iop::detail
+-            // sceCdlFILE: lsn, size, name[16], date/flags[8].
++            // sceCdlFILE: lsn, size, name[16], date/flags[8]. A host folder has no directory records, so no date.
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 33705eb..0fcae50 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -854,0 +855,17 @@ namespace ps2x::iop::detail
++        // [Fixer] sceSifCallRpc calls to EE servers that the host runs on its EE thread (IopHost::beginEeRpcCall):
++        // write the replies that arrived, wake the callers and queue their end functions. True when one finished.
++        bool servicePendingEeRpcCalls()
++        {
++            if (!rpc.hasEeCallsInFlight())
++                return false;
++            std::vector<IopRpcBridge::CompletionCallback> ended;
++            if (!rpc.pollEeCalls(ended))
++                return false;
++            for (const IopRpcBridge::CompletionCallback &callback : ended)
++            {
++                pendingGuestCallbacks.emplace(totalCycles,
++                    ScheduledGuestCallback{callback.function, callback.gp, callback.argument});
++            }
++            return true;
++        }
++
+@@ -948,0 +966,4 @@ namespace ps2x::iop::detail
++            // [Fixer] An EE reply ends an idle stretch: the replies arrive from another thread, so the idle
++            // estimate below cannot know when.
++            if (servicePendingEeRpcCalls())
++                idleUntil = 0;
+@@ -976,0 +998 @@ namespace ps2x::iop::detail
++                        servicePendingEeRpcCalls();
+@@ -1102,0 +1125 @@ namespace ps2x::iop::detail
++                    servicePendingEeRpcCalls();
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index 84160af..22ef466 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -37,0 +38,3 @@ namespace ps2x::iop::detail
++        for (const EeCallInFlight &call : m_eeCalls)
++            m_host.forgetEeRpcCall(call.token);
++        m_eeCalls.clear();
+@@ -266,2 +269,11 @@ namespace ps2x::iop::detail
+-            std::vector<uint8_t> recvBytes;
+-            if (recvSize != 0u)
++            if (recvSize != 0u && (recvAddr == 0u || !m_memory.ownsRamRange(recvAddr, recvSize)))
++            {
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
++            const bool wait = (mode & 1u) == 0u;
++            const int caller = m_kernel.currentThreadId();
++            // [Fixer] A host whose EE runs on another thread takes the call without blocking the IOP: the caller
++            // sleeps (wait mode) while the other IOP threads keep running, and pollEeCalls finishes it. A wait-mode
++            // call from outside any IOP thread (a module entry routine) has nothing to put to sleep: it blocks below.
++            if (!wait || caller != 0)
+@@ -269 +281,6 @@ namespace ps2x::iop::detail
+-                if (recvAddr == 0u || !m_memory.ownsRamRange(recvAddr, recvSize))
++                const uint64_t token = m_host.beginEeRpcCall(server,
++                                                             rpcNum,
++                                                             sendBytes.empty() ? nullptr : sendBytes.data(),
++                                                             sendBytes.size(),
++                                                             recvSize);
++                if (token != 0u)
+@@ -271 +288,11 @@ namespace ps2x::iop::detail
+-                    setV0(static_cast<uint32_t>(-1));
++                    EeCallInFlight call;
++                    call.token = token;
++                    call.threadId = wait ? caller : 0;
++                    call.recvAddr = recvAddr;
++                    call.recvSize = recvSize;
++                    if (endFunc != 0u)
++                        call.end = CompletionCallback{endFunc, cpu.gpr[28], endParam};
++                    m_eeCalls.push_back(call);
++                    if (wait)
++                        m_kernel.sleepCurrent(cpu);
++                    setV0(0u);
+@@ -274 +300,0 @@ namespace ps2x::iop::detail
+-                recvBytes.resize(recvSize, 0u);
+@@ -275,0 +302 @@ namespace ps2x::iop::detail
++            std::vector<uint8_t> recvBytes(recvSize, 0u);
+@@ -307 +334 @@ namespace ps2x::iop::detail
+-            if ((mode & 1u) == 0u)
++            if (wait)
+@@ -460,0 +488,37 @@ namespace ps2x::iop::detail
++    bool IopRpcBridge::pollEeCalls(std::vector<CompletionCallback> &ended)
++    {
++        bool finished = false;
++        std::vector<uint8_t> reply;
++        for (size_t index = 0u; index < m_eeCalls.size();)
++        {
++            EeCallInFlight &call = m_eeCalls[index];
++            bool ok = false;
++            const IopHost::EeRpcPoll state = m_host.pollEeRpcCall(call.token, ok, reply);
++            if (state == IopHost::EeRpcPoll::Pending)
++            {
++                ++index;
++                continue;
++            }
++            // Done, or Unknown (the host lost the call): either way the call is over. The guest saw 0 from
++            // sceSifCallRpc already, so a failed call still wakes its caller and runs its end function.
++            ok = ok && state == IopHost::EeRpcPoll::Done;
++            if (ok && call.recvSize != 0u && !reply.empty())
++            {
++                const size_t count = std::min<size_t>(reply.size(), call.recvSize);
++                ok = m_memory.writeRam(call.recvAddr, reply.data(), count);
++            }
++            if (!ok && !m_warnedCallRpc)
++            {
++                m_warnedCallRpc = true;
++                m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to EE server failed or was unhandled");
++            }
++            if (call.threadId != 0)
++                (void)m_kernel.wakeSleepingThread(call.threadId);
++            if (call.end)
++                ended.push_back(*call.end);
++            m_eeCalls.erase(m_eeCalls.begin() + static_cast<std::ptrdiff_t>(index));
++            finished = true;
++        }
++        return finished;
++    }
++
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.h b/ps2xIOP/src/emulator/services/iop_rpc.h
+index 78dc319..0e27686 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -76,0 +77,6 @@ namespace ps2x::iop::detail
++        // [Fixer] sceSifCallRpc calls to EE servers started with IopHost::beginEeRpcCall. pollEeCalls writes the
++        // replies that arrived, wakes their callers (wait mode) and appends their end functions to `ended`; true when
++        // a call finished.
++        bool pollEeCalls(std::vector<CompletionCallback> &ended);
++        [[nodiscard]] bool hasEeCallsInFlight() const noexcept { return !m_eeCalls.empty(); }
++
+@@ -98,0 +105,9 @@ namespace ps2x::iop::detail
++        struct EeCallInFlight
++        {
++            uint64_t token = 0u;
++            int threadId = 0; // the sleeping caller in wait mode, 0 for SIF_RPC_M_NOWAIT
++            uint32_t recvAddr = 0u;
++            uint32_t recvSize = 0u;
++            std::optional<CompletionCallback> end;
++        };
++
+@@ -124,0 +140 @@ namespace ps2x::iop::detail
++        std::vector<EeCallInFlight> m_eeCalls;
+diff --git a/ps2xIOP/src/modules/cdvdfsv.cpp b/ps2xIOP/src/modules/cdvdfsv.cpp
+index d6250ae..9d32296 100644
+--- a/ps2xIOP/src/modules/cdvdfsv.cpp
++++ b/ps2xIOP/src/modules/cdvdfsv.cpp
+@@ -466,2 +466,3 @@ namespace ps2x::iop::detail
+-                    (void)writeGuestU32(request.send.address + 0u, entry.lbn);
+-                    (void)writeGuestU32(request.send.address + 4u, entry.size);
++                    // [Fixer] The whole sceCdlFILE, as cdvdman fills it: name and date too, not just lsn and size.
++                    const auto file = packCdlFile(entry);
++                    (void)m_host.writeGuest(request.send.address, file.data(), file.size());
+@@ -472,4 +473 @@ namespace ps2x::iop::detail
+-                        {
+-                            (void)writeGuestU32(eeFileAddr + 0u, entry.lbn);
+-                            (void)writeGuestU32(eeFileAddr + 4u, entry.size);
+-                        }
++                            (void)m_host.writeGuest(eeFileAddr, file.data(), file.size());
+diff --git a/ps2xIOP/tests/disc_test_image.h b/ps2xIOP/tests/disc_test_image.h
+index 025ac17..6c35048 100644
+--- a/ps2xIOP/tests/disc_test_image.h
++++ b/ps2xIOP/tests/disc_test_image.h
+@@ -17,0 +18,2 @@ namespace disc_test
++    // Every directory record's recording date (ECMA-119 9.1.5): 2026-12-08 13:45:30, GMT+9.
++    constexpr uint8_t recorded[7] = {126, 12, 8, 13, 45, 30, 36};
+@@ -37,0 +40 @@ namespace disc_test
++        std::copy_n(recorded, 7, p + 18);
+diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+index 6e28b1c..43e7713 100644
+--- a/ps2xIOP/tests/iop_import_tests.cpp
++++ b/ps2xIOP/tests/iop_import_tests.cpp
+@@ -328 +328,5 @@ namespace
+-                    memory.readString(result + 8, 16) == "SAME.BIN", "plain search selects layer zero") ||
++                    memory.readString(result + 8, 16) == "SAME.BIN;1", "plain search selects layer zero") ||
++            // cdvdman's sceCdlFILE date: {flags, second, minute, hour, day, month, year (u16)} from the record.
++            !expect(memory.read8(result + 24) == 0 && memory.read8(result + 25) == 30 && memory.read8(result + 26) == 45 &&
++                    memory.read8(result + 27) == 13 && memory.read8(result + 28) == 8 && memory.read8(result + 29) == 12 &&
++                    memory.read8(result + 30) == 0xEA && memory.read8(result + 31) == 0x07, "record date") ||
+diff --git a/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp b/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
+index e52a70a..1d8512b 100644
+--- a/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
++++ b/ps2xIOP/tests/iop_sif_cdvd_romdir_tests.cpp
+@@ -12,0 +13 @@
++#include <map>
+@@ -174,0 +176,44 @@ namespace
++        // asyncEeRpc: take sceSifCallRpc through beginEeRpcCall, as a host whose EE runs on another thread does.
++        // A call stays Pending until the test marks it ready; its reply is eeReply with the RPC number in byte 0.
++        uint64_t beginEeRpcCall(uint32_t serverAddr,
++                                uint32_t rpcNum,
++                                const void *sendData,
++                                size_t sendSize,
++                                size_t recvSize) override
++        {
++            if (!asyncEeRpc || !eeServerRegistered || serverAddr != eeServerAddr)
++                return 0u;
++            AsyncCall call;
++            call.rpcNum = rpcNum;
++            if (sendData && sendSize != 0u)
++                call.send.assign(static_cast<const uint8_t *>(sendData), static_cast<const uint8_t *>(sendData) + sendSize);
++            call.recvSize = recvSize;
++            const uint64_t token = nextAsyncToken++;
++            asyncCalls.emplace(token, std::move(call));
++            return token;
++        }
++
++        EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply) override
++        {
++            ok = false;
++            reply.clear();
++            const auto it = asyncCalls.find(token);
++            if (it == asyncCalls.end())
++                return EeRpcPoll::Unknown;
++            if (!it->second.ready)
++                return EeRpcPoll::Pending;
++            ok = true;
++            reply.assign(eeReply.begin(), eeReply.begin() + static_cast<std::ptrdiff_t>(
++                                                                std::min(it->second.recvSize, eeReply.size())));
++            if (!reply.empty())
++                reply[0] = static_cast<uint8_t>(it->second.rpcNum);
++            asyncCalls.erase(it);
++            return EeRpcPoll::Done;
++        }
++
++        void forgetEeRpcCall(uint64_t token) override
++        {
++            forgottenTokens.push_back(token);
++            asyncCalls.erase(token);
++        }
++
+@@ -204,0 +250,12 @@ namespace
++
++        struct AsyncCall
++        {
++            uint32_t rpcNum = 0u;
++            std::vector<uint8_t> send;
++            size_t recvSize = 0u;
++            bool ready = false;
++        };
++        bool asyncEeRpc = false;
++        std::map<uint64_t, AsyncCall> asyncCalls;
++        uint64_t nextAsyncToken = 1u;
++        std::vector<uint64_t> forgottenTokens;
+@@ -449,0 +507,149 @@ namespace
++    // [Fixer] sceSifCallRpc to an EE server on a host whose EE runs on another thread (IopHost::beginEeRpcCall): the
++    // IOP does not block. A NOWAIT call returns at once and its reply and end function come when the EE answers; a
++    // wait-mode caller sleeps until its own reply while the IOP goes on. An IOP reset gives the calls still out back.
++    void testIopSifCallRpcWithoutBlocking()
++    {
++        constexpr uint32_t kBase = 0x10000u;
++        constexpr uint32_t kThread = kBase + 0x100u;
++        constexpr uint32_t kCallback = kBase + 0x240u;
++        constexpr uint32_t kBindImport = kBase + 0x414u;
++        constexpr uint32_t kCallImport = kBase + 0x41Cu;
++        constexpr uint32_t kCreateThreadImport = kBase + 0x454u;
++        constexpr uint32_t kStartThreadImport = kBase + 0x45Cu;
++        constexpr uint32_t kClient = kBase + 0x500u;
++        constexpr uint32_t kSend = kBase + 0x540u;
++        constexpr uint32_t kRecv = kBase + 0x560u;
++        constexpr uint32_t kRecvWait = kBase + 0x570u;
++        constexpr uint32_t kThreadParam = kBase + 0x580u;
++        constexpr uint32_t kResults = kBase + 0x600u;
++        constexpr uint32_t kUnset = 0xFFFFFFFFu;
++
++        Irx image(kBase, 0x900u);
++        const auto callRpc = [&](Emitter &e, uint32_t rpcNum, uint32_t mode, uint32_t recv, uint32_t endFunc,
++                                 uint32_t endParam)
++        {
++            e.li(4u, kClient);
++            e.li(5u, rpcNum);
++            e.li(6u, mode);
++            e.li(7u, kSend);
++            e.li(8u, 8u);
++            e.sw(8u, 16u, 29u);
++            e.li(8u, recv);
++            e.sw(8u, 20u, 29u);
++            e.li(8u, 8u);
++            e.sw(8u, 24u, 29u);
++            e.li(8u, endFunc);
++            e.sw(8u, 28u, 29u);
++            e.li(8u, endParam);
++            e.sw(8u, 32u, 29u);
++            e.jal(kCallImport);
++        };
++
++        // Module entry (no IOP thread): bind, a NOWAIT call with an end function, then start the waiting thread.
++        Emitter entry(image, 0u);
++        entry.emit(0x27BDFFC0u); // addiu sp, sp, -64
++        entry.sw(31u, 60u, 29u);
++        entry.li(4u, kClient);
++        entry.li(5u, 0x77777779u);
++        entry.li(6u, 0u);
++        entry.jal(kBindImport);
++        callRpc(entry, 0x42u, 1u, kRecv, kCallback, 0xCAFEBABEu);
++        entry.li(25u, kResults);
++        entry.sw(2u, 0u);
++        entry.li(4u, kThreadParam);
++        entry.jal(kCreateThreadImport);
++        entry.li(25u, kResults);
++        entry.sw(2u, 4u);
++        entry.emit(0x00402021u); // move a0, v0
++        entry.li(5u, 0u);
++        entry.jal(kStartThreadImport);
++        entry.lw(31u, 60u, 29u);
++        entry.li(2u, 0u);
++        entry.emit(0x03E00008u);
++        entry.emit(0x27BD0040u);
++
++        // The thread: a wait-mode call, then the first word of its receive buffer and a marker.
++        Emitter thread(image, 0x100u);
++        thread.emit(0x27BDFFC0u);
++        thread.sw(31u, 60u, 29u);
++        callRpc(thread, 0x43u, 0u, kRecvWait, 0u, 0u);
++        thread.li(25u, kResults);
++        thread.sw(2u, 8u);
++        thread.li(25u, kRecvWait);
++        thread.lw(8u, 0u);
++        thread.li(25u, kResults);
++        thread.sw(8u, 12u);
++        thread.li(8u, 1u);
++        thread.sw(8u, 16u);
++        thread.lw(31u, 60u, 29u);
++        thread.li(2u, 0u);
++        thread.emit(0x03E00008u);
++        thread.emit(0x27BD0040u);
++
++        Emitter callback(image, 0x240u); // end function: results + 32 = its argument
++        callback.li(25u, kResults);
++        callback.sw(4u, 32u);
++        callback.emit(0x03E00008u);
++        callback.emit(0u);
++
++        image.words(0x400u, {0x41E00000u, 0u, 0x0101u, 0x63666973u, 0x0000646Du, // "sifcmd"
++                             0x03E00008u, 0x2400000Fu,                           // sceSifBindRpc
++                             0x03E00008u, 0x24000010u, 0u, 0u});                 // sceSifCallRpc
++        image.words(0x440u, {0x41E00000u, 0u, 0x0101u, 0x61626874u, 0x00006573u, // "thbase"
++                             0x03E00008u, 0x24000004u,                           // CreateThread
++                             0x03E00008u, 0x24000006u, 0u, 0u});                 // StartThread
++        image.words(0x540u, {0x01020304u, 0x05060708u});
++        image.words(0x580u, {0u, 0u, kThread, 0x800u, 20u});
++        image.words(0x600u, {kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset, kUnset});
++
++        const auto start = [&](Phase4Host &host, IopSubsystem &iop)
++        {
++            host.eeServerRegistered = true;
++            host.asyncEeRpc = true;
++            require(host.writeGuest(0x4000u, image.bytes.data(), image.bytes.size()), "install async RPC IRX");
++            const auto loaded = iop.loadModuleBuffer(0x4000u);
++            require(loaded.handled && loaded.moduleId > 0, "async RPC IRX failed to load");
++            iop.runEeCycles(8u * 1024u);
++            require(readIopU32(iop, kResults) == 0u, "NOWAIT sceSifCallRpc must return 0 at once");
++            require(static_cast<int32_t>(readIopU32(iop, kResults + 4u)) > 0, "CreateThread failed");
++            require(host.asyncCalls.size() == 2u && host.eeRpcCalls == 0u,
++                    "both calls must go through beginEeRpcCall, none through the blocking callEeRpcServer");
++            require(host.asyncCalls.begin()->second.rpcNum == 0x42u && host.asyncCalls.rbegin()->second.rpcNum == 0x43u,
++                    "calls begun out of order");
++            require(host.asyncCalls.begin()->second.send.size() == 8u && host.asyncCalls.begin()->second.send[0] == 0x04u,
++                    "send payload mismatch");
++            require(readIopU32(iop, kRecv) == 0u && readIopU32(iop, kResults + 32u) == kUnset,
++                    "a NOWAIT call must not finish before the EE answers");
++            require(readIopU32(iop, kResults + 16u) == kUnset, "the wait-mode caller must sleep until the EE answers");
++        };
++
++        {
++            Phase4Host host;
++            IopSubsystem iop(host);
++            start(host, iop);
++
++            // The NOWAIT reply comes first: reply written, end function run, the waiting thread still asleep.
++            host.asyncCalls.begin()->second.ready = true;
++            iop.runEeCycles(8u * 1024u);
++            require(readIopU32(iop, kRecv) == 0xEFBEAD42u && readIopU32(iop, kRecv + 4u) == 0x44332211u,
++                    "NOWAIT reply was not written into IOP RAM");
++            require(readIopU32(iop, kResults + 32u) == 0xCAFEBABEu, "NOWAIT endFunc(endParam) did not run");
++            require(readIopU32(iop, kResults + 16u) == kUnset, "the thread must sleep until its own reply");
++
++            host.asyncCalls.begin()->second.ready = true;
++            iop.runEeCycles(8u * 1024u);
++            require(readIopU32(iop, kResults + 8u) == 0u, "wait-mode sceSifCallRpc must return 0");
++            require(readIopU32(iop, kResults + 12u) == 0xEFBEAD43u, "the thread must find its reply when it wakes");
++            require(readIopU32(iop, kResults + 16u) == 1u, "the waiting thread did not resume");
++            require(host.asyncCalls.empty() && host.forgottenTokens.empty(), "no call may be left over");
++        }
++        {
++            Phase4Host host;
++            IopSubsystem iop(host);
++            start(host, iop);
++            iop.reset();
++            require(host.forgottenTokens.size() == 2u && host.asyncCalls.empty(),
++                    "an IOP reset must give back the calls in flight");
++        }
++    }
++
+@@ -644,0 +851,3 @@ namespace
++        constexpr uint32_t kEeFile = 0x6000u; // the EE-side sceCdlFILE the packet's eeAddr points to
++        const uint32_t eeFile = kEeFile;
++        std::memcpy(pkt.data() + 0x124u, &eeFile, 4u);
+@@ -649,0 +859,10 @@ namespace
++        // The whole sceCdlFILE: the record's identifier (";1" kept) and date {flags, s, min, h, day, month, year}.
++        const uint8_t wantDate[8] = {0u, 30u, 45u, 13u, 8u, 12u, 0xEAu, 0x07u}; // 2026 = 0x07EA
++        for (const uint32_t at : {kSend, kEeFile})
++        {
++            require(std::memcmp(host.guest.data() + at + 8u, "SAME.BIN;1\0", 11u) == 0,
++                    "CDVDFSV search must return the record's file name");
++            require(std::memcmp(host.guest.data() + at + 24u, wantDate, sizeof(wantDate)) == 0,
++                    "CDVDFSV search must return the record's date");
++        }
++        require(host.guestWord(kEeFile + 0u) == disc_test::payload, "CDVDFSV search must copy the file to the EE");
+@@ -778,0 +998,2 @@ int main()
++        {"IOP sceSifCallRpc to a threaded EE host does not block the IOP (NOWAIT, waiting thread, reset)",
++         testIopSifCallRpcWithoutBlocking},
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index 92cbd43..0bdf380 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -283,0 +284,3 @@ public:
++    // [Fixer] How many resetForExec calls so far. Any thread may read it: the IOP thread tags each posted IOP->EE
++    // RPC call with it, so a call posted before an exec is failed instead of run in the next program.
++    uint64_t execGeneration() const noexcept { return m_execGeneration.load(std::memory_order_acquire); }
+@@ -471 +474 @@ private:
+-    uint64_t m_execGeneration = 0;
++    std::atomic<uint64_t> m_execGeneration{0};
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 57fe033..8e4a1ae 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -614 +614 @@ void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
+-    ++m_execGeneration;
++    m_execGeneration.fetch_add(1u, std::memory_order_acq_rel);
+@@ -898 +898 @@ void EeScheduler::run()
+-        const uint64_t startExecGeneration = m_execGeneration;
++        const uint64_t startExecGeneration = m_execGeneration.load(std::memory_order_relaxed);
+@@ -951 +951 @@ void EeScheduler::run()
+-            if (m_execGeneration == startExecGeneration)
++            if (m_execGeneration.load(std::memory_order_relaxed) == startExecGeneration)
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+index 396bc7f..3878866 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+@@ -4,0 +5 @@
++#include <optional>
+@@ -20,0 +22,2 @@ namespace
++        // [Fixer] Set for a file found on a mounted disc image: its directory record, for sceCdlFILE.
++        std::optional<ps2x::iop::DiscFileEntry> disc;
+@@ -350 +353 @@ namespace
+-            entryOut = {{}, found.size, found.lbn, sectorsForBytes(found.size), found.isDirectory};
++            entryOut = {{}, found.size, found.lbn, sectorsForBytes(found.size), found.isDirectory, found};
+@@ -574,0 +578,8 @@ namespace
++        if (entry.disc)
++        {
++            // A mounted disc: the record's identifier and date, as cdvdman fills them (packCdlFile).
++            const auto file = ps2x::iop::packCdlFile(*entry.disc);
++            std::memcpy(fileStruct, file.data(), file.size());
++            return true;
++        }
++
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 72d7d2c..a9a5c88 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -9,0 +10 @@
++#include "runtime/ee_scheduler.h"
+@@ -1219,22 +1220 @@ bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
+-        auto call = std::make_shared<PostedEeRpcCall>();
+-        call->serverAddr = serverAddr;
+-        call->rpcNum = rpcNum;
+-        if (sendData && sendSize != 0u)
+-        {
+-            const auto *bytes = static_cast<const uint8_t *>(sendData);
+-            call->sendData.assign(bytes, bytes + sendSize);
+-        }
+-        call->recvSize = recvSize;
+-
+-        bool wake = false;
+-        {
+-            std::lock_guard<std::mutex> lock(m_postMutex);
+-            m_postedRpcCalls.push_back(call);
+-            if (!m_postWakeQueued)
+-            {
+-                m_postWakeQueued = true;
+-                wake = true;
+-            }
+-        }
+-        if (wake)
+-            m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
++        const auto call = postRpcCall(serverAddr, rpcNum, sendData, sendSize, recvSize);
+@@ -1287,0 +1268,91 @@ bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
++std::shared_ptr<PS2IopHostAdapter::PostedEeRpcCall> PS2IopHostAdapter::postRpcCall(uint32_t serverAddr,
++                                                                                   uint32_t rpcNum,
++                                                                                   const void *sendData,
++                                                                                   size_t sendSize,
++                                                                                   size_t recvSize)
++{
++    auto call = std::make_shared<PostedEeRpcCall>();
++    call->serverAddr = serverAddr;
++    call->rpcNum = rpcNum;
++    call->execGeneration = m_runtime.eeScheduler().execGeneration();
++    if (sendData && sendSize != 0u)
++    {
++        const auto *bytes = static_cast<const uint8_t *>(sendData);
++        call->sendData.assign(bytes, bytes + sendSize);
++    }
++    call->recvSize = recvSize;
++
++    bool wake = false;
++    {
++        std::lock_guard<std::mutex> lock(m_postMutex);
++        m_postedRpcCalls.push_back(call);
++        if (!m_postWakeQueued)
++        {
++            m_postWakeQueued = true;
++            wake = true;
++        }
++    }
++    if (wake)
++        m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
++    return call;
++}
++
++uint64_t PS2IopHostAdapter::beginEeRpcCall(uint32_t serverAddr,
++                                           uint32_t rpcNum,
++                                           const void *sendData,
++                                           size_t sendSize,
++                                           size_t recvSize)
++{
++    // [Fixer] Without a threaded IOP the EE server runs right here (callEeRpcServer), so there is nothing to wait for.
++    if (!m_postSifCommands.load(std::memory_order_acquire) || !ps2x::iop::onIopThread())
++        return 0u;
++    auto call = postRpcCall(serverAddr, rpcNum, sendData, sendSize, recvSize);
++    std::lock_guard<std::mutex> lock(m_eeCallMutex);
++    const uint64_t token = m_nextEeCallToken++;
++    m_eeCallsInFlight.emplace(token, std::move(call));
++    return token;
++}
++
++ps2x::iop::IopHost::EeRpcPoll PS2IopHostAdapter::pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply)
++{
++    ok = false;
++    reply.clear();
++    std::shared_ptr<PostedEeRpcCall> call;
++    {
++        std::lock_guard<std::mutex> lock(m_eeCallMutex);
++        const auto it = m_eeCallsInFlight.find(token);
++        if (it == m_eeCallsInFlight.end())
++            return EeRpcPoll::Unknown;
++        call = it->second;
++    }
++    {
++        // Done: run by drainPosted, failed there as stale, or failed by setPostSifCommands(false).
++        std::lock_guard<std::mutex> callLock(call->mutex);
++        if (call->state != PostedEeRpcCall::State::Done)
++            return EeRpcPoll::Pending;
++        ok = call->ok;
++        reply = std::move(call->replyData);
++    }
++    std::lock_guard<std::mutex> lock(m_eeCallMutex);
++    m_eeCallsInFlight.erase(token);
++    return EeRpcPoll::Done;
++}
++
++void PS2IopHostAdapter::forgetEeRpcCall(uint64_t token)
++{
++    std::shared_ptr<PostedEeRpcCall> call;
++    {
++        std::lock_guard<std::mutex> lock(m_eeCallMutex);
++        const auto it = m_eeCallsInFlight.find(token);
++        if (it == m_eeCallsInFlight.end())
++            return;
++        call = std::move(it->second);
++        m_eeCallsInFlight.erase(it);
++    }
++    // As a timed-out callEeRpcServer: drainPosted skips the call if it has not started, finishPostedRpcCall drops
++    // the reply if it has.
++    std::lock_guard<std::mutex> callLock(call->mutex);
++    if (call->state != PostedEeRpcCall::State::Done)
++        call->state = PostedEeRpcCall::State::Abandoned;
++}
++
+@@ -1363,0 +1435 @@ void PS2IopHostAdapter::drainPosted()
++        bool stale = false;
+@@ -1368 +1440,15 @@ void PS2IopHostAdapter::drainPosted()
+-            call.state = PostedEeRpcCall::State::Running;
++            // [Fixer] Posted before an ExecPS2/LoadExecPS2 (queued then, or put back below when a server exec'd):
++            // its server address belongs to the previous program, whose memory the new one now owns. Fail it.
++            stale = call.execGeneration != m_runtime.eeScheduler().execGeneration();
++            if (stale)
++            {
++                call.ok = false;
++                call.state = PostedEeRpcCall::State::Done;
++            }
++            else
++                call.state = PostedEeRpcCall::State::Running;
++        }
++        if (stale)
++        {
++            call.cv.notify_all();
++            continue;
+@@ -1388,0 +1475 @@ void PS2IopHostAdapter::drainPosted()
++            // After an exec, the next drain fails them as stale (execGeneration) instead of running them.
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index d3e8a84..b2f5237 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -107,0 +108,9 @@ public:
++    // [Fixer] Threaded IOP only (setPostSifCommands(true), IOP thread): the call goes to the same queue as a posted
++    // callEeRpcServer, but the IOP thread does not wait for it and no timeout applies.
++    uint64_t beginEeRpcCall(uint32_t serverAddr,
++                            uint32_t rpcNum,
++                            const void *sendData,
++                            size_t sendSize,
++                            size_t recvSize) override;
++    EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply) override;
++    void forgetEeRpcCall(uint64_t token) override;
+@@ -117 +126,2 @@ public:
+-    // Either way the IOP sees a failed call. Tests shorten it.
++    // Either way the IOP sees a failed call. Tests shorten it. [Fixer] Only a callEeRpcServer call waits like this
++    // (sceSifCallRpc from outside any IOP thread, such as a module entry); IOP threads use beginEeRpcCall.
+@@ -144,0 +155 @@ private:
++        uint64_t execGeneration = 0u; // [Fixer] EeScheduler::execGeneration() when posted
+@@ -153,0 +165,5 @@ private:
++    std::shared_ptr<PostedEeRpcCall> postRpcCall(uint32_t serverAddr,
++                                                 uint32_t rpcNum,
++                                                 const void *sendData,
++                                                 size_t sendSize,
++                                                 size_t recvSize);
+@@ -161,0 +178,3 @@ private:
++    std::mutex m_eeCallMutex; // [Fixer] beginEeRpcCall tokens
++    std::unordered_map<uint64_t, std::shared_ptr<PostedEeRpcCall>> m_eeCallsInFlight;
++    uint64_t m_nextEeCallToken = 1u;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 29ebe90..04ff0ce 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2072,0 +2073,3 @@ bool PS2Runtime::execPs2Entry(uint8_t *rdram,
++    // [Fixer] This only checks that some function answers at the entry, not whose code it is: a program the game's
++    // loader put over the boot ELF's range, with no overlay image registered for it, passes with the boot ELF's own
++    // function there and then runs the wrong code (docs/GAME_PORTING.md section 6 in PS2Recomp-Fixer).
+diff --git a/ps2xTest/src/ps2_overlay_tests.cpp b/ps2xTest/src/ps2_overlay_tests.cpp
+index 99f0480..087c01d 100644
+--- a/ps2xTest/src/ps2_overlay_tests.cpp
++++ b/ps2xTest/src/ps2_overlay_tests.cpp
+@@ -15,0 +16,2 @@
++#include <cstdio>
++#include <cstdlib>
+@@ -19,0 +22 @@
++#include <optional>
+@@ -167,0 +171,25 @@ namespace
++    // Sets an environment variable for one test and restores the previous value.
++    struct ScopedEnv
++    {
++        const char *name;
++        std::optional<std::string> before;
++        ScopedEnv(const char *key, const char *value) : name(key)
++        {
++            if (const char *old = std::getenv(key))
++                before = old;
++            set(value);
++        }
++        void set(const char *value)
++        {
++#ifdef _WIN32
++            _putenv_s(name, value ? value : "");
++#else
++            if (value)
++                setenv(name, value, 1);
++            else
++                unsetenv(name);
++#endif
++        }
++        ~ScopedEnv() { set(before ? before->c_str() : nullptr); }
++    };
++
+@@ -847,0 +876,53 @@ void register_ps2_overlay_tests()
++
++        tc.Run("PS2_EXEC_TRUSTED_CRC32 declares an exec target as trustExecElfCrc32 does", [](TestCase &t)
++        {
++            ps2_overlays::clear();
++            const PS2Runtime::IoPaths savedPaths = PS2Runtime::getIoPaths();
++            const std::filesystem::path dir = uniqueTempDir("ps2x-exec-trusted-env");
++            constexpr uint32_t kChildBase = 0x00360000u;
++            constexpr uint32_t kChildEntry = 0x00360010u;
++            std::vector<char> payload(0x20u, 0);
++            std::memcpy(payload.data(), "ENVTRUST", 8u);
++            t.IsTrue(writeTestElf(dir / "other.elf", kChildBase, kChildEntry, payload), "child ELF written");
++            PS2Runtime::IoPaths ioPaths = savedPaths;
++            ioPaths.cdRoot = dir;
++            PS2Runtime::setIoPaths(ioPaths);
++
++            PS2Runtime runtime;
++            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
++            uint8_t *rdram = runtime.memory().getRDRAM();
++            R5900Context initCtx{};
++            initCtx.pc = 0x00100000u;
++            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
++            runtime.eeScheduler().reset(rdram, initCtx);
++            auto childFn = [](uint8_t *, R5900Context *c, PS2Runtime *) { c->pc = 0u; };
++            t.IsTrue(runtime.registerFunction(kChildEntry, +childFn), "child entry function registers");
++            constexpr uint32_t kPathAddr = 0x00190000u;
++            std::strcpy(reinterpret_cast<char *>(rdram + kPathAddr), "cdrom0:\\other.elf;1");
++            auto loadExec = [&]() {
++                R5900Context ctx{};
++                ctx.pc = 0x00100000u;
++                ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kPathAddr));
++                ps2_syscalls::dispatchNumericSyscall(0x06u, rdram, &ctx, &runtime);
++                return static_cast<int32_t>(_mm_extract_epi32(ctx.r[2], 0));
++            };
++
++            char crc[16];
++            std::snprintf(crc, sizeof(crc), "%08X", fileCrc32(dir / "other.elf"));
++            const std::string malformed = std::string("zz") + crc + ",0x" + crc + "q";
++            const std::string listed = std::string("12345678, ,0x") + crc + " ,";
++            ScopedEnv env("PS2_EXEC_TRUSTED_CRC32", nullptr);
++            t.Equals(loadExec(), -1, "without the variable the ELF is refused");
++            env.set(malformed.c_str());
++            t.Equals(loadExec(), -1, "malformed entries declare nothing");
++            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), 0u, "a refused ELF loads nothing");
++            env.set(listed.c_str());
++            t.Equals(loadExec(), 0, "a listed CRC32 (0x prefix, spaces, empty items) declares the ELF");
++            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), static_cast<uint32_t>('E'), "child image loaded");
++
++            runtime.registerFunction(kChildEntry, nullptr);
++            ps2_overlays::clear();
++            PS2Runtime::setIoPaths(savedPaths);
++            std::error_code ignored;
++            std::filesystem::remove_all(dir, ignored);
++        });
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index 052d44d..27645a4 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -1349 +1349,3 @@ void register_ps2_runtime_io_tests()
+-            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN", 8), 0, "uppercase leaf");
++            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN;1", 11), 0, "the record's file name");
++            const uint8_t recordDate[8] = {0, 30, 45, 13, 8, 12, 0xEA, 0x07}; // flags, s, min, h, day, month, year
++            t.Equals(std::memcmp(test.rdram.data() + file + 24, recordDate, 8), 0, "the record's date");
+@@ -1616 +1618 @@ void register_ps2_runtime_io_tests()
+-        tc.Run("IOP->EE RPC posted from the IOP thread runs once, is withdrawn on timeout, and survives a throwing server", [](TestCase &t)
++        tc.Run("IOP->EE RPC posted from the IOP thread runs once, is withdrawn on timeout, survives a throwing server, fails across an exec and can be polled without waiting", [](TestCase &t)
+@@ -1747,0 +1750,79 @@ void register_ps2_runtime_io_tests()
++
++            // 4. A call posted before an ExecPS2/LoadExecPS2 belongs to the previous program: the next drain fails it
++            // instead of running its server address in the new program's memory. Calls posted afterwards run.
++            // resetForExec drops every queued scheduler event, the IOP wake-up for that call too, and posts a new one:
++            // the scheduler's next event pass drains the queue without another post from the IOP thread.
++            {
++                constexpr uint32_t kNextEntry = 0x00125000u;
++                test.runtime.registerFunction(kNextEntry, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt) {
++                    rt->eeScheduler().requestStop();
++                    ctx->pc = 0u;
++                });
++                CallResult stale;
++                std::thread iopStale = callFromIop(kSdEcho, 5u, stale);
++                t.IsTrue(waitForQueued(1u), "call queued before the exec");
++                const uint64_t generation = test.runtime.eeScheduler().execGeneration();
++                R5900Context next{};
++                next.pc = kNextEntry;
++                test.runtime.eeScheduler().resetForExec(rdram, next);
++                t.Equals(test.runtime.eeScheduler().execGeneration(), generation + 1u, "resetForExec counts the exec");
++                test.runtime.eeScheduler().run(); // events first, then the new program's entry stops the loop
++                t.Equals(host.postedRpcCallCount(), static_cast<size_t>(0u), "resetForExec re-armed the IOP wake-up");
++                iopStale.join();
++                t.IsFalse(stale.ok, "a call posted before the exec fails");
++                t.Equals(s_echoRuns.load(), 2u, "its server does not run");
++
++                CallResult fresh;
++                std::thread iopFresh = callFromIop(kSdEcho, 10u, fresh);
++                t.IsTrue(waitForQueued(1u), "call queued after the exec");
++                host.drainPosted();
++                iopFresh.join();
++                t.IsTrue(fresh.ok, "a call posted after the exec runs");
++                t.Equals(fresh.reply, 11u, "and gets its reply");
++                t.Equals(s_echoRuns.load(), 3u, "its server ran once");
++            }
++
++            // 5. beginEeRpcCall puts the call on the same queue without a waiting IOP thread; the IOP polls it.
++            {
++                using Poll = ps2x::iop::IopHost::EeRpcPoll;
++                auto beginFromIop = [&host](uint32_t value) {
++                    uint64_t token = 0u;
++                    std::thread([&host, &token, value]() {
++                        ps2x::iop::IopThreadScopeForTests iopThread;
++                        token = host.beginEeRpcCall(kSdEcho, 3u, &value, sizeof(value), sizeof(uint32_t));
++                    }).join();
++                    return token;
++                };
++                const uint32_t value = 20u;
++                t.Equals(host.beginEeRpcCall(kSdEcho, 3u, &value, sizeof(value), sizeof(uint32_t)), static_cast<uint64_t>(0u),
++                         "outside the IOP thread the host declines (callEeRpcServer runs the server there)");
++                const uint64_t token = beginFromIop(value);
++                t.IsTrue(token != 0u, "the threaded host takes the call");
++                bool ok = true;
++                std::vector<uint8_t> reply{0xFFu};
++                t.IsTrue(host.pollEeRpcCall(token, ok, reply) == Poll::Pending, "pending until the EE thread drains");
++                t.IsFalse(ok, "no result while pending");
++                t.Equals(s_echoRuns.load(), 3u, "nothing ran yet");
++                host.drainPosted();
++                t.IsTrue(host.pollEeRpcCall(token, ok, reply) == Poll::Done, "done after the drain");
++                t.IsTrue(ok, "the call succeeded");
++                uint32_t word = 0u;
++                t.Equals(reply.size(), sizeof(word), "reply size");
++                if (reply.size() == sizeof(word))
++                    std::memcpy(&word, reply.data(), sizeof(word));
++                t.Equals(word, 21u, "reply comes from the EE server");
++                t.Equals(s_echoRuns.load(), 4u, "its server ran once");
++                t.IsTrue(host.pollEeRpcCall(token, ok, reply) == Poll::Unknown, "a finished token is forgotten");
++
++                const uint64_t forgotten = beginFromIop(30u);
++                host.forgetEeRpcCall(forgotten);
++                host.drainPosted();
++                t.Equals(s_echoRuns.load(), 4u, "a forgotten call never runs");
++                t.IsTrue(host.pollEeRpcCall(forgotten, ok, reply) == Poll::Unknown, "and its token is gone");
++
++                const uint64_t orphan = beginFromIop(40u);
++                host.setPostSifCommands(false);
++                t.IsTrue(host.pollEeRpcCall(orphan, ok, reply) == Poll::Done, "turning posting off finishes a queued call");
++                t.IsFalse(ok, "as a failure");
++                t.Equals(s_echoRuns.load(), 4u, "without running it");
++            }

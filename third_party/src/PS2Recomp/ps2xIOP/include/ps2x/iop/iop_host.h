@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ps2x::iop
 {
@@ -168,6 +169,39 @@ namespace ps2x::iop
             replySize = 0u;
             return false;
         }
+
+        // [Fixer] The same call without waiting, for hosts whose EE runs on another thread. beginEeRpcCall queues it
+        // and returns a token, or 0 when the host only has callEeRpcServer (the IOP then uses that). The IOP polls the
+        // token between its threads: Pending, or Done with ok and the reply (the host then forgets the token). The
+        // calling IOP thread sleeps meanwhile, so the IOP keeps running and the EE server may use it.
+        enum class EeRpcPoll : uint8_t
+        {
+            Unknown,
+            Pending,
+            Done,
+        };
+        virtual uint64_t beginEeRpcCall(uint32_t serverAddr,
+                                        uint32_t rpcNum,
+                                        const void *sendData,
+                                        size_t sendSize,
+                                        size_t recvSize)
+        {
+            (void)serverAddr;
+            (void)rpcNum;
+            (void)sendData;
+            (void)sendSize;
+            (void)recvSize;
+            return 0u;
+        }
+        virtual EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply)
+        {
+            (void)token;
+            ok = false;
+            reply.clear();
+            return EeRpcPoll::Unknown;
+        }
+        // The IOP no longer wants the reply (IOP reset): a call not yet started never runs.
+        virtual void forgetEeRpcCall(uint64_t token) { (void)token; }
 
         virtual void log(LogLevel level, std::string_view message) = 0;
     };

@@ -364,7 +364,10 @@ public:
     void flushMissesFile();
 
     // Multi-ELF execution backing EE syscalls 0x06 (LoadExecPS2) and 0x07 (ExecPS2).
-    // Returns false without modifying EE RAM if the ELF cannot be read or fails validation.
+    // Returns false without modifying EE RAM if the ELF cannot be read or fails validation. Only code recompiled
+    // ahead of time can run, so the target must be covered: LoadExecPS2 accepts the boot ELF itself (same CRC32), an
+    // ELF declared with trustExecElfCrc32() or PS2_EXEC_TRUSTED_CRC32 whose entry is in the function table, or an ELF
+    // whose entry a registered overlay image matches once loaded; ExecPS2 needs a function at the entry address.
     bool execPs2Elf(uint8_t *rdram,
                     R5900Context *ctx,
                     std::string_view filename,
@@ -374,6 +377,9 @@ public:
                       uint32_t entry,
                       uint32_t gp,
                       const std::vector<std::string> &args);
+    // A port whose function table already holds a second ELF's code (recompiled into the same output) declares that
+    // ELF's file CRC32 here so LoadExecPS2 accepts it. PS2_EXEC_TRUSTED_CRC32=<hex>[,<hex>...] does the same.
+    void trustExecElfCrc32(uint32_t crc32);
 
     static const IoPaths &getIoPaths();
     static void setIoPaths(const IoPaths &paths);
@@ -559,6 +565,12 @@ private:
     std::filesystem::path m_missesFilePath;
     bool m_missesHeaderWritten = false;
     std::unordered_map<std::string, RecordedMiss> m_recordedMisses;
+    // LoadExecPS2 code-coverage check (execPs2Elf)
+    mutable std::mutex m_execTrustMutex;
+    bool m_bootElfCrc32Valid = false;
+    uint32_t m_bootElfCrc32 = 0u;
+    std::vector<uint32_t> m_execTrustedCrc32;
+    bool execElfTrusted(uint32_t crc32) const;
     void recordMissingTarget(const uint8_t *rdram, uint32_t targetPc, uint32_t callerRa, uint32_t sourcePc);
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_executionFailed{false};

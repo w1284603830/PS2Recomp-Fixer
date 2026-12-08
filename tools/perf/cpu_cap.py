@@ -20,8 +20,19 @@ import os
 import time
 
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+# Explicit prototypes: HANDLE arguments stay pointer-sized on 64-bit Python (ctypes defaults to C int).
+k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
 k32.CreateJobObjectW.restype = wt.HANDLE
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 k32.OpenProcess.restype = wt.HANDLE
+k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+k32.AssignProcessToJobObject.restype = wt.BOOL
+k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+k32.SetInformationJobObject.restype = wt.BOOL
+k32.QueryInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, wt.LPDWORD]
+k32.QueryInformationJobObject.restype = wt.BOOL
+k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+k32.WaitForSingleObject.restype = wt.DWORD
 
 
 class BASIC_LIMIT(ctypes.Structure):
@@ -35,16 +46,60 @@ class CPU_RATE(ctypes.Structure):
     _fields_ = [('ControlFlags', wt.DWORD), ('CpuRate', wt.DWORD)]
 
 
-def set_cap(job, cpus, mask, logical):
+JobObjectBasicLimitInformation = 2
+JobObjectCpuRateControlInformation = 15
+JOB_OBJECT_LIMIT_AFFINITY = 0x10
+JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x1
+JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x4
+
+
+def check(ok, what):
+    if not ok:
+        raise OSError(ctypes.get_last_error(), what)
+
+
+def set_cap(job, cpus, mask, logical, rate_active):
     basic, rate = BASIC_LIMIT(), CPU_RATE()
+    expected_rate = 0
     if cpus > 0:
-        basic.LimitFlags = 0x10  # JOB_OBJECT_LIMIT_AFFINITY
+        basic.LimitFlags = JOB_OBJECT_LIMIT_AFFINITY
         basic.Affinity = mask
-        rate.ControlFlags = 0x1 | 0x4  # ENABLE | HARD_CAP
+        rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
         rate.CpuRate = max(1, min(10000, round(cpus / logical * 10000)))
-    k32.SetInformationJobObject(job, 2, ctypes.byref(basic), ctypes.sizeof(basic))
-    k32.SetInformationJobObject(job, 15, ctypes.byref(rate), ctypes.sizeof(rate))
-    return rate.CpuRate
+        expected_rate = rate.CpuRate
+    check(k32.SetInformationJobObject(job, JobObjectBasicLimitInformation, ctypes.byref(basic),
+                                      ctypes.sizeof(basic)), 'SetInformationJobObject(basic)')
+    if cpus > 0 or rate_active:
+        check(k32.SetInformationJobObject(job, JobObjectCpuRateControlInformation, ctypes.byref(rate),
+                                          ctypes.sizeof(rate)), 'SetInformationJobObject(cpu rate)')
+        rate_active = cpus > 0
+
+    q_basic, q_rate = BASIC_LIMIT(), CPU_RATE()
+    ret_len = wt.DWORD(0)
+    check(k32.QueryInformationJobObject(job, JobObjectBasicLimitInformation, ctypes.byref(q_basic),
+                                        ctypes.sizeof(q_basic), ctypes.byref(ret_len)),
+          'QueryInformationJobObject(basic)')
+    check(k32.QueryInformationJobObject(job, JobObjectCpuRateControlInformation, ctypes.byref(q_rate),
+                                        ctypes.sizeof(q_rate), ctypes.byref(ret_len)),
+          'QueryInformationJobObject(cpu rate)')
+    if cpus > 0:
+        if (q_basic.LimitFlags & JOB_OBJECT_LIMIT_AFFINITY) == 0 or q_basic.Affinity != mask:
+            raise RuntimeError(f'Job affinity readback mismatch: flags=0x{q_basic.LimitFlags:x} affinity=0x{q_basic.Affinity:x} expected=0x{mask:x}')
+        want_flags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+        if (q_rate.ControlFlags & want_flags) != want_flags or q_rate.CpuRate != expected_rate:
+            raise RuntimeError(f'Job cpu_rate readback mismatch: flags=0x{q_rate.ControlFlags:x} rate={q_rate.CpuRate} expected={expected_rate}')
+    else:
+        if (q_basic.LimitFlags & JOB_OBJECT_LIMIT_AFFINITY) != 0:
+            raise RuntimeError(f'Job affinity clear readback mismatch: flags=0x{q_basic.LimitFlags:x}')
+        if (q_rate.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0:
+            raise RuntimeError(f'Job cpu_rate clear readback mismatch: flags=0x{q_rate.ControlFlags:x} rate={q_rate.CpuRate}')
+    return {
+        'rate': expected_rate,
+        'rate_active': rate_active,
+        'verified_affinity': int(q_basic.Affinity) if (q_basic.LimitFlags & JOB_OBJECT_LIMIT_AFFINITY) else 0,
+        'verified_cpu_rate': int(q_rate.CpuRate) if (q_rate.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) else 0,
+        'verified_rate_flags': int(q_rate.ControlFlags),
+    }
 
 
 def main():
@@ -62,13 +117,30 @@ def main():
     proc = k32.OpenProcess(0x0100 | 0x0001 | 0x00100000, False, a.pid)  # SET_QUOTA | TERMINATE | SYNCHRONIZE
     if not proc or not k32.AssignProcessToJobObject(job, proc):
         raise SystemExit('cannot attach to pid %d (error %d)' % (a.pid, ctypes.get_last_error()))
-    start, cap, offset = time.monotonic(), 0.0, 0
+    start, cap, offset, rate_active = time.monotonic(), 0.0, 0, False
     record = {'pid': a.pid, 'cpus': a.cpus, 'logical': logical, 'applied': [], 'lines': []}
     while k32.WaitForSingleObject(proc, 500) == 0x102:  # WAIT_TIMEOUT: still running
         now = time.monotonic() - start
         while steps and steps[0][0] <= now:
             _, cap = steps.pop(0)
-            record['applied'].append({'t': round(now, 2), 'cpus': cap, 'rate': set_cap(job, cap, mask, logical)})
+            try:
+                res = set_cap(job, cap, mask, logical, rate_active)
+            except (OSError, RuntimeError) as e:
+                # Best effort: do not leave the process (which this tool does not own) under an unverified cap.
+                k32.SetInformationJobObject(job, JobObjectCpuRateControlInformation, ctypes.byref(CPU_RATE()),
+                                            ctypes.sizeof(CPU_RATE))
+                k32.SetInformationJobObject(job, JobObjectBasicLimitInformation, ctypes.byref(BASIC_LIMIT()),
+                                            ctypes.sizeof(BASIC_LIMIT))
+                record['error'] = {'t': round(now, 2), 'cpus': cap, 'message': str(e)}
+                json.dump(record, open(a.out, 'w', encoding='utf-8'), indent=1)
+                raise SystemExit(f'cap {cap} not applied/verified: {e} (caps lifted)')
+            rate_active = res['rate_active']
+            record['applied'].append({
+                't': round(now, 2), 'cpus': cap, 'rate': res['rate'],
+                'verified_affinity': res['verified_affinity'],
+                'verified_cpu_rate': res['verified_cpu_rate'],
+                'verified_rate_flags': res['verified_rate_flags'],
+            })
         if a.log and os.path.exists(a.log):
             with open(a.log, 'rb') as f:
                 f.seek(offset)

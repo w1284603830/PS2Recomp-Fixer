@@ -3,6 +3,8 @@
 
 # Unmodified, version-pinned dependencies: fetch_deps.ps1 downloads them (THIRD_PARTY.md)
 /third_party/_downloads/
+# The pinned LLVM for the clang-cl route: tools/fetch_llvm.py extracts it here (docs/PGO.md)
+/third_party/_llvm/
 /third_party/src/raylib/
 /third_party/src/SDL2-2.30.9/
 /third_party/src/elfio/

@@ -406,3 +406,108 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
   `test_pnach`、`test_explore_capture`、`test_ps2autotests`、`test_build_test_gate`、`test_new_port`），並新增
   獨立 `windows-iop` 工作建置與執行全部 9 套獨立 `ps2xIOP` CTest（零外部下載）。同時於 `ps2xIOP/CMakeLists.txt`
   （補丁 #23）為 MSVC 加上 `PUBLIC /utf-8`，確保獨立 IOP 建置在各種 Windows 字碼頁皆能正確通過 Unicode 檔名測試。
+
+
+## 32. 第 4A–4C 階段審查修正（2026-12-08）
+
+審查第 4A–4C 階段的程式碼及其合併後，發現以下問題。vendored 的修改收在上游補丁 #24（`patches/PS2Recomp_review_fixes_20261208.diff`）。
+
+- **IOP 執行緒發出的 IOP→EE RPC**：
+  - 舊問題：排入佇列的呼叫等 250 ms 逾時後仍留在佇列，EE 之後照樣執行；IOP 端重試時伺服器會跑兩次。
+  - 修正：每個呼叫有狀態（排隊、執行中、完成、放棄）。逾時時，尚未開始的呼叫被撤回、永不執行；執行中的跑完，但回覆被丟棄。
+  - 伺服器以例外離開（exec 或排程器轉移）時，只有它自己的呼叫失敗，排在後面的呼叫放回佇列前端並重新喚醒；以前整批都會遺失。
+  - 測試：`IOP->EE RPC posted from the IOP thread ...`（以 `IopThreadScopeForTests` 把測試執行緒標成 IOP 執行緒）。
+- **exec 重設與 IOP 喚醒**：`EeScheduler::resetForExec` 會清掉所有排隊事件，包含執行緒化 IOP 為已送出工作所發的喚醒事件。IOP 要等下一次 drain 之後才會再發，所以第一次 `LoadExecPS2` 之後 IOP→EE 指令就停了。現在 exec 重設後會重新排入喚醒事件。
+- **exec 後的舊程式狀態**：舊程式的 SIF 指令處理器與緩衝區、SIF 封包槽（由重設時丟棄的 guest 呼叫持有）以及 EE RPC 伺服器／客戶端紀錄都會清除，IOP→EE 呼叫或指令不會再打到新程式已覆蓋的 RAM 位址。SIF 暫存器保留，因為 EE exec 不會重開 IOP。
+- **`LoadExecPS2`／`ExecPS2` 程式碼檢查**：
+  - 舊問題：執行期只能跑預先重編譯的程式碼，但 `LoadExecPS2` 會載入任何合法 ELF，然後在上面執行開機 ELF 的函式。
+  - 修正：現在先在暫存區模擬載入，符合以下任一條件才接受：
+    - 已註冊 overlay 映像與暫存內容在入口處相符；
+    - 是開機 ELF 本身（檔案 CRC32 相同）；
+    - CRC32 已用 `PS2Runtime::trustExecElfCrc32` 或 `PS2_EXEC_TRUSTED_CRC32` 宣告，且函式表在入口有函式。
+  - 都不符合時，在 EE RAM 變動前拒絕，訊息會列出這些做法。
+  - `ExecPS2` 遇到入口沒有函式時直接拒絕，不會先把舊程式重設掉。
+  - 測試：`exec refuses code that was not recompiled ...`。
+- **`CDVDFSV` 讀取錯誤**：以前讀取失敗會回傳填零的磁區並當作成功。現在交付可讀的前段磁區，在第一個失敗磁區停止，並由 `sceCdGetError` 回報 `SCECdErREAD`（`0x30`），沒有光碟時回報 `SCECdErNODISC`（`0x12`），直到下一個 N 指令。
+- **ROMVER 區碼**：韓版序號（`SLKA`／`SCKA`）原本對應 `'K'`，但 PCSX2 `BiosTools.cpp` 不認得這個字母，會當成區碼 0（日本）。現在與 `SLAJ`／`SCAJ` 一樣對應亞洲區 `'H'`。
+- **來源標註**：`ps2_romdir.cpp` 與 `cdvdfsv.cpp` 補上來源（exoteric33/ps2-native-recomp `f6d3068`，MIT），與 `THIRD_PARTY.md` 一致。
+- **工具**：
+  - `explore_capture.py merge-misses --format toml` 原本輸出整數，但 `ps2_recomp` 的 `entry_points` 只讀字串，現改為 `"0xADDR"`。
+  - 新增 `apply-misses`：把主 ELF 的遺漏位址寫進 `recomp.toml`，可接重建指令。
+  - `run` 的結束碼有意義了（另有 `--fail-on-misses`）；以前一律回傳 0。
+  - `run_ps2autotests.py` 新增 `--prepare-cmd`：靜態重編譯器無法用同一個預建 runner 執行任意測試 ELF。
+  - Windows 上 `--runner-cmd` 範本中加引號的執行檔路徑不再保留引號。
+- **CI**：
+  - 2026-12-07 的執行有兩處失敗：
+    - `windows-boundaries`：Windows runner 的 `core.autocrlf=true` 讓 LF 補丁系列變成 "corrupt patch"，而且 `test_disc_tools` 需要 `chdunpack` 執行檔。
+    - `headless`：同樣缺 `chdunpack` 執行檔。
+  - 現在用 `.gitattributes` 讓 `patches/*.diff` 與 `third_party/src/PS2Recomp/**` 原樣檢出。
+  - 原生 `chdunpack` 測試在未建置執行檔時跳過；會建置它的 `windows-boundaries` 設定 `PS2_REQUIRE_CHDUNPACK=1`，缺檔仍算失敗。
+  - 原計畫的完整 `ps2x_tests` CI 工作一直沒加上，現在是手動觸發的 `.github/workflows/ps2x-tests.yml`（先 `fetch_deps.ps1`，再以相同測試閘門執行 `build_all.ps1`），不會在 push 時自動執行。
+
+## 33. clang-cl 正式版路線：PGO 與 ThinLTO（2026-12-08）
+
+以本基底製作的移植，發布時都用 clang-cl 與 lld-link 23.1.5 編譯 runtime，並用以該遊戲訓練的 profile 做 PGO；但基底本身只能用 MSVC 建置，也沒有訓練或檢查 profile 的方法。vendored 的修改收在上游補丁 #25（`patches/PS2Recomp_clang_pgo_20261208.diff`），教學見 [docs/PGO.zh-TW.md](docs/PGO.zh-TW.md)（[English](docs/PGO.md)）。
+
+- **建置**：
+  - `build_all.ps1` 現在預設用 clang-cl 建置 PS2Recomp（`-Toolchain clang`），搭配 Ninja 與各移植發布用的旗標（不設 `CMAKE_BUILD_TYPE`，`/O2 /DNDEBUG -msse4.1`）。
+  - 找不到 LLVM 時會停下並說明取得方法，不會自動改用別的編譯器；`-Toolchain msvc` 保留 Visual Studio 建置。
+  - 新參數：`-LlvmDir`、`-Pgo off|generate|use`、`-PgoProfile`、`-Lto off|runtime|all`。
+  - 每種建置有自己的資料夾（`build\clang[-pgogen|-pgo][-lto-<模式>]\ps2recomp`，MSVC 是 `build\ps2recomp`）。
+  - `kzvu.lib` 與 `pcsx2gs.dll` 仍用 MSVC。
+- **CMake**（`cmake/PS2XClangRelease.cmake`）：
+  - 加上 clang 編譯 runtime 的 SSE4.1 intrinsic 所需的 `-msse4.1`。
+  - 從 clang 的資源目錄找 profile runtime。
+  - 新選項 `PS2X_PGO`、`PS2X_PGO_PROFILE`、`PS2X_LTO`、`PS2X_LTO_JOBS`。
+  - 使用 profile 時保留「profile 過期」與「未取樣」兩種警告，以便檢查建置記錄。
+  - `ReleaseMode.cmake` 只在設定 `PS2X_ENABLE_FAST_MATH` 時才加 `/fp:fast`，對 clang-cl 不加 `/Qspectre-`。
+- **profile 一定要寫到磁碟**：runtime、手把程式與兩個附帶的 runner 都用 `std::_Exit` 結束，會跳過 profile 寫出。`ps2x::pgoFlush()`（`ps2_pgo.h`）先寫出 profile，在非儀器化建置中什麼都不做。`PS2_EXIT_AFTER_SECONDS`／`PS2_EXIT_AFTER_FIELDS` 在主機秒數或客體場數到達後正常結束，讓訓練執行自行停止。
+- **換了 profile 就會生效**：Ninja 不追蹤 profile 檔的內容。`build_all.ps1` 傳入以 SHA-256 命名的副本，所以新 profile 會讓全部重編，同一份 profile 再建置則什麼都不重編。
+- **工具**：
+  - `tools/fetch_llvm.py`：下載鎖定版本的 LLVM 23.1.5 Windows 套件，核對大小與 SHA-256，只把建置需要的部分解壓到 `third_party\_llvm\`。
+  - `tools/pgo/pgo_train.py`，共四個指令：
+    - `run`：依 TOML 或 JSON 檔中的工作量訓練，隱藏視窗、清乾淨環境、有逾時，並寫出收據。
+    - `merge`：依權重合併 profile。
+    - `report`：列出最熱的函式。
+    - `check`：計算 `-Pgo use` 建置記錄中不相符的函式數。
+  - `tools/perf/ab_cpu.py`：兩個版本同時跑在不重疊的兩半核心上，每對交換，回報各執行緒 CPU 與遊戲幀/秒。
+  - `tools/perf/cpu_cap.py`：現在會回讀 Job Object 的限制。
+  - 範本放在 `examples/pgo/`。
+- **CI**：手動觸發的 `ps2x-tests.yml` 分 `msvc`、`clang`、`clang-pgo` 三個工作；`clang-pgo` 以 `ps2x_tests` 當工作量跑完整流程。`neutral-base.yml` 在 Windows 上執行 `tests.test_pgo_train`。
+- **測試**：新增 2 項 `ps2x_tests`（非儀器化建置中的 `pgoFlush`、exit-after 設定），以及 `tests/test_pgo_train.py`。`tools/new_port.py` 優先找 clang 建置的工具。
+- **這裡沒做的**：本庫沒有訓練任何遊戲。PGO.zh-TW.md §1 的數字來自各移植，各自在自己的場景與電腦上量測。
+
+## 34. 光碟搜尋結果、不阻塞 IOP 的 IOP→EE RPC，以及 exec 的後續修正（2026-12-08）
+
+2026-12-08 這一輪剩下的 Windows 修正。vendored 的修改收在上游補丁 #26（`patches/PS2Recomp_p5_fixes_20261208.diff`）。
+
+- **`sceCdSearchFile` 的結果**：EE 端 stub、IOP `cdvdman` import 與 `CDVDFSV` 模組，三處填 `sceCdlFILE` 的方式都不同。stub 與 import 寫的是搜尋用的名稱（轉大寫、去掉 `;1`），沒有日期；`CDVDFSV` 只寫磁區與大小。現在光碟映像上的檔案三處都用 `packCdlFile`（`ps2_disc_image.h`），和 ps2sdk 的 `CD_cachefile` 填法相同：
+  - `name` 是光碟上記錄的 ISO 9660 識別名，含 `;1`，大小寫不變。**行為改變**：原本拿搜尋字串（不含 `;1`）比對名稱的遊戲，現在看到的是光碟上的寫法，和 PS2 實機一樣。
+  - `date[1..7]` 依序是目錄記錄的秒、分、時、日、月、年（little-endian，1900 + 記錄的年份）。`date[0]` 照舊：目錄是 2，檔案是 0。
+  - `CDVDFSV` 會把整個結構寫進回覆，也寫進請求指定的 EE 位址（偏移 `0x124`）。
+
+  從主機資料夾提供的檔案沒有目錄記錄，名稱維持舊寫法，也沒有日期。
+- **不阻塞 IOP 的 IOP→EE RPC**：在執行緒化 IOP 下，IOP 執行緒呼叫 EE 伺服器的 `sceSifCallRpc` 會佔著 IOP 等 EE 執行緒，最多 250 ms：期間其他 IOP 執行緒、中斷、計時器都不會跑；需要 IOP 的 EE 伺服器只能等逾時才結束這次等待。`IopHost` 新增 `beginEeRpcCall`、`pollEeRpcCall`、`forgetEeRpcCall`；`PS2IopHostAdapter` 把呼叫放進同一個佇列後立刻返回。NOWAIT 的呼叫者繼續執行；等待模式的呼叫者像實機一樣睡到回覆抵達，IOP 照常運作。IOP 排程器會輪詢進行中的呼叫：寫入回覆、喚醒呼叫者、執行結束函式；回覆抵達也會結束 IOP 的閒置區段。這條路沒有逾時：EE 執行了它、exec 之後判它失敗、或執行緒化 IOP 停止時才結束。IOP 重設時會交還仍在進行的呼叫（尚未開始的不會再執行）。沒有覆寫新函式的 host、沒有執行緒化 IOP 的 host，以及在任何 IOP 執行緒之外（模組進入點）發出的等待模式呼叫，仍走會阻塞的 `callEeRpcServer`。
+- **跨 exec 的已投遞 IOP→EE 呼叫**：`ExecPS2`／`LoadExecPS2` 之前投遞的呼叫指向舊程式的伺服器。`EeScheduler` 會計算 exec 次數（`execGeneration()`，atomic）；每個投遞的呼叫記下當時的次數，排空時判舊程式的呼叫失敗，不執行它。
+- **`ExecPS2` 偵測不到的情況**已寫進文件（[GAME_PORTING.md](docs/GAME_PORTING.md) §6 與程式註解）：載入位址和開機 ELF 重疊、又沒有 overlay 映像的程式，會執行開機 ELF 的函式。這種程式要重新編成 overlay 映像。
+- **工具**：`tools/perf/ab_cpu.py --no-exit-after a|b` 可以量測早於 `PS2_EXIT_AFTER_*` 的建置（通常就是移植目前發布的那一版）：過了 `exit_after_seconds` 從外部停掉它；CPU 取樣窗口完整、且有印 `[fps]` 行，這次執行就算數。之前這種基準永遠被判為無效。
+- **文件**：[SYNC_TO_PORT.zh-TW.md](docs/SYNC_TO_PORT.zh-TW.md) §2.3 說明怎麼用帶上下文的 diff（`git diff -U3`、`git apply --reject`）把基底的單一改動帶進移植；`patches/` 裡的零上下文補丁只適用於鎖定的上游版本，套在移植的樹上會把區塊放錯位置。[PGO.zh-TW.md](docs/PGO.zh-TW.md) §3.2 指引較舊基底的移植去看那一節。
+- **測試**：`IOP sceSifCallRpc to a threaded EE host does not block the IOP`（NOWAIT、等待中的執行緒、重設）；已投遞 RPC 測試加上跨 `resetForExec` 的過期呼叫，以及輪詢、forget、關閉投遞三種情況；三個光碟搜尋測試檢查識別名與日期；`PS2_EXEC_TRUSTED_CRC32` 解析；`ab_cpu.py` 參數檢查。
+
+## 35. Sanitizer 測試在 Windows 上用 clang-cl 執行（2026-12-08）
+
+14 個以 AddressSanitizer、UBSan 編譯 C++ fixture 的 Python 測試原本只支援 `g++`。所以在主要維護的 Windows 上它們一律跳過，只在 Linux 的 `headless` job 執行。現在改經 `tests/cxx.py` 編譯：Linux 照舊用 `g++`，指令不變；Windows 用 `clang-cl`，`-fsanitize` 檢查相同。vendored 原始碼沒有改動，因此沒有新的上游補丁。
+
+- **`tests/cxx.py`**：依序從 `PS2X_LLVM_DIR`、`tools/fetch_llvm.py` 的資料夾、PATH、LLVM 預設安裝位置找編譯器（`PS2X_TEST_CXX` 可指定），並翻譯 `g++` 指令。它還負責三件事：
+  - 依 sanitizer 執行庫選對應的 C 執行庫；
+  - 以完整路徑連結 LLVM 的執行庫，避免連到 Visual Studio 自帶資料夾裡的舊版副本；
+  - 把 ASan DLL 複製到執行檔旁。
+
+  Windows 上的差異列在 [tests/README.md](tests/README.md)：沒有 UBSan `vptr`、沒有 LeakSanitizer、沒有 POSIX 堆疊上限的測試。
+- **CTest 與 CI**：`tests/CMakeLists.txt` 找到 clang-cl 時，把每個測試登記為 `sanitizers-<suite>`；找不到編譯器時判為失敗，而不是跳過。`windows-boundaries` 會下載 LLVM 23.1.5（有快取）並執行它們，所以會擋下合併的 job 現在也涵蓋這些測試。Linux 的 `headless` job 照舊用 `g++` 執行，但不會讓整個 run 失敗。
+- **實際執行後找到的 fixture 問題**（用 `g++` 時同樣存在）：
+  - IPU runner fixture 跟不上目前的 generic runner：stub runtime 缺 `setMissesFile`，fixture 也沒連結 `ps2x::pgoFlush`。現在改為編譯正式的 `ps2_pgo.cpp`。
+  - 複製進 fixture 的 UTF-8 原始碼，現在一律以 UTF-8 讀寫。
+  - input fixture 補齊 `ps2_pad.cpp` 呼叫到的東西：Windows 上連結 `user32`，所有平台都連結 `ps2_pgo.cpp`。
+  - `test_pnach`、`test_new_port`、`test_pgo_train` 拿暫存目錄和工具印出的路徑比對之前，先把暫存目錄 resolve。GitHub 的 Windows runner 上 `TEMP` 是 8.3 短路徑。這是本次修改第一次跑 CI 時發現的。
+  - MiniTest 閘門改以 UTF-8 解讀驗證程式的報告。

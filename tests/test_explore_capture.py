@@ -49,8 +49,8 @@ class ExploreCaptureTests(unittest.TestCase):
 
             toml_out = explore_capture.format_misses(main_only, "toml")
             self.assertIn("entry_points = [", toml_out)
-            self.assertIn("0x00123400,", toml_out)
-            self.assertIn("0x00123450,", toml_out)
+            self.assertIn('"0x00123400",', toml_out)
+            self.assertIn('"0x00123450",', toml_out)
 
             json_out = json.loads(explore_capture.format_misses(merged, "json"))
             self.assertEqual(len(json_out), 3)
@@ -194,6 +194,93 @@ class ExploreCaptureTests(unittest.TestCase):
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["timed_out"])
             self.assertEqual(summary["unique_misses"], 1)
+
+            # --fail-on-misses turns recorded misses into exit code 3.
+            rc_misses = explore_capture.main(
+                ["run", "--runner", sys.executable, "--runner-arg", str(sleeper), "--out", str(out_dir),
+                 "--timeout", "0.4", "--fail-on-misses"]
+            )
+            self.assertEqual(rc_misses, 3)
+
+    def test_run_subcommand_reports_a_failed_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            crasher = Path(tmp) / "crasher.py"
+            crasher.write_text("import sys\nprint('[ee] fatal')\nsys.exit(5)\n", encoding="utf-8")
+            out_dir = Path(tmp) / "crash_session"
+            rc = explore_capture.main(
+                ["run", "--runner", sys.executable, "--runner-arg", str(crasher), "--out", str(out_dir), "--timeout", "10"]
+            )
+            self.assertEqual(rc, 1)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["runner_failed"])
+            self.assertEqual(summary["exit_code"], 5)
+
+    def test_apply_misses_adds_main_elf_targets_to_recomp_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            misses = Path(tmp) / "misses.txt"
+            misses.write_text(
+                "0x00123450 caller=0x00100008 source=0x00100000 module=- hits=3\n"
+                "0x00123400 caller=0x00100028 source=0x00100020 module=- hits=2\n"
+                "0x00100000 caller=0x00100028 source=0x00100020 module=- hits=1\n"
+                "0x00400020 caller=0x00100018 source=0x00100010 module=ovl_a hits=1\n",
+                encoding="utf-8",
+            )
+            config = Path(tmp) / "recomp.toml"
+            original = (
+                "# port config\r\n"
+                "[general]\r\n"
+                'input = "game.elf"\r\n'
+                "entry_points = [\r\n"
+                '  "main@0x00100000", # boot\r\n'
+                '  "0x00200000"\r\n'
+                "]\r\n"
+                "\r\n"
+                "[patches]\r\n"
+                "entry_points = 1\r\n"
+            )
+            config.write_bytes(original.encode("utf-8"))
+
+            rc_dry = explore_capture.main(["apply-misses", str(config), str(misses), "--dry-run"])
+            self.assertEqual(rc_dry, 0)
+            self.assertEqual(config.read_bytes(), original.encode("utf-8"), "dry run leaves the file alone")
+
+            marker = Path(tmp) / "rebuilt.txt"
+            rebuild = f'"{sys.executable}" -c "open(r\'{marker}\', \'w\').write(\'ok\')"'
+            rc = explore_capture.main(["apply-misses", str(config), str(misses), "--rebuild-cmd", rebuild])
+            self.assertEqual(rc, 0)
+            self.assertTrue(marker.is_file(), "rebuild command ran")
+            text = config.read_bytes().decode("utf-8")
+            self.assertNotIn("\n", text.replace("\r\n", ""), "CRLF line endings kept")
+            self.assertIn('"0x00123400",', text)
+            self.assertIn('"0x00123450",', text)
+            self.assertIn('"main@0x00100000", # boot', text, "existing items and comments kept")
+            self.assertNotIn('"0x00100000"', text, "an address already named in entry_points is not added again")
+            self.assertNotIn("0x00400020", text, "overlay misses are left to the overlay's config")
+            self.assertIn("[patches]\r\nentry_points = 1", text, "other tables untouched")
+            try:
+                import tomllib
+            except ImportError:
+                tomllib = None
+            if tomllib is not None:
+                parsed = tomllib.loads(text)
+                self.assertEqual(
+                    sorted(parsed["general"]["entry_points"]),
+                    sorted(["main@0x00100000", "0x00200000", "0x00123400", "0x00123450"]),
+                )
+
+            rc_again = explore_capture.main(["apply-misses", str(config), str(misses)])
+            self.assertEqual(rc_again, 0)
+            self.assertEqual(config.read_bytes().decode("utf-8"), text, "second apply adds nothing")
+
+            # A [general] table without entry_points gets one; a failing rebuild command is reported.
+            bare = Path(tmp) / "bare.toml"
+            bare.write_text('[general]\ninput = "game.elf"\n', encoding="utf-8")
+            rc_fail = explore_capture.main(
+                ["apply-misses", str(bare), str(misses), "--rebuild-cmd", f'"{sys.executable}" -c "raise SystemExit(4)"']
+            )
+            self.assertEqual(rc_fail, 4)
+            self.assertIn('entry_points = [', bare.read_text(encoding="utf-8"))
+            self.assertIn('"0x00100000",', bare.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

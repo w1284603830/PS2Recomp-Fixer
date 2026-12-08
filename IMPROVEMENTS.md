@@ -505,3 +505,166 @@ sticks, configuration and motor requests. `PS2_PAD2_CONNECTED=1` exposes a neutr
   `windows-boundaries`, and added a dedicated `windows-iop` job that configures, builds, and runs all 9 standalone
   `ps2xIOP` CTest suites without external downloads. Added `PUBLIC /utf-8` on MSVC in `ps2xIOP/CMakeLists.txt` (patch #23)
   so standalone IOP builds handle Unicode filename fixtures identically across all Windows locales.
+
+
+## 32. Review fixes for Phases 4A–4C (2026-12-08)
+
+A review of the Phase 4A–4C work and its merge found these problems. Upstream patch #24
+(`patches/PS2Recomp_review_fixes_20261208.diff`) holds the vendored changes.
+
+- **IOP-to-EE RPC from the IOP thread**: a posted call that timed out after 250 ms stayed queued, so the EE ran the
+  server later anyway and an IOP-side retry ran it twice. Each call now has a state (queued, running, done, abandoned).
+  On timeout a queued call is withdrawn and never runs; a running one finishes, but its reply is dropped. If a server
+  leaves through an exception (an exec or a dispatcher transfer), only its own call fails. The calls queued behind it
+  go back to the front of the queue with a new wake-up, where before the whole batch was lost. Test:
+  `IOP->EE RPC posted from the IOP thread ...` (`IopThreadScopeForTests` marks the test thread as the IOP thread).
+- **Exec reset and the IOP wake-up**: `EeScheduler::resetForExec` clears every queued event, including the threaded
+  IOP's wake-up for work it had already posted. The IOP posts a new one only after a drain, so IOP-to-EE commands
+  stopped after the first `LoadExecPS2`. The exec reset now re-arms the wake-up.
+- **Old program state across an exec**: the previous program's SIF command handlers and buffers, its SIF packet slots
+  (held by guest invocations that the reset drops) and its EE RPC servers and clients are now forgotten. An IOP-to-EE
+  call or command can no longer reach an address in RAM that the new program has replaced. SIF registers stay, because
+  an EE exec does not reboot the IOP.
+- **`LoadExecPS2` / `ExecPS2` code check**: the runtime only runs code recompiled ahead of time, but `LoadExecPS2`
+  loaded any valid ELF and then ran the boot ELF's functions over it. It now stages the load and accepts the ELF only
+  if one of these holds:
+  - A registered overlay image matches the staged bytes at the entry.
+  - The ELF is the boot ELF itself (same file CRC32).
+  - The ELF's CRC32 was declared with `PS2Runtime::trustExecElfCrc32` or `PS2_EXEC_TRUSTED_CRC32`, and the function
+    table has the entry.
+
+  Otherwise it refuses with a message that names these options, before EE RAM changes. `ExecPS2` refuses an entry with
+  no function instead of resetting the old program first. Test: `exec refuses code that was not recompiled ...`.
+- **`CDVDFSV` read errors**: a failed disc read returned zero-filled sectors as a success. Readable leading sectors are
+  delivered, the transfer stops at the first failing sector, and `sceCdGetError` reports `SCECdErREAD` (`0x30`), or
+  `SCECdErNODISC` (`0x12`) without a disc, until the next N-command.
+- **ROMVER region**: Korean serials (`SLKA`/`SCKA`) mapped to `'K'`, a letter PCSX2's `BiosTools.cpp` does not know
+  (it reads as region 0, Japan). They now map to the Asia zone `'H'`, like `SLAJ`/`SCAJ`.
+- **Provenance**: `ps2_romdir.cpp` and `cdvdfsv.cpp` now name their source (exoteric33/ps2-native-recomp `f6d3068`,
+  MIT), as `THIRD_PARTY.md` already did.
+- **Tools**:
+  - `explore_capture.py merge-misses --format toml` printed integers, but `ps2_recomp` reads `entry_points` as
+    strings. It now prints `"0xADDR"`.
+  - New `apply-misses` adds the main ELF's misses to `recomp.toml` and can run a rebuild command.
+  - `run` now returns a meaningful exit code (and `--fail-on-misses`); before, it always returned 0.
+  - `run_ps2autotests.py` gains `--prepare-cmd`: a static recompiler cannot run arbitrary test ELFs through one
+    prebuilt runner.
+  - On Windows, quoted executable paths in `--runner-cmd` templates no longer keep their quotes.
+- **CI**:
+  - The 2026-12-07 run failed in two places:
+    - `windows-boundaries`: the Windows runner's `core.autocrlf=true` checkout turned the LF patch series into
+      "corrupt patch", and `test_disc_tools` required a `chdunpack` binary.
+    - `headless`: also no `chdunpack` binary.
+  - `.gitattributes` now checks out `patches/*.diff` and `third_party/src/PS2Recomp/**` byte for byte.
+  - The native `chdunpack` tests skip when the binary was not built. `windows-boundaries`, which builds it, sets
+    `PS2_REQUIRE_CHDUNPACK=1` so that a missing binary still fails there.
+  - The full `ps2x_tests` build was planned as a CI job but never added. It is now the manual workflow
+    `.github/workflows/ps2x-tests.yml`, which runs `fetch_deps.ps1` then `build_all.ps1` with the same test gate. It does
+    not run on push.
+
+## 33. clang-cl release route with PGO and ThinLTO (2026-12-08)
+
+The ports built on this base ship their runtime compiled with clang-cl and lld-link 23.1.5 and a profile trained on
+the game (PGO), but the base itself only built with MSVC and had no way to train or check a profile. Upstream patch #25
+(`patches/PS2Recomp_clang_pgo_20261208.diff`) holds the vendored changes; the guide is [docs/PGO.md](docs/PGO.md)
+([繁體中文](docs/PGO.zh-TW.md)).
+
+- **Build**: `build_all.ps1` now builds PS2Recomp with clang-cl by default (`-Toolchain clang`), with Ninja and the
+  flags the ports ship with (no `CMAKE_BUILD_TYPE`, `/O2 /DNDEBUG -msse4.1`). Without LLVM it stops and says how to get
+  it, instead of switching compilers; `-Toolchain msvc` keeps the Visual Studio build. New options: `-LlvmDir`,
+  `-Pgo off|generate|use`, `-PgoProfile`, `-Lto off|runtime|all`. Each kind of build has its own folder
+  (`build\clang[-pgogen|-pgo][-lto-<mode>]\ps2recomp`, MSVC `build\ps2recomp`). `kzvu.lib` and `pcsx2gs.dll` stay MSVC.
+- **CMake** (`cmake/PS2XClangRelease.cmake`): the `-msse4.1` clang needs for the runtime's SSE4.1 intrinsics, the
+  profile runtime found through clang's resource directory, `PS2X_PGO`, `PS2X_PGO_PROFILE`, `PS2X_LTO`,
+  `PS2X_LTO_JOBS`. With a profile the out-of-date and unprofiled warnings stay on so the build log can be checked.
+  `ReleaseMode.cmake` no longer adds `/fp:fast` unless `PS2X_ENABLE_FAST_MATH` is set, and gives clang-cl no
+  `/Qspectre-`.
+- **A profile must reach the disk**: the runtime, the pad code and both bundled runners leave through `std::_Exit`,
+  which skips the profile writer. `ps2x::pgoFlush()` (`ps2_pgo.h`) writes it first and does nothing in other builds.
+  `PS2_EXIT_AFTER_SECONDS` / `PS2_EXIT_AFTER_FIELDS` stop a run cleanly after host seconds or guest fields, so training
+  runs end by themselves.
+- **A changed profile is used**: Ninja does not track the profile file's content. `build_all.ps1` passes a copy named
+  after its SHA-256, so a new profile rebuilds everything and the same profile again rebuilds nothing.
+- **Tools**:
+  - `tools/fetch_llvm.py` downloads the pinned LLVM 23.1.5 Windows package, checks its size and SHA-256 and unpacks
+    the subset a build needs to `third_party\_llvm\`.
+  - `tools/pgo/pgo_train.py` has four commands. `run` trains on the workloads of a TOML or JSON file: hidden, with a
+    clean environment, a timeout and a receipt. `merge` combines the profiles with weights. `report` lists the
+    hottest functions. `check` counts mismatched functions in a `-Pgo use` build log.
+  - `tools/perf/ab_cpu.py` runs two builds at the same time on disjoint CPU halves, swapped between pairs, and
+    reports per-thread CPU and game frames/s.
+  - `tools/perf/cpu_cap.py` now reads its Job Object limits back.
+  - Templates are in `examples/pgo/`.
+- **CI**: the manual `ps2x-tests.yml` runs three jobs: `msvc`, `clang` and `clang-pgo`. The `clang-pgo` job runs the
+  whole loop with `ps2x_tests` as the workload. `neutral-base.yml` runs `tests.test_pgo_train` on Windows.
+- **Tests**: 2 new `ps2x_tests` cases (`pgoFlush` outside an instrumented build, the exit-after limits), and
+  `tests/test_pgo_train.py`. `tools/new_port.py` finds the clang-built tools first.
+- **Not done here**: no game was trained in this repository. The numbers in PGO.md §1 come from the ports, each
+  measured on its own scene and PC.
+
+## 34. Disc search results, IOP-to-EE RPC without blocking the IOP, and exec follow-ups (2026-12-08)
+
+The remaining Windows fixes of the 2026-12-08 round. Upstream patch #26 (`patches/PS2Recomp_p5_fixes_20261208.diff`)
+holds the vendored changes.
+
+- **`sceCdSearchFile` results**: the EE stub, the IOP `cdvdman` import and the `CDVDFSV` module filled `sceCdlFILE`
+  three different ways. The stub and the import wrote the searched name, upper-cased and without `;1`, and no date;
+  `CDVDFSV` wrote only the sector and the size. For a file on a disc image all three now use `packCdlFile`
+  (`ps2_disc_image.h`), which fills the structure as ps2sdk's `CD_cachefile` does:
+  - `name` is the ISO 9660 identifier as the disc stores it, `;1` included, case unchanged. **Behaviour change**: a
+    game that compared the name with the searched string without `;1` now sees the disc's spelling, as on a PS2.
+  - `date[1..7]` are the record's second, minute, hour, day, month and year (little-endian, 1900 + the recorded year).
+    `date[0]` stays 2 for a directory and 0 for a file.
+  - `CDVDFSV` writes the whole structure to the reply and to the EE address in the request (offset `0x124`).
+
+  A file served from a host folder has no directory record and keeps the old name and no date.
+- **IOP-to-EE RPC without blocking the IOP**: with the threaded IOP, an IOP thread's `sceSifCallRpc` to an EE server
+  waited for the EE thread, up to 250 ms, while it held the IOP: no other IOP thread, interrupt or timer ran, and an
+  EE server that needed the IOP could only end the wait by timing out. `IopHost` gains `beginEeRpcCall`,
+  `pollEeRpcCall` and `forgetEeRpcCall`; `PS2IopHostAdapter` puts the call on the same queue and returns at once.
+  A NOWAIT caller goes on; a wait-mode caller sleeps until the reply, as on hardware, while the IOP keeps running.
+  The IOP scheduler polls the calls in flight, writes the reply, wakes the caller and runs the end function; a reply
+  also ends an idle stretch. No timeout applies: the call ends when the EE runs it, fails it after an exec, or the
+  threaded IOP stops. An IOP reset gives the calls still out back (a call not yet started never runs). Hosts that do
+  not override the new functions, a host without the threaded IOP, and a wait-mode call from outside any IOP thread
+  (a module entry) keep the blocking `callEeRpcServer`.
+- **Posted IOP-to-EE calls across an exec**: a call posted before `ExecPS2`/`LoadExecPS2` named a server of the old
+  program. `EeScheduler` counts execs (`execGeneration()`, atomic); each posted call records the count and the drain
+  fails a call from an earlier program instead of running it.
+- **What `ExecPS2` cannot detect** is now documented ([GAME_PORTING.md](docs/GAME_PORTING.md) §6 and the code): a
+  program loaded over the boot ELF's own addresses with no overlay image runs the boot ELF's functions. Recompile such
+  a program as an overlay image.
+- **Tools**: `tools/perf/ab_cpu.py --no-exit-after a|b` measures a build from before `PS2_EXIT_AFTER_*`, usually the
+  one a port ships today: it is stopped from outside once `exit_after_seconds` have passed and its run counts when the
+  CPU window is full and it printed `[fps]` lines. Without it such a baseline was always reported invalid.
+- **Docs**: [SYNC_TO_PORT.md](docs/SYNC_TO_PORT.md) §2.3 shows how to take one base change into a port with a
+  context diff (`git diff -U3`, `git apply --reject`); the zero-context patches in `patches/` only apply to the pinned
+  upstream and misplace hunks in a port's tree. [PGO.md](docs/PGO.md) §3.2 points ports on an older base there.
+- **Tests**: `IOP sceSifCallRpc to a threaded EE host does not block the IOP` (NOWAIT, a waiting thread, reset); the
+  posted-RPC test gains a stale call across `resetForExec` and the poll/forget/turn-off cases; the three disc-search
+  tests check the identifier and the date; `PS2_EXEC_TRUSTED_CRC32` parsing; `ab_cpu.py` argument checks.
+
+## 35. The sanitizer suites run on Windows with clang-cl (2026-12-08)
+
+The 14 Python suites that compile C++ fixtures with AddressSanitizer and UBSan were `g++` only, so on Windows, the
+maintained target, they were skipped and ran only in the Linux `headless` job. They now go through `tests/cxx.py`:
+`g++` on Linux, unchanged, and `clang-cl` on Windows with the same `-fsanitize` checks. No vendored source changed; there
+is no new upstream patch.
+
+- **`tests/cxx.py`** finds the compiler (`PS2X_LLVM_DIR`, `tools/fetch_llvm.py`'s folder, PATH, the default LLVM
+  install; `PS2X_TEST_CXX` picks one) and translates the `g++` command. It picks the C runtime each sanitizer runtime
+  needs, links LLVM's runtime libraries by full path instead of the older copies in Visual Studio's own folder, and
+  copies the ASan DLL next to the executable. [tests/README.md](tests/README.md) lists what differs on Windows: no UBSan
+  `vptr`, no LeakSanitizer, and no POSIX stack-limit case.
+- **CTest and CI**: `tests/CMakeLists.txt` registers each suite as `sanitizers-<suite>` when it finds clang-cl, and makes
+  a missing compiler a failure there. `windows-boundaries` fetches LLVM 23.1.5 (cached) and runs them, so the job that
+  gates now also covers these suites. The Linux `headless` job still runs them with `g++` and does not fail the run.
+- **Fixture fixes found by running them**, which also apply to `g++`:
+  - The IPU runner fixture did not build against the current generic runner. Its stub runtime lacked
+    `setMissesFile`, and the fixture did not link `ps2x::pgoFlush`. It now compiles the production `ps2_pgo.cpp`.
+  - The UTF-8 sources copied into fixtures are read and written as UTF-8.
+  - The input fixture links what `ps2_pad.cpp` calls: `user32` on Windows, `ps2_pgo.cpp` everywhere.
+  - `test_pnach`, `test_new_port` and `test_pgo_train` resolve their temporary directory before comparing it with a
+    path a tool printed. On GitHub's Windows runners `TEMP` is an 8.3 short path. This was found by this change's
+    first CI run.
+  - The MiniTest gate decodes the validator's report as UTF-8.

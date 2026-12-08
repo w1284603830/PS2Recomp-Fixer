@@ -1,0 +1,13 @@
+# Self-test workload for the PGO loop: the instrumented ps2x_tests program instead of a game. It exercises the whole
+# loop (build_all.ps1 -Toolchain clang -Pgo generate, pgo_train.py run / merge, -Pgo use, pgo_train.py check) on a
+# machine without game files, as the ps2x-tests workflow does. The profile it makes trains the unit tests, not a
+# game: it is no use for a port's release build. Paths are relative to this file. docs/PGO.md
+[train]
+exe = "../../build/clang-pgogen/ps2recomp/ps2xTest/ps2x_tests.exe"
+min_workloads = 1
+
+[[workload]]
+id = "ps2x_tests"
+description = "runtime unit tests (the program ends by itself; 24 named known failures give exit code 24)"
+require_exit_after = false
+timeout = 900
