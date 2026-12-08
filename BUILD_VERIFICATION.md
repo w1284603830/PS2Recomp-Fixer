@@ -16,8 +16,18 @@ CMake), on the working tree before commit, with the pinned dependencies already 
     includes patch parity 24/24.
 - Checked by hand: a clean clone of the commit made with `core.autocrlf=true`, the Git for Windows and GitHub Windows
   runner default, passes `test_upstream_patch`. Before `.gitattributes` it failed with "corrupt patch".
+- clang-cl, after the commit (`15162c5`): LLVM 23.1.5 (the official Windows tarball, not on PATH) with Ninja, in
+  `build/clangcl-review`. The flags are the ones the game ports ship with: no `CMAKE_BUILD_TYPE`,
+  `/O2 /DNDEBUG -msse4.1 -Wno-everything`, `kzvu.lib` from MSVC.
+  - All 321 targets built. `ps2x_tests` 497 / 473 / 24 named exceptions, IOP 9/9, GS cache 45/45: the same as MSVC.
+  - `tools/perf/isa_scan.py` over the clang-built libraries (`ps2_runtime`, `ps2_iop`, `ps2_test_lib`, recompiler,
+    analyzer, fmt, libdwarf, raylib): no AVX, AVX2 or POPCNT. The BMI hits are all `tzcnt` encoded as `F3 0F BC`
+    (`rep bsf`), which runs as `bsf` on CPUs without BMI1. The linked runner still shows 153 AVX / 108 AVX2 hits (MSVC
+    build: 163 / 123). None of them comes from a clang-built library; they were not checked address by address.
+  - Phase 0's acceptance list asked for "VS 2022 and Ninja + clang-cl"; its Ninja rows (`build/phase0/verification.md`)
+    used MSVC `cl`. This is the first clang-cl build of the Phase 0–4C code.
 - Not verified:
-  - The Linux `headless` job: there is no g++, clang, WSL distro or Docker on this machine. Its 199 g++ suites have only
+  - The Linux `headless` job: there is no g++, WSL distro or Docker on this machine. Its 199 g++ suites have only
     been reviewed statically against this change.
   - The new manual `ps2x-tests.yml` workflow: it needs a push to run.
   - No game was run.

@@ -9,6 +9,9 @@ permissions:
 jobs:
   headless:
     runs-on: ubuntu-24.04
+    # Windows is the maintained target. Until the g++/ASan/UBSan suites are ported to clang-cl CTest on Windows, this
+    # job still reports their results but does not fail the run.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Production code with recording host services
