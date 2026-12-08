@@ -37,6 +37,14 @@ before claiming anything. Source changes are tagged `[Fixer]`.
   when SSE4.1 is missing, instead of an illegal-instruction crash.
 - SDE artifact: under `-wsm` every DXGI `Present` fails ("OSXAVE BIT IS NOT SET"), even in a 60-line D3D11 program.
   Test that chip with the CPU raster (`PS2_GS_TEST_OPEN_FAIL=1`).
+- The clang-cl route keeps this baseline. A port's clang-cl + PGO build, made by following [PGO.md](PGO.md), ran
+  900 s under SDE 10.13.1 `-wsm -chip_check WESTMERE` with the CPU raster, with 0 violations (2026-12-08):
+  - It got through boot, every IRX module, the memory-card module and the first IPU data, and ended in the same
+    state as the port's earlier release build in the same run.
+  - A positive control (one `vpaddd ymm`) was stopped.
+  - `isa_scan.py` counts the same AVX, AVX2 and BMI hits in both builds.
+
+  This covers boot only. The first 3D scene still needs the kzvu tests above.
 
 ## 2. GPU, GS host service and presentation
 
@@ -105,7 +113,9 @@ microVU output ~6 %, memory/DMA ~4 %, GIF/VIF ~3 %.
 - **Compiler and profile.** The largest single gain was not a source change: clang-cl with a profile trained on the
   port (PGO) took the game thread from 43.3 % to 28.1 % of a core in this port's measured scene (clang-cl alone
   −20 %, the profile a further −19 %), with the same sources. The clang route builds the runtime with `-Lto runtime`
-  the way MSVC uses `/LTCG` above. Procedure, workloads and checks: [PGO.md](PGO.md).
+  the way MSVC uses `/LTCG` above. Procedure, workloads and checks: [PGO.md](PGO.md). Rebuilding the same port by
+  following PGO.md alone gave the same frame rate as its hand-built release. The comparison ran with no cap and at
+  0.5 and 0.35 logical CPUs, with 4 swapped pairs at each setting.
 - **Do not `__forceinline` the per-instruction helpers** into generated code. On a 32k-line generated function:
 
   | Header variant | Stack frame | Instructions |

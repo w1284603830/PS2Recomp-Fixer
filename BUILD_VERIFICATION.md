@@ -1,5 +1,31 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, the PGO route on a real port: weak-host A/B and an old-CPU check:** the first port in
+[PGO.md](docs/PGO.md) §1. It was rebuilt from its own sources with this base's route alone: the
+`PS2X_PGO=GENERATE` build, `pgo_train.py run` / `merge` / `check` over its 4 workloads, then `PS2X_PGO=USE`. This
+was done on a test copy; the deployed game was only read.
+- `tools/perf/ab_cpu.py`, 4 swapped pairs on disjoint CPU halves, one 3D fight workload, a 50 s sample. The baseline
+  is the port's hand-built clang-cl + PGO release. It predates `PS2_EXIT_AFTER_*`, so it ran with `--no-exit-after`.
+
+  | CPU cap (Job Object) | Release fps | Rebuilt fps | Game-thread CPU, release → rebuilt |
+  | --- | --- | --- | --- |
+  | none | 28.68 | 28.70 | 27.23% → 27.68% |
+  | 0.5 | 23.47 | 23.45 | 20.77% → 20.50% |
+  | 0.35 | 16.12 | 15.57 | 11.35% → 10.78% |
+
+  - Under a cap the game is CPU bound. The per-pair fps differences straddle zero: at 0.35 they average −0.55, with
+    a paired t of about −0.8.
+  - The rebuilt build reproduces the hand-built one. It is not faster.
+- Old CPU: Intel SDE 10.13.1, `-wsm -chip_check WESTMERE`, CPU raster (`PS2_GS_TEST_OPEN_FAIL=1`), game window hidden.
+  - A positive control that executes one `vpaddd ymm` was stopped (`SDE-ERROR`). The same program without it
+    finished.
+  - Both builds ran 900 s with **0 violations**. Each got through boot, all 8 IRX modules, the memory-card module and
+    the first IPU data, and ended in the same EE thread state.
+  - `tools/perf/isa_scan.py` counts the same hits in both executables: AVX 159, AVX2 114, BMI 44, AES 20.
+- Not verified:
+  - Boot coverage only under SDE: no 3D scene and no VU1 program ran there.
+  - D3D11 presentation on a real Westmere CPU (the SDE `-wsm` DXGI artifact), and physical old or low-end hardware.
+
 **2026-12-08, the sanitizer suites on Windows with clang-cl (`maint/20261208-review-fixes`, after `d0e575a`):**
 [IMPROVEMENTS.md](IMPROVEMENTS.md) section 35. Same machine as the entries below: VS 2022 Build Tools with its CMake,
 LLVM 23.1.5 from `PS2X_LLVM_DIR`, no `g++`. No vendored source changed, so `ps2x_tests` and the IOP suites were not

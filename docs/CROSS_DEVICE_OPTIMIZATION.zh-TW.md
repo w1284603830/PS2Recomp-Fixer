@@ -35,6 +35,13 @@ SLPS-25529）、一台電腦（i5-12400F、RTX 3080、Windows 10）上實作並�
   非法指令崩潰。
 - SDE 的假象：`-wsm` 下任何 DXGI `Present` 都會失敗（「OSXAVE BIT IS NOT SET」），連 60 行的 D3D11 小程式也一樣。
   這個晶片要用 CPU 光柵化測（`PS2_GS_TEST_OPEN_FAIL=1`）。
+- clang-cl 路線維持同一個基準。一個移植照 [PGO.zh-TW.md](PGO.zh-TW.md) 建出的 clang-cl + PGO 版本，以 CPU 光柵化在
+  SDE 10.13.1 `-wsm -chip_check WESTMERE` 下跑 900 秒，0 次違規（2026-12-08）：
+  - 跑過開機、所有 IRX 模組、記憶卡模組與第一批 IPU 資料，最後停在和同一次測試中該移植舊正式版相同的狀態。
+  - 陽性對照（一條 `vpaddd ymm`）被攔下。
+  - `isa_scan.py` 在兩個版本數到的 AVX、AVX2、BMI 數量相同。
+
+  這只涵蓋開機，第一個 3D 畫面仍要靠上面的 kzvu 測試。
 
 ## 2. GPU、GS 主機服務與呈現
 
@@ -95,7 +102,8 @@ SLPS-25529）、一台電腦（i5-12400F、RTX 3080、Windows 10）上實作並�
 - **編譯器與 profile。** 單項最大的改善不是改原始碼：同一份原始碼改用 clang-cl，並以此移植訓練的 profile（PGO）建置，
   在量測場景中把遊戲執行緒從一顆核心的 43.3% 降到 28.1%（只換 clang-cl −20%，profile 再 −19%）。clang 路線以
   `-Lto runtime` 對執行時期函式庫做連結時期最佳化，對應上面 MSVC 的 `/LTCG`。流程、工作量與檢查：
-  [PGO.zh-TW.md](PGO.zh-TW.md)。
+  [PGO.zh-TW.md](PGO.zh-TW.md)。同一個移植只照 PGO 文件重新建置，幀率和手工建出的正式版相同。比較在不限制 CPU，以及
+  限制在 0.5、0.35 個邏輯 CPU 下進行，每種設定各 4 組交換對。
 - **不要把逐指令輔助函式 `__forceinline` 進生成碼。** 以一個 3.2 萬行的生成函式實測：
 
   | 標頭寫法 | 堆疊框架 | 指令數 |
