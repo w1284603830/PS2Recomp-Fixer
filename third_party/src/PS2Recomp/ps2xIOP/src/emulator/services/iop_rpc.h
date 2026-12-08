@@ -74,6 +74,12 @@ namespace ps2x::iop::detail
         // import stub after putting the thread to sleep). Returns false when there is no current thread.
         [[nodiscard]] bool serviceRpcLoop(IopCpuState &cpu, int threadId);
 
+        // [Fixer] sceSifCallRpc calls to EE servers started with IopHost::beginEeRpcCall. pollEeCalls writes the
+        // replies that arrived, wakes their callers (wait mode) and appends their end functions to `ended`; true when
+        // a call finished.
+        bool pollEeCalls(std::vector<CompletionCallback> &ended);
+        [[nodiscard]] bool hasEeCallsInFlight() const noexcept { return !m_eeCalls.empty(); }
+
         [[nodiscard]] bool hasServer(uint32_t sid) const noexcept;
         [[nodiscard]] size_t serverCount() const noexcept { return m_servers.size(); }
 
@@ -95,6 +101,15 @@ namespace ps2x::iop::detail
         };
 
         void completeQueuedCall(QueuedCall &call, uint32_t returnPointer);
+
+        struct EeCallInFlight
+        {
+            uint64_t token = 0u;
+            int threadId = 0; // the sleeping caller in wait mode, 0 for SIF_RPC_M_NOWAIT
+            uint32_t recvAddr = 0u;
+            uint32_t recvSize = 0u;
+            std::optional<CompletionCallback> end;
+        };
 
         struct RpcServer
         {
@@ -122,5 +137,6 @@ namespace ps2x::iop::detail
         std::unordered_map<uint64_t, QueuedCall> m_queuedCalls;
         std::unordered_map<int, LoopThread> m_loopThreads;
         uint64_t m_nextQueuedCall = 1u;
+        std::vector<EeCallInFlight> m_eeCalls;
     };
 }

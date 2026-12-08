@@ -476,3 +476,20 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
 - **CI**：手動觸發的 `ps2x-tests.yml` 分 `msvc`、`clang`、`clang-pgo` 三個工作；`clang-pgo` 以 `ps2x_tests` 當工作量跑完整流程。`neutral-base.yml` 在 Windows 上執行 `tests.test_pgo_train`。
 - **測試**：新增 2 項 `ps2x_tests`（非儀器化建置中的 `pgoFlush`、exit-after 設定），以及 `tests/test_pgo_train.py`。`tools/new_port.py` 優先找 clang 建置的工具。
 - **這裡沒做的**：本庫沒有訓練任何遊戲。PGO.zh-TW.md §1 的數字來自各移植，各自在自己的場景與電腦上量測。
+
+## 34. 光碟搜尋結果、不阻塞 IOP 的 IOP→EE RPC，以及 exec 的後續修正（2026-12-08）
+
+2026-12-08 這一輪剩下的 Windows 修正。vendored 的修改收在上游補丁 #26（`patches/PS2Recomp_p5_fixes_20261208.diff`）。
+
+- **`sceCdSearchFile` 的結果**：EE 端 stub、IOP `cdvdman` import 與 `CDVDFSV` 模組，三處填 `sceCdlFILE` 的方式都不同。stub 與 import 寫的是搜尋用的名稱（轉大寫、去掉 `;1`），沒有日期；`CDVDFSV` 只寫磁區與大小。現在光碟映像上的檔案三處都用 `packCdlFile`（`ps2_disc_image.h`），和 ps2sdk 的 `CD_cachefile` 填法相同：
+  - `name` 是光碟上記錄的 ISO 9660 識別名，含 `;1`，大小寫不變。**行為改變**：原本拿搜尋字串（不含 `;1`）比對名稱的遊戲，現在看到的是光碟上的寫法，和 PS2 實機一樣。
+  - `date[1..7]` 依序是目錄記錄的秒、分、時、日、月、年（little-endian，1900 + 記錄的年份）。`date[0]` 照舊：目錄是 2，檔案是 0。
+  - `CDVDFSV` 會把整個結構寫進回覆，也寫進請求指定的 EE 位址（偏移 `0x124`）。
+
+  從主機資料夾提供的檔案沒有目錄記錄，名稱維持舊寫法，也沒有日期。
+- **不阻塞 IOP 的 IOP→EE RPC**：在執行緒化 IOP 下，IOP 執行緒呼叫 EE 伺服器的 `sceSifCallRpc` 會佔著 IOP 等 EE 執行緒，最多 250 ms：期間其他 IOP 執行緒、中斷、計時器都不會跑；需要 IOP 的 EE 伺服器只能等逾時才結束這次等待。`IopHost` 新增 `beginEeRpcCall`、`pollEeRpcCall`、`forgetEeRpcCall`；`PS2IopHostAdapter` 把呼叫放進同一個佇列後立刻返回。NOWAIT 的呼叫者繼續執行；等待模式的呼叫者像實機一樣睡到回覆抵達，IOP 照常運作。IOP 排程器會輪詢進行中的呼叫：寫入回覆、喚醒呼叫者、執行結束函式；回覆抵達也會結束 IOP 的閒置區段。這條路沒有逾時：EE 執行了它、exec 之後判它失敗、或執行緒化 IOP 停止時才結束。IOP 重設時會交還仍在進行的呼叫（尚未開始的不會再執行）。沒有覆寫新函式的 host、沒有執行緒化 IOP 的 host，以及在任何 IOP 執行緒之外（模組進入點）發出的等待模式呼叫，仍走會阻塞的 `callEeRpcServer`。
+- **跨 exec 的已投遞 IOP→EE 呼叫**：`ExecPS2`／`LoadExecPS2` 之前投遞的呼叫指向舊程式的伺服器。`EeScheduler` 會計算 exec 次數（`execGeneration()`，atomic）；每個投遞的呼叫記下當時的次數，排空時判舊程式的呼叫失敗，不執行它。
+- **`ExecPS2` 偵測不到的情況**已寫進文件（[GAME_PORTING.md](docs/GAME_PORTING.md) §6 與程式註解）：載入位址和開機 ELF 重疊、又沒有 overlay 映像的程式，會執行開機 ELF 的函式。這種程式要重新編成 overlay 映像。
+- **工具**：`tools/perf/ab_cpu.py --no-exit-after a|b` 可以量測早於 `PS2_EXIT_AFTER_*` 的建置（通常就是移植目前發布的那一版）：過了 `exit_after_seconds` 從外部停掉它；CPU 取樣窗口完整、且有印 `[fps]` 行，這次執行就算數。之前這種基準永遠被判為無效。
+- **文件**：[SYNC_TO_PORT.zh-TW.md](docs/SYNC_TO_PORT.zh-TW.md) §2.3 說明怎麼用帶上下文的 diff（`git diff -U3`、`git apply --reject`）把基底的單一改動帶進移植；`patches/` 裡的零上下文補丁只適用於鎖定的上游版本，套在移植的樹上會把區塊放錯位置。[PGO.zh-TW.md](docs/PGO.zh-TW.md) §3.2 指引較舊基底的移植去看那一節。
+- **測試**：`IOP sceSifCallRpc to a threaded EE host does not block the IOP`（NOWAIT、等待中的執行緒、重設）；已投遞 RPC 測試加上跨 `resetForExec` 的過期呼叫，以及輪詢、forget、關閉投遞三種情況；三個光碟搜尋測試檢查識別名與日期；`PS2_EXEC_TRUSTED_CRC32` 解析；`ab_cpu.py` 參數檢查。

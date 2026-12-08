@@ -852,6 +852,23 @@ namespace ps2x::iop::detail
             servicingDmaInterrupts = false;
         }
 
+        // [Fixer] sceSifCallRpc calls to EE servers that the host runs on its EE thread (IopHost::beginEeRpcCall):
+        // write the replies that arrived, wake the callers and queue their end functions. True when one finished.
+        bool servicePendingEeRpcCalls()
+        {
+            if (!rpc.hasEeCallsInFlight())
+                return false;
+            std::vector<IopRpcBridge::CompletionCallback> ended;
+            if (!rpc.pollEeCalls(ended))
+                return false;
+            for (const IopRpcBridge::CompletionCallback &callback : ended)
+            {
+                pendingGuestCallbacks.emplace(totalCycles,
+                    ScheduledGuestCallback{callback.function, callback.gp, callback.argument});
+            }
+            return true;
+        }
+
         void servicePendingGuestCallbacks()
         {
             if (servicingGuestCallbacks || pendingGuestCallbacks.empty())
@@ -946,6 +963,10 @@ namespace ps2x::iop::detail
                 const char *v = std::getenv("DOD_IOP_IDLE_FASTPATH");
                 return !(v && v[0] == '0');
             }();
+            // [Fixer] An EE reply ends an idle stretch: the replies arrive from another thread, so the idle
+            // estimate below cannot know when.
+            if (servicePendingEeRpcCalls())
+                idleUntil = 0;
             if (fastPath && idleUntil != 0 && totalCycles + cycles < idleUntil)
             {
                 totalCycles += cycles; // exactly what the idle branch below would do
@@ -974,6 +995,7 @@ namespace ps2x::iop::detail
                     if (next == nullptr)
                     {
                         servicePendingDmaInterrupts();
+                        servicePendingEeRpcCalls();
                         servicePendingGuestCallbacks();
                         serviceTimerCallbacks();
                         next = kernel.beginNextReady(totalCycles, dodIopSticky() ? stickyThreadId : 0);
@@ -1100,6 +1122,7 @@ namespace ps2x::iop::detail
                 {
                     advanceSpu();
                     servicePendingDmaInterrupts();
+                    servicePendingEeRpcCalls();
                     servicePendingGuestCallbacks();
                     serviceTimerCallbacks();
                     if (done())

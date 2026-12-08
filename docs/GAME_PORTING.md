@@ -199,6 +199,19 @@ images and into the main ELF are dispatched at run time; list targets that only 
 of the image that contains them. A game that relocates one image to different addresses needs one recompilation per
 load address. Overlay identities and addresses are game data: keep them in your port, not in this repository.
 
+**Second programs (`LoadExecPS2`, `ExecPS2`).**
+- `LoadExecPS2` reads the ELF itself and accepts it only if one of these holds:
+  - a registered overlay image matches its bytes at the entry;
+  - it is the boot ELF;
+  - its CRC32 was declared with `PS2Runtime::trustExecElfCrc32` or `PS2_EXEC_TRUSTED_CRC32`.
+- `ExecPS2` gets only an entry address. The game's own loader has already put the program in RAM, and the runtime
+  only checks that some function exists at that address.
+- **The case the runtime cannot detect:** the loaded program overlaps the boot ELF and no overlay image covers it.
+  - The boot ELF's function at that address answers the check.
+  - The runtime runs the boot ELF's code over the new program's bytes, and nothing reports it.
+  - A game whose loader does this needs the second program recompiled as an overlay image, with a signature taken from
+    its own bytes. The dispatcher can then tell the two programs apart.
+
 ## 7. Release build
 
 Ship the port built with clang-cl and a profile trained on your game, not the plain MSVC build. The profile is game

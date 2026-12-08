@@ -1,5 +1,16 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, remaining Windows fixes (`maint/20261208-review-fixes`, after `da7d77a`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 34 and upstream patch #26. Same machine and tools as the entry below, on
+existing build folders:
+- `build_all.ps1 -Part ps2recomp` (clang-cl 23.1.5) and `-Toolchain msvc`: `ps2x_tests` **500 total, 476 passed, 24
+  reviewed historical exceptions, 0 new failures**, the 9 bundled IOP suites (`ps2_iop_sif_cdvd_romdir_tests` 6/6 with
+  the new non-blocking `sceSifCallRpc` case), GS cache 45/45.
+- Standalone `ps2xIOP` CTest (`build/iop`, Visual Studio generator, as CI `windows-iop`): 9/9.
+- `tests.test_upstream_patch`: the series with patch #26 reproduces the vendored source byte for byte.
+- Python, the Windows CI list: 102 OK (10 skipped).
+- No header that generated code includes changed, so a port that takes patch #26 does not rebuild its generated code.
+
 **2026-12-08, clang-cl release route with PGO and ThinLTO (`maint/20261208-review-fixes`, after `6701bdb`):**
 [IMPROVEMENTS.md](IMPROVEMENTS.md) section 33 and upstream patch #25. Windows, VS 2022 Build Tools with its CMake and
 Ninja, LLVM 23.1.5 (the official package, unpacked outside the repository and given with `PS2X_LLVM_DIR`), on existing

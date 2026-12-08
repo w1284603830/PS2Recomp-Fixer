@@ -463,16 +463,14 @@ namespace ps2x::iop::detail
                 const bool found = disc && disc->isOpen() && !path.empty() && disc->findFile(path, entry, layer);
                 if (found)
                 {
-                    (void)writeGuestU32(request.send.address + 0u, entry.lbn);
-                    (void)writeGuestU32(request.send.address + 4u, entry.size);
+                    // [Fixer] The whole sceCdlFILE, as cdvdman fills it: name and date too, not just lsn and size.
+                    const auto file = packCdlFile(entry);
+                    (void)m_host.writeGuest(request.send.address, file.data(), file.size());
                     if (request.send.size >= 0x128u)
                     {
                         uint32_t eeFileAddr = 0u;
                         if (readGuestU32(request.send.address + 0x124u, eeFileAddr) && eeFileAddr != 0u)
-                        {
-                            (void)writeGuestU32(eeFileAddr + 0u, entry.lbn);
-                            (void)writeGuestU32(eeFileAddr + 4u, entry.size);
-                        }
+                            (void)m_host.writeGuest(eeFileAddr, file.data(), file.size());
                     }
                     std::lock_guard<std::mutex> lock(m_mutex);
                     ++m_searchesCompleted;

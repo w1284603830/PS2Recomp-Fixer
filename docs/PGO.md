@@ -94,7 +94,9 @@ game: do not use it for anything else.
 
 ### 3.2 A port with its own CMake
 
-If your port configures PS2Recomp itself instead of through `build_all.ps1`, set the same cache options:
+If your port configures PS2Recomp itself instead of through `build_all.ps1`, set the same cache options. A port on a
+base from before 2026-12-08 first needs the base's PS2Recomp changes (`cmake/PS2XClangRelease.cmake`, `ps2_pgo`,
+`ps2_exit_after`). Bring them in as [SYNC_TO_PORT.md](SYNC_TO_PORT.md) §2.3 shows, not by applying the patch file.
 
 ```bat
 cmake -S <PS2Recomp> -B build\clang-pgo -G Ninja -DCMAKE_BUILD_TYPE= ^
@@ -239,6 +241,9 @@ Then treat the optimised EXE as a new compiler's output, because it is:
     difference. With `--cap <logical CPUs> --cap-at <s>` (a weak-host proxy), compare the game's own frame rate.
   - A run counts only if it reached the content and stopped cleanly (`ab-summary.json` marks the others invalid).
     Report each pair's values, not only the mean. Run an A/A pair (the same EXE on both sides) first to know the noise.
+  - The build you ship today may predate `PS2_EXIT_AFTER_*` (base 2026-12-08) and cannot stop itself. Name its side
+    with `--no-exit-after a`: `ab_cpu.py` stops it once `exit_after_seconds` have passed, and its run counts when the
+    CPU window is full and it printed `[fps]` lines in the window (a stuck game prints none).
   - To know what each step gave, keep the intermediate builds (MSVC, clang without PGO, clang + PGO) and compare each
     pair of them.
   - A duty-cycle cap approximates a slower CPU; it does not model one. Call it a proxy in reports.

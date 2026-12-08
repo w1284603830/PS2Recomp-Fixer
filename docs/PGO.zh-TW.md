@@ -84,7 +84,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recom
 
 ### 3.2 自己寫 CMake 的移植
 
-如果你的移植不透過 `build_all.ps1`，而是自己設定 PS2Recomp，就設同樣的快取選項：
+如果你的移植不透過 `build_all.ps1`，而是自己設定 PS2Recomp，就設同樣的快取選項。基底早於 2026-12-08 的移植，要先拿到基底的 PS2Recomp 修改（`cmake/PS2XClangRelease.cmake`、`ps2_pgo`、`ps2_exit_after`）：照 [SYNC_TO_PORT.zh-TW.md](SYNC_TO_PORT.zh-TW.md) §2.3 的做法帶進來，不要直接套補丁檔。
 
 ```bat
 cmake -S <PS2Recomp> -B build\clang-pgo -G Ninja -DCMAKE_BUILD_TYPE= ^
@@ -217,6 +217,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recom
     `--cap <邏輯核心數> --cap-at <秒>`（弱機代理）時，比遊戲自己的幀率。
   - 只有走到內容並且乾淨結束的執行才算數（`ab-summary.json` 會把其他的標成無效）。報告每組的數值，不要只給平均。
     先跑一組 A/A（兩邊同一個 EXE），知道雜訊有多大。
+  - 目前發布的建置可能早於 `PS2_EXIT_AFTER_*`（2026-12-08 的基底），自己停不下來。用 `--no-exit-after a` 標出那一邊：
+    `ab_cpu.py` 會在 `exit_after_seconds` 到了之後從外部停掉它；只要 CPU 取樣窗口完整、窗口內有 `[fps]` 行（卡住的遊戲
+    不會印），這次執行就算數。
   - 想知道每一步的貢獻，就保留中間建置（MSVC、無 PGO 的 clang、clang + PGO），兩兩比較。
   - 工作週期限速只是近似較慢的 CPU，不是模擬它。報告裡要寫「代理」。
 

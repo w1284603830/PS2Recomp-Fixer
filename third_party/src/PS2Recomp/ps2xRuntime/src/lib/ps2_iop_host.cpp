@@ -7,6 +7,7 @@
 #include "ps2_stubs.h"
 #include "Kernel/Stubs/SIF.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ee_scheduler.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
 #include "ps2_host_backend.h"
@@ -1216,28 +1217,7 @@ bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
     replySize = 0u;
     if (m_postSifCommands.load(std::memory_order_acquire) && ps2x::iop::onIopThread())
     {
-        auto call = std::make_shared<PostedEeRpcCall>();
-        call->serverAddr = serverAddr;
-        call->rpcNum = rpcNum;
-        if (sendData && sendSize != 0u)
-        {
-            const auto *bytes = static_cast<const uint8_t *>(sendData);
-            call->sendData.assign(bytes, bytes + sendSize);
-        }
-        call->recvSize = recvSize;
-
-        bool wake = false;
-        {
-            std::lock_guard<std::mutex> lock(m_postMutex);
-            m_postedRpcCalls.push_back(call);
-            if (!m_postWakeQueued)
-            {
-                m_postWakeQueued = true;
-                wake = true;
-            }
-        }
-        if (wake)
-            m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
+        const auto call = postRpcCall(serverAddr, rpcNum, sendData, sendSize, recvSize);
 
         // [Fixer] A call that times out is withdrawn (Abandoned) under its own lock, so the EE thread never runs it
         // later: an IOP-side retry must not run the EE server twice. The bound also breaks the wait when the EE server
@@ -1283,6 +1263,97 @@ bool PS2IopHostAdapter::callEeRpcServer(uint32_t serverAddr,
                                            recvData,
                                            recvSize,
                                            replySize);
+}
+
+std::shared_ptr<PS2IopHostAdapter::PostedEeRpcCall> PS2IopHostAdapter::postRpcCall(uint32_t serverAddr,
+                                                                                   uint32_t rpcNum,
+                                                                                   const void *sendData,
+                                                                                   size_t sendSize,
+                                                                                   size_t recvSize)
+{
+    auto call = std::make_shared<PostedEeRpcCall>();
+    call->serverAddr = serverAddr;
+    call->rpcNum = rpcNum;
+    call->execGeneration = m_runtime.eeScheduler().execGeneration();
+    if (sendData && sendSize != 0u)
+    {
+        const auto *bytes = static_cast<const uint8_t *>(sendData);
+        call->sendData.assign(bytes, bytes + sendSize);
+    }
+    call->recvSize = recvSize;
+
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_postMutex);
+        m_postedRpcCalls.push_back(call);
+        if (!m_postWakeQueued)
+        {
+            m_postWakeQueued = true;
+            wake = true;
+        }
+    }
+    if (wake)
+        m_runtime.postEeEvent(EeEvent{EeEventType::Dmac, kIopPostedWorkEventId, 0u});
+    return call;
+}
+
+uint64_t PS2IopHostAdapter::beginEeRpcCall(uint32_t serverAddr,
+                                           uint32_t rpcNum,
+                                           const void *sendData,
+                                           size_t sendSize,
+                                           size_t recvSize)
+{
+    // [Fixer] Without a threaded IOP the EE server runs right here (callEeRpcServer), so there is nothing to wait for.
+    if (!m_postSifCommands.load(std::memory_order_acquire) || !ps2x::iop::onIopThread())
+        return 0u;
+    auto call = postRpcCall(serverAddr, rpcNum, sendData, sendSize, recvSize);
+    std::lock_guard<std::mutex> lock(m_eeCallMutex);
+    const uint64_t token = m_nextEeCallToken++;
+    m_eeCallsInFlight.emplace(token, std::move(call));
+    return token;
+}
+
+ps2x::iop::IopHost::EeRpcPoll PS2IopHostAdapter::pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply)
+{
+    ok = false;
+    reply.clear();
+    std::shared_ptr<PostedEeRpcCall> call;
+    {
+        std::lock_guard<std::mutex> lock(m_eeCallMutex);
+        const auto it = m_eeCallsInFlight.find(token);
+        if (it == m_eeCallsInFlight.end())
+            return EeRpcPoll::Unknown;
+        call = it->second;
+    }
+    {
+        // Done: run by drainPosted, failed there as stale, or failed by setPostSifCommands(false).
+        std::lock_guard<std::mutex> callLock(call->mutex);
+        if (call->state != PostedEeRpcCall::State::Done)
+            return EeRpcPoll::Pending;
+        ok = call->ok;
+        reply = std::move(call->replyData);
+    }
+    std::lock_guard<std::mutex> lock(m_eeCallMutex);
+    m_eeCallsInFlight.erase(token);
+    return EeRpcPoll::Done;
+}
+
+void PS2IopHostAdapter::forgetEeRpcCall(uint64_t token)
+{
+    std::shared_ptr<PostedEeRpcCall> call;
+    {
+        std::lock_guard<std::mutex> lock(m_eeCallMutex);
+        const auto it = m_eeCallsInFlight.find(token);
+        if (it == m_eeCallsInFlight.end())
+            return;
+        call = std::move(it->second);
+        m_eeCallsInFlight.erase(it);
+    }
+    // As a timed-out callEeRpcServer: drainPosted skips the call if it has not started, finishPostedRpcCall drops
+    // the reply if it has.
+    std::lock_guard<std::mutex> callLock(call->mutex);
+    if (call->state != PostedEeRpcCall::State::Done)
+        call->state = PostedEeRpcCall::State::Abandoned;
 }
 
 namespace
@@ -1361,11 +1432,26 @@ void PS2IopHostAdapter::drainPosted()
     for (size_t index = 0u; index < rpcBatch.size(); ++index)
     {
         PostedEeRpcCall &call = *rpcBatch[index];
+        bool stale = false;
         {
             std::lock_guard<std::mutex> callLock(call.mutex);
             if (call.state != PostedEeRpcCall::State::Queued)
                 continue; // withdrawn by the IOP thread (timed out) or failed by setPostSifCommands(false)
-            call.state = PostedEeRpcCall::State::Running;
+            // [Fixer] Posted before an ExecPS2/LoadExecPS2 (queued then, or put back below when a server exec'd):
+            // its server address belongs to the previous program, whose memory the new one now owns. Fail it.
+            stale = call.execGeneration != m_runtime.eeScheduler().execGeneration();
+            if (stale)
+            {
+                call.ok = false;
+                call.state = PostedEeRpcCall::State::Done;
+            }
+            else
+                call.state = PostedEeRpcCall::State::Running;
+        }
+        if (stale)
+        {
+            call.cv.notify_all();
+            continue;
         }
         std::vector<uint8_t> reply(call.recvSize, 0u);
         size_t replySize = 0u;
@@ -1386,6 +1472,7 @@ void PS2IopHostAdapter::drainPosted()
         {
             // [Fixer] The server left through the EE dispatcher (an exec or a thread transfer): fail this call, put
             // the calls behind it back at the front of the queue with a fresh wake-up, and let the exception go on.
+            // After an exec, the next drain fails them as stale (execGeneration) instead of running them.
             finishPostedRpcCall(call, false, {});
             bool wake = false;
             {

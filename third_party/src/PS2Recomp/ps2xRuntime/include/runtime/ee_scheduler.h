@@ -281,6 +281,9 @@ public:
     // Reset all user threads/sync objects/handlers for LoadExecPS2/ExecPS2 while preserving the monotonic clock.
     // Throws EeDispatcherTransfer when invoked from executing guest code so the scheduler transitions directly.
     void resetForExec(uint8_t *rdram, const R5900Context &nextContext);
+    // [Fixer] How many resetForExec calls so far. Any thread may read it: the IOP thread tags each posted IOP->EE
+    // RPC call with it, so a call posted before an exec is failed instead of run in the next program.
+    uint64_t execGeneration() const noexcept { return m_execGeneration.load(std::memory_order_acquire); }
     // Configure after load, before run. Movie lifecycle updates run on the EE thread.
     void configurePresentation(ps2host::PresentationPhase phase) { m_presentation.configure(phase); }
     void resetPresentationProfile() { m_presentation.reset(); }
@@ -468,7 +471,7 @@ private:
     uint64_t m_eventSequence = 0;
     uint64_t m_invocationSequence = 0;
     uint64_t m_vsyncTick = 0;
-    uint64_t m_execGeneration = 0;
+    std::atomic<uint64_t> m_execGeneration{0};
     ps2pace::Setting m_paceSetting{1, ps2pace::Sign::Flip};
     ps2pace::Hold m_paceHold{};
     ps2pace::Count m_paceFlipCount{}, m_paceCopyCount{};

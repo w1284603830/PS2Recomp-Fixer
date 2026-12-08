@@ -58,6 +58,34 @@ Turn the port's changes into a commit, then merge as in §2.1:
 
 This takes longer than copying new base files over the old ones, but nothing the port changed is lost silently.
 
+### 2.3 Taking one base change, not the whole update
+
+Sometimes a port wants a single change from the base, for example the clang-cl/PGO route, without a full update.
+
+- **Never apply `patches/*.diff` to a port tree.** They are zero-context diffs (`--unidiff-zero`) made for the pinned
+  upstream commit. On a tree whose line numbers differ, `git apply` puts each hunk at the old line number without
+  an error: inside another `if` block, in the middle of another function.
+- **Take the base commit's diff with context instead**, and apply it with rejects:
+
+  ```sh
+  # in a clone of the base
+  git diff -U3 <commit>^ <commit> -- third_party/src/PS2Recomp > change.diff
+  # in the port: from the folder that contains PS2Recomp/ (-p4 strips a/third_party/src/PS2Recomp/)
+  git apply -p4 --directory=PS2Recomp --reject --verbose change.diff
+  ```
+
+  - A git port can `git cherry-pick <commit>` instead. Conflicts then show up as ordinary merge conflicts.
+  - If the port's files have CRLF line endings, convert the files the diff touches to LF first, or every hunk is
+    rejected.
+  - If the port folder sits inside another git repository, run `git apply` from that repository's top level and
+    give the full `--directory=<path>/PS2Recomp`. Otherwise it skips the files without saying so.
+- **Read every reported hunk.**
+  - Each `.rej` file is a hunk that did not find its context. Merge it by hand into the port's version of that
+    code, then delete the `.rej`.
+  - "Hunk #2 succeeded at 430 (offset 101 lines)" found its context but in a different place: check that the place
+    is right.
+- Then go on with §3 and §4 as for a full update.
+
 ## 3. Regenerate and rebuild
 
 | What changed in the base | What you have to do |

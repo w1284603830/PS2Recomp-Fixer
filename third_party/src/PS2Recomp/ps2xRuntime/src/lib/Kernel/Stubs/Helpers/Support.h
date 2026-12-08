@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 void dodAudioTraceNote(const char *text); // [DoD] ps2_iop_host.cpp: an event for the test launcher's audio trace
@@ -18,6 +19,8 @@ namespace
         uint32_t baseLbn = 0;
         uint32_t sectors = 0;
         bool isDirectory = false;
+        // [Fixer] Set for a file found on a mounted disc image: its directory record, for sceCdlFILE.
+        std::optional<ps2x::iop::DiscFileEntry> disc;
     };
 
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
@@ -347,7 +350,7 @@ namespace
             g_lastCdError = 0;
             ps2x::iop::DiscFileEntry found;
             if (!disc->findFile(ps2Path, found, layer)) return false;
-            entryOut = {{}, found.size, found.lbn, sectorsForBytes(found.size), found.isDirectory};
+            entryOut = {{}, found.size, found.lbn, sectorsForBytes(found.size), found.isDirectory, found};
             g_cdFilesByKey.emplace(key, entryOut);
             return true;
         }
@@ -570,6 +573,14 @@ namespace
         if (!fileStruct)
         {
             return false;
+        }
+
+        if (entry.disc)
+        {
+            // A mounted disc: the record's identifier and date, as cdvdman fills them (packCdlFile).
+            const auto file = ps2x::iop::packCdlFile(*entry.disc);
+            std::memcpy(fileStruct, file.data(), file.size());
+            return true;
         }
 
         std::array<uint8_t, 32> packed{};

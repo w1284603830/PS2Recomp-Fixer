@@ -105,6 +105,15 @@ public:
                          void *recvData,
                          size_t recvSize,
                          size_t &replySize) override;
+    // [Fixer] Threaded IOP only (setPostSifCommands(true), IOP thread): the call goes to the same queue as a posted
+    // callEeRpcServer, but the IOP thread does not wait for it and no timeout applies.
+    uint64_t beginEeRpcCall(uint32_t serverAddr,
+                            uint32_t rpcNum,
+                            const void *sendData,
+                            size_t sendSize,
+                            size_t recvSize) override;
+    EeRpcPoll pollEeRpcCall(uint64_t token, bool &ok, std::vector<uint8_t> &reply) override;
+    void forgetEeRpcCall(uint64_t token) override;
 
     void log(ps2x::iop::LogLevel level, std::string_view message) override;
 
@@ -114,7 +123,8 @@ public:
     void drainPosted();
     // How long an IOP->EE RPC call posted from the IOP thread waits for the EE thread (default 250 ms). A call the EE
     // has not started by then is withdrawn and never runs; one it is running finishes there but its reply is dropped.
-    // Either way the IOP sees a failed call. Tests shorten it.
+    // Either way the IOP sees a failed call. Tests shorten it. [Fixer] Only a callEeRpcServer call waits like this
+    // (sceSifCallRpc from outside any IOP thread, such as a module entry); IOP threads use beginEeRpcCall.
     void setPostedRpcTimeout(std::chrono::milliseconds timeout);
     size_t postedRpcCallCount(); // calls queued for the EE thread, withdrawn ones included until the next drain
 
@@ -142,6 +152,7 @@ private:
         };
         uint32_t serverAddr = 0u;
         uint32_t rpcNum = 0u;
+        uint64_t execGeneration = 0u; // [Fixer] EeScheduler::execGeneration() when posted
         std::vector<uint8_t> sendData;
         size_t recvSize = 0u;
         std::vector<uint8_t> replyData;
@@ -151,6 +162,11 @@ private:
         std::condition_variable cv;
     };
     void finishPostedRpcCall(PostedEeRpcCall &call, bool ok, std::vector<uint8_t> reply);
+    std::shared_ptr<PostedEeRpcCall> postRpcCall(uint32_t serverAddr,
+                                                 uint32_t rpcNum,
+                                                 const void *sendData,
+                                                 size_t sendSize,
+                                                 size_t recvSize);
 
     PS2Runtime &m_runtime;
     std::atomic<bool> m_postSifCommands{false};
@@ -159,6 +175,9 @@ private:
     std::vector<std::shared_ptr<PostedEeRpcCall>> m_postedRpcCalls;
     bool m_postWakeQueued = false;
     std::atomic<int64_t> m_postedRpcTimeoutMs{250};
+    std::mutex m_eeCallMutex; // [Fixer] beginEeRpcCall tokens
+    std::unordered_map<uint64_t, std::shared_ptr<PostedEeRpcCall>> m_eeCallsInFlight;
+    uint64_t m_nextEeCallToken = 1u;
     std::recursive_mutex m_callMutex;
     R5900Context *m_activeContext = nullptr;
     uint8_t *m_activeRdram = nullptr;

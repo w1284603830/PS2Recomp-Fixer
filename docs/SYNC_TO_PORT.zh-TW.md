@@ -52,6 +52,28 @@ git merge <新基底的提交或標籤>       # 移植的歷史是線性、只�
 
 這樣做比直接把新基底的檔案蓋上去花時間，但移植改過的東西不會悄悄消失。
 
+### 2.3 只拿基底的一個改動，不做整個更新
+
+有時移植只想要基底的某一個改動（例如 clang-cl/PGO 的建置方式），不想整個更新。
+
+- **絕不把 `patches/*.diff` 套到移植的樹上。** 它們是零上下文的差異檔（`--unidiff-zero`），是給固定的上游提交用的。行號不同的樹上，`git apply` 會把每個 hunk 放在舊的行號，而且不報錯：可能落在別的 `if` 區塊裡、別的函式中間。
+- **改用基底提交帶上下文的差異**，並保留套不上的部分：
+
+  ```sh
+  # 在基底的 clone 裡
+  git diff -U3 <提交>^ <提交> -- third_party/src/PS2Recomp > change.diff
+  # 在移植裡：從包含 PS2Recomp/ 的資料夾執行（-p4 會去掉 a/third_party/src/PS2Recomp/）
+  git apply -p4 --directory=PS2Recomp --reject --verbose change.diff
+  ```
+
+  - git 移植也可以改用 `git cherry-pick <提交>`，衝突會以一般的合併衝突出現。
+  - 移植的檔案若是 CRLF 換行，先把差異會改到的檔案轉成 LF，否則每個 hunk 都會被拒。
+  - 移植資料夾若位在另一個 git 儲存庫裡，要從那個儲存庫的最上層執行 `git apply`，並給完整的 `--directory=<路徑>/PS2Recomp`，否則它會不出聲地略過這些檔案。
+- **每個回報的 hunk 都要看。**
+  - 每個 `.rej` 檔都是找不到上下文的 hunk：手動合併進移植那一版的程式碼，然後刪掉 `.rej`。
+  - 「Hunk #2 succeeded at 430 (offset 101 lines)」表示找到了上下文，但位置不同：確認那個位置是對的。
+- 接著和完整更新一樣，做 §3 與 §4。
+
 ## 3. 重新產生與重新建置
 
 | 基底改了什麼 | 要做什麼 |

@@ -370,6 +370,22 @@ class AbCpuHelperTests(unittest.TestCase):
         self.assertEqual(b['threads']['GameThread']['mean'], 21.0)
         self.assertEqual(ab.deltas(a, b), {'GameThread': -50.0})
 
+    @unittest.skipUnless(os.name == 'nt', 'ab_cpu.py runs on Windows only')
+    def test_no_exit_after_argument_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            toml = Path(d) / 'w.toml'
+            toml.write_text('[[workload]]\nid = "battle"\nexit_after_seconds = 50\n', encoding='utf-8')
+            base = ['--workloads', str(toml), '--workload', 'battle', '--a', 'a.exe', '--sample-at', '40',
+                    '--out', str(Path(d) / 'out')]
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                # The window (40 + 20 s) fits the 110 s timeout but not the 50 s at which the old build is stopped.
+                self.assertEqual(ab.main(base + ['--b', 'b.exe', '--sample-seconds', '20', '--no-exit-after', 'a']), 2)
+                self.assertEqual(ab.main(base + ['--sample-seconds', '5', '--no-exit-after', 'b']), 2)
+            self.assertIn('--no-exit-after build is stopped', err.getvalue())
+            self.assertIn('--no-exit-after b without --b', err.getvalue())
+            self.assertFalse((Path(d) / 'out').exists())
+
 
 class FetchLlvmTests(unittest.TestCase):
     def test_build_subset(self):

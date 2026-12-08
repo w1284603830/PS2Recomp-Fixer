@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -18,7 +19,17 @@ namespace ps2x::iop
         uint32_t lbn = 0;
         uint32_t size = 0;
         bool isDirectory = false;
+        // [Fixer] From the disc's directory record, for sceCdlFILE: the identifier as stored (version suffix kept)
+        // and the recording date (ECMA-119 9.1.5: years since 1900, month, day, hour, minute, second, GMT offset).
+        std::string identifier;
+        std::array<uint8_t, 7> recorded{};
     };
+
+    // [Fixer] The sceCdlFILE that cdvdman's search fills for a disc file (ps2sdk iop/cdvd/cdvdman CD_cachefile):
+    // u32 lsn, u32 size, char name[16] (the record's identifier, not case-folded, ";1" kept), u8 date[8] =
+    // {flags, second, minute, hour, day, month, year low, year high} with the full year (1900 + the record's year).
+    // date[0] is 2 for a directory and 0 for a file, as libcdvd-common.h documents ("iso file flags").
+    std::array<uint8_t, 32> packCdlFile(const DiscFileEntry &entry);
 
     struct DiscCacheStats
     {

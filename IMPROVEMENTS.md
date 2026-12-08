@@ -601,3 +601,45 @@ the game (PGO), but the base itself only built with MSVC and had no way to train
   `tests/test_pgo_train.py`. `tools/new_port.py` finds the clang-built tools first.
 - **Not done here**: no game was trained in this repository. The numbers in PGO.md §1 come from the ports, each
   measured on its own scene and PC.
+
+## 34. Disc search results, IOP-to-EE RPC without blocking the IOP, and exec follow-ups (2026-12-08)
+
+The remaining Windows fixes of the 2026-12-08 round. Upstream patch #26 (`patches/PS2Recomp_p5_fixes_20261208.diff`)
+holds the vendored changes.
+
+- **`sceCdSearchFile` results**: the EE stub, the IOP `cdvdman` import and the `CDVDFSV` module filled `sceCdlFILE`
+  three different ways. The stub and the import wrote the searched name, upper-cased and without `;1`, and no date;
+  `CDVDFSV` wrote only the sector and the size. For a file on a disc image all three now use `packCdlFile`
+  (`ps2_disc_image.h`), which fills the structure as ps2sdk's `CD_cachefile` does:
+  - `name` is the ISO 9660 identifier as the disc stores it, `;1` included, case unchanged. **Behaviour change**: a
+    game that compared the name with the searched string without `;1` now sees the disc's spelling, as on a PS2.
+  - `date[1..7]` are the record's second, minute, hour, day, month and year (little-endian, 1900 + the recorded year).
+    `date[0]` stays 2 for a directory and 0 for a file.
+  - `CDVDFSV` writes the whole structure to the reply and to the EE address in the request (offset `0x124`).
+
+  A file served from a host folder has no directory record and keeps the old name and no date.
+- **IOP-to-EE RPC without blocking the IOP**: with the threaded IOP, an IOP thread's `sceSifCallRpc` to an EE server
+  waited for the EE thread, up to 250 ms, while it held the IOP: no other IOP thread, interrupt or timer ran, and an
+  EE server that needed the IOP could only end the wait by timing out. `IopHost` gains `beginEeRpcCall`,
+  `pollEeRpcCall` and `forgetEeRpcCall`; `PS2IopHostAdapter` puts the call on the same queue and returns at once.
+  A NOWAIT caller goes on; a wait-mode caller sleeps until the reply, as on hardware, while the IOP keeps running.
+  The IOP scheduler polls the calls in flight, writes the reply, wakes the caller and runs the end function; a reply
+  also ends an idle stretch. No timeout applies: the call ends when the EE runs it, fails it after an exec, or the
+  threaded IOP stops. An IOP reset gives the calls still out back (a call not yet started never runs). Hosts that do
+  not override the new functions, a host without the threaded IOP, and a wait-mode call from outside any IOP thread
+  (a module entry) keep the blocking `callEeRpcServer`.
+- **Posted IOP-to-EE calls across an exec**: a call posted before `ExecPS2`/`LoadExecPS2` named a server of the old
+  program. `EeScheduler` counts execs (`execGeneration()`, atomic); each posted call records the count and the drain
+  fails a call from an earlier program instead of running it.
+- **What `ExecPS2` cannot detect** is now documented ([GAME_PORTING.md](docs/GAME_PORTING.md) §6 and the code): a
+  program loaded over the boot ELF's own addresses with no overlay image runs the boot ELF's functions. Recompile such
+  a program as an overlay image.
+- **Tools**: `tools/perf/ab_cpu.py --no-exit-after a|b` measures a build from before `PS2_EXIT_AFTER_*`, usually the
+  one a port ships today: it is stopped from outside once `exit_after_seconds` have passed and its run counts when the
+  CPU window is full and it printed `[fps]` lines. Without it such a baseline was always reported invalid.
+- **Docs**: [SYNC_TO_PORT.md](docs/SYNC_TO_PORT.md) §2.3 shows how to take one base change into a port with a
+  context diff (`git diff -U3`, `git apply --reject`); the zero-context patches in `patches/` only apply to the pinned
+  upstream and misplace hunks in a port's tree. [PGO.md](docs/PGO.md) §3.2 points ports on an older base there.
+- **Tests**: `IOP sceSifCallRpc to a threaded EE host does not block the IOP` (NOWAIT, a waiting thread, reset); the
+  posted-RPC test gains a stale call across `resetForExec` and the poll/forget/turn-off cases; the three disc-search
+  tests check the identifier and the date; `PS2_EXEC_TRUSTED_CRC32` parsing; `ab_cpu.py` argument checks.

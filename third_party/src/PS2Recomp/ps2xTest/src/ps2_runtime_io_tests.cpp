@@ -1346,7 +1346,9 @@ void register_ps2_runtime_io_tests()
             t.Equals(search("dir/same.bin", 1), 1, "same path on layer one");
             t.Equals(readGuestU32(test.rdram.data(), file), volume + payload, "layer one LBN");
             t.Equals(readGuestU32(test.rdram.data(), file + 4), 37u, "layer one size");
-            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN", 8), 0, "uppercase leaf");
+            t.Equals(std::memcmp(test.rdram.data() + file + 8, "SAME.BIN;1", 11), 0, "the record's file name");
+            const uint8_t recordDate[8] = {0, 30, 45, 13, 8, 12, 0xEA, 0x07}; // flags, s, min, h, day, month, year
+            t.Equals(std::memcmp(test.rdram.data() + file + 24, recordDate, 8), 0, "the record's date");
             t.Equals(call(ps2_stubs::sceCdRead, volume + payload, 1, buf), 1, "layer one read");
             t.Equals(test.rdram[buf], uint8_t{0xb2}, "layer one bytes");
             t.Equals(search("dir/same.bin", 0), 1, "layer zero after layer one");
@@ -1613,7 +1615,7 @@ void register_ps2_runtime_io_tests()
             t.Equals(outWord, magic ^ 0xA5A5A5A5u, "EE server transformed reply mismatch");
         });
 
-        tc.Run("IOP->EE RPC posted from the IOP thread runs once, is withdrawn on timeout, and survives a throwing server", [](TestCase &t)
+        tc.Run("IOP->EE RPC posted from the IOP thread runs once, is withdrawn on timeout, survives a throwing server, fails across an exec and can be polled without waiting", [](TestCase &t)
         {
             TestContext test;
             t.IsTrue(test.runtime.memory().initialize(), "initialize runtime memory");
@@ -1744,6 +1746,85 @@ void register_ps2_runtime_io_tests()
                 t.IsTrue(second.ok, "requeued call succeeds");
                 t.Equals(second.reply, 100u, "requeued call reply");
                 t.Equals(s_echoRuns.load(), 2u, "requeued call ran once");
+            }
+
+            // 4. A call posted before an ExecPS2/LoadExecPS2 belongs to the previous program: the next drain fails it
+            // instead of running its server address in the new program's memory. Calls posted afterwards run.
+            // resetForExec drops every queued scheduler event, the IOP wake-up for that call too, and posts a new one:
+            // the scheduler's next event pass drains the queue without another post from the IOP thread.
+            {
+                constexpr uint32_t kNextEntry = 0x00125000u;
+                test.runtime.registerFunction(kNextEntry, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt) {
+                    rt->eeScheduler().requestStop();
+                    ctx->pc = 0u;
+                });
+                CallResult stale;
+                std::thread iopStale = callFromIop(kSdEcho, 5u, stale);
+                t.IsTrue(waitForQueued(1u), "call queued before the exec");
+                const uint64_t generation = test.runtime.eeScheduler().execGeneration();
+                R5900Context next{};
+                next.pc = kNextEntry;
+                test.runtime.eeScheduler().resetForExec(rdram, next);
+                t.Equals(test.runtime.eeScheduler().execGeneration(), generation + 1u, "resetForExec counts the exec");
+                test.runtime.eeScheduler().run(); // events first, then the new program's entry stops the loop
+                t.Equals(host.postedRpcCallCount(), static_cast<size_t>(0u), "resetForExec re-armed the IOP wake-up");
+                iopStale.join();
+                t.IsFalse(stale.ok, "a call posted before the exec fails");
+                t.Equals(s_echoRuns.load(), 2u, "its server does not run");
+
+                CallResult fresh;
+                std::thread iopFresh = callFromIop(kSdEcho, 10u, fresh);
+                t.IsTrue(waitForQueued(1u), "call queued after the exec");
+                host.drainPosted();
+                iopFresh.join();
+                t.IsTrue(fresh.ok, "a call posted after the exec runs");
+                t.Equals(fresh.reply, 11u, "and gets its reply");
+                t.Equals(s_echoRuns.load(), 3u, "its server ran once");
+            }
+
+            // 5. beginEeRpcCall puts the call on the same queue without a waiting IOP thread; the IOP polls it.
+            {
+                using Poll = ps2x::iop::IopHost::EeRpcPoll;
+                auto beginFromIop = [&host](uint32_t value) {
+                    uint64_t token = 0u;
+                    std::thread([&host, &token, value]() {
+                        ps2x::iop::IopThreadScopeForTests iopThread;
+                        token = host.beginEeRpcCall(kSdEcho, 3u, &value, sizeof(value), sizeof(uint32_t));
+                    }).join();
+                    return token;
+                };
+                const uint32_t value = 20u;
+                t.Equals(host.beginEeRpcCall(kSdEcho, 3u, &value, sizeof(value), sizeof(uint32_t)), static_cast<uint64_t>(0u),
+                         "outside the IOP thread the host declines (callEeRpcServer runs the server there)");
+                const uint64_t token = beginFromIop(value);
+                t.IsTrue(token != 0u, "the threaded host takes the call");
+                bool ok = true;
+                std::vector<uint8_t> reply{0xFFu};
+                t.IsTrue(host.pollEeRpcCall(token, ok, reply) == Poll::Pending, "pending until the EE thread drains");
+                t.IsFalse(ok, "no result while pending");
+                t.Equals(s_echoRuns.load(), 3u, "nothing ran yet");
+                host.drainPosted();
+                t.IsTrue(host.pollEeRpcCall(token, ok, reply) == Poll::Done, "done after the drain");
+                t.IsTrue(ok, "the call succeeded");
+                uint32_t word = 0u;
+                t.Equals(reply.size(), sizeof(word), "reply size");
+                if (reply.size() == sizeof(word))
+                    std::memcpy(&word, reply.data(), sizeof(word));
+                t.Equals(word, 21u, "reply comes from the EE server");
+                t.Equals(s_echoRuns.load(), 4u, "its server ran once");
+                t.IsTrue(host.pollEeRpcCall(token, ok, reply) == Poll::Unknown, "a finished token is forgotten");
+
+                const uint64_t forgotten = beginFromIop(30u);
+                host.forgetEeRpcCall(forgotten);
+                host.drainPosted();
+                t.Equals(s_echoRuns.load(), 4u, "a forgotten call never runs");
+                t.IsTrue(host.pollEeRpcCall(forgotten, ok, reply) == Poll::Unknown, "and its token is gone");
+
+                const uint64_t orphan = beginFromIop(40u);
+                host.setPostSifCommands(false);
+                t.IsTrue(host.pollEeRpcCall(orphan, ok, reply) == Poll::Done, "turning posting off finishes a queued call");
+                t.IsFalse(ok, "as a failure");
+                t.Equals(s_echoRuns.load(), 4u, "without running it");
             }
             host.setPostSifCommands(false);
         });

@@ -76,7 +76,8 @@ they are given or start). See [docs/CROSS_DEVICE_OPTIMIZATION.md](../docs/CROSS_
   `pgo_train.py` workload file, on disjoint halves of the logical CPUs (swapped every other pair), samples
   per-thread CPU with `thread_cpu_sample.py` and reads the `[fps]` lines; it writes `ab-summary.json` with the
   per-build means and the B-vs-A deltas. Leave out `--b` and give `--cap` / `--cap-at` for a single-build weak-host
-  run. See [docs/PGO.md](../docs/PGO.md) §6.
+  run. `--no-exit-after a` (or `b`) marks a build from before `PS2_EXIT_AFTER_*`: it is stopped from outside after
+  `exit_after_seconds` and judged on its CPU window and `[fps]` lines. See [docs/PGO.md](../docs/PGO.md) §6.
 - `isa_scan.py`, `frame_sizes.py`: AVX/AVX2/FMA/BMI instruction counts and per-function stack frames (dumpbin; set
   `DUMPBIN` or use a Visual Studio developer prompt).
 

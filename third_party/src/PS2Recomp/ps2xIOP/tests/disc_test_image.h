@@ -15,6 +15,8 @@ namespace disc_test
 {
     using Bytes = std::vector<uint8_t>;
     constexpr uint32_t sector = 2048, volume = 48, root = 20, directory = 21, payload = 26;
+    // Every directory record's recording date (ECMA-119 9.1.5): 2026-12-08 13:45:30, GMT+9.
+    constexpr uint8_t recorded[7] = {126, 12, 8, 13, 45, 30, 36};
 
     inline void be32(uint8_t *p, uint32_t value)
     {
@@ -35,6 +37,7 @@ namespace disc_test
         p[0] = static_cast<uint8_t>(length);
         both32(p + 2, lbn);
         both32(p + 10, size);
+        std::copy_n(recorded, 7, p + 18);
         p[25] = dir ? 2 : 0;
         p[32] = static_cast<uint8_t>(name.size());
         std::memcpy(p + 33, name.data(), name.size());

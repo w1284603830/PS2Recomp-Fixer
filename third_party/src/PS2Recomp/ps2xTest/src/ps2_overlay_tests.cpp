@@ -13,10 +13,13 @@
 #include <elfio/elfio.hpp>
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -164,6 +167,31 @@ namespace
         seg->add_section_index(text->get_index(), text->get_addr_align());
         return writer.save(path.string());
     }
+
+    // Sets an environment variable for one test and restores the previous value.
+    struct ScopedEnv
+    {
+        const char *name;
+        std::optional<std::string> before;
+        ScopedEnv(const char *key, const char *value) : name(key)
+        {
+            if (const char *old = std::getenv(key))
+                before = old;
+            set(value);
+        }
+        void set(const char *value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value ? value : "");
+#else
+            if (value)
+                setenv(name, value, 1);
+            else
+                unsetenv(name);
+#endif
+        }
+        ~ScopedEnv() { set(before ? before->c_str() : nullptr); }
+    };
 
     uint32_t fileCrc32(const std::filesystem::path &path)
     {
@@ -839,6 +867,59 @@ void register_ps2_overlay_tests()
 
             runtime.registerFunction(kCmdHandler, nullptr);
             runtime.registerFunction(kRpcServerFn, nullptr);
+            runtime.registerFunction(kChildEntry, nullptr);
+            ps2_overlays::clear();
+            PS2Runtime::setIoPaths(savedPaths);
+            std::error_code ignored;
+            std::filesystem::remove_all(dir, ignored);
+        });
+
+        tc.Run("PS2_EXEC_TRUSTED_CRC32 declares an exec target as trustExecElfCrc32 does", [](TestCase &t)
+        {
+            ps2_overlays::clear();
+            const PS2Runtime::IoPaths savedPaths = PS2Runtime::getIoPaths();
+            const std::filesystem::path dir = uniqueTempDir("ps2x-exec-trusted-env");
+            constexpr uint32_t kChildBase = 0x00360000u;
+            constexpr uint32_t kChildEntry = 0x00360010u;
+            std::vector<char> payload(0x20u, 0);
+            std::memcpy(payload.data(), "ENVTRUST", 8u);
+            t.IsTrue(writeTestElf(dir / "other.elf", kChildBase, kChildEntry, payload), "child ELF written");
+            PS2Runtime::IoPaths ioPaths = savedPaths;
+            ioPaths.cdRoot = dir;
+            PS2Runtime::setIoPaths(ioPaths);
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            R5900Context initCtx{};
+            initCtx.pc = 0x00100000u;
+            initCtx.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x100u));
+            runtime.eeScheduler().reset(rdram, initCtx);
+            auto childFn = [](uint8_t *, R5900Context *c, PS2Runtime *) { c->pc = 0u; };
+            t.IsTrue(runtime.registerFunction(kChildEntry, +childFn), "child entry function registers");
+            constexpr uint32_t kPathAddr = 0x00190000u;
+            std::strcpy(reinterpret_cast<char *>(rdram + kPathAddr), "cdrom0:\\other.elf;1");
+            auto loadExec = [&]() {
+                R5900Context ctx{};
+                ctx.pc = 0x00100000u;
+                ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(kPathAddr));
+                ps2_syscalls::dispatchNumericSyscall(0x06u, rdram, &ctx, &runtime);
+                return static_cast<int32_t>(_mm_extract_epi32(ctx.r[2], 0));
+            };
+
+            char crc[16];
+            std::snprintf(crc, sizeof(crc), "%08X", fileCrc32(dir / "other.elf"));
+            const std::string malformed = std::string("zz") + crc + ",0x" + crc + "q";
+            const std::string listed = std::string("12345678, ,0x") + crc + " ,";
+            ScopedEnv env("PS2_EXEC_TRUSTED_CRC32", nullptr);
+            t.Equals(loadExec(), -1, "without the variable the ELF is refused");
+            env.set(malformed.c_str());
+            t.Equals(loadExec(), -1, "malformed entries declare nothing");
+            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), 0u, "a refused ELF loads nothing");
+            env.set(listed.c_str());
+            t.Equals(loadExec(), 0, "a listed CRC32 (0x prefix, spaces, empty items) declares the ELF");
+            t.Equals(static_cast<uint32_t>(rdram[kChildBase]), static_cast<uint32_t>('E'), "child image loaded");
+
             runtime.registerFunction(kChildEntry, nullptr);
             ps2_overlays::clear();
             PS2Runtime::setIoPaths(savedPaths);

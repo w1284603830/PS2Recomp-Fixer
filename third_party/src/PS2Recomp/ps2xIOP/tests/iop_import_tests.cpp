@@ -325,7 +325,11 @@ namespace
         if (!expect(call(12) == 0x14 && call(50, static_cast<uint32_t>(-22)) == 1, "DVD media and layer control") ||
             !expect(call(83, buf, buf + 4) == 1 && memory.read32(buf) == 1 && memory.read32(buf + 4) == volume, "DVD9 geometry") ||
             !expect(search(10, "cdrom0:\\Dir\\Same.bin;1") == 1 && memory.read32(result) == payload &&
-                    memory.readString(result + 8, 16) == "SAME.BIN", "plain search selects layer zero") ||
+                    memory.readString(result + 8, 16) == "SAME.BIN;1", "plain search selects layer zero") ||
+            // cdvdman's sceCdlFILE date: {flags, second, minute, hour, day, month, year (u16)} from the record.
+            !expect(memory.read8(result + 24) == 0 && memory.read8(result + 25) == 30 && memory.read8(result + 26) == 45 &&
+                    memory.read8(result + 27) == 13 && memory.read8(result + 28) == 8 && memory.read8(result + 29) == 12 &&
+                    memory.read8(result + 30) == 0xEA && memory.read8(result + 31) == 0x07, "record date") ||
             !expect(search(84, "dir/same.bin", 1) == 1 && memory.read32(result) == volume + payload &&
                     memory.read32(result + 4) == 37, "layer one duplicate") ||
             !expect(search(84, "dir/same.bin", 0) == 1 && memory.read32(result) == payload, "layer zero duplicate") ||

@@ -15,6 +15,11 @@ The workload comes from the same file as PGO training (tools/pgo/pgo_train.py, d
 and the exit-after limit. Give the window enough time to reach the content the workload is about. Builds that print
 the same frame rate can still differ in CPU time: compare the threads, and run at least 4 pairs (2 per core half).
 Lower CPU % for the same work means a faster build. Results go to <out>/ab-summary.json.
+
+A build from before ps2_exit_after (base 2026-12-08), usually the one you ship today, cannot stop itself: name it with
+--no-exit-after a (or b). It is stopped once the workload's exit_after_seconds have passed instead of being killed at
+the timeout, and its run counts when the CPU window is full and it printed [fps] lines in the window (a stuck game
+prints none).
 """
 import argparse
 import ctypes
@@ -192,8 +197,10 @@ def run_pair(index, builds, train, w, a):
         except Exception:
             proc.kill()
             raise
+        old = label in a.no_exit_after_labels
         runs[label] = {'proc': proc, 'files': (so, se), 'dir': run_dir, 'cpus': cpus, 'limiter': limiter,
-                       'caps': [], 'offsets': [0, 0]}
+                       'caps': [], 'offsets': [0, 0], 'old': old, 'stopped': False,
+                       'stop_at': (w['exit_after_seconds'] or w['timeout']) if old else None}
     for r in runs.values():
         r['limiter'].resume()
     t0 = time.monotonic()
@@ -226,7 +233,13 @@ def run_pair(index, builds, train, w, a):
     for r in runs.values():
         r['offsets'][1] = (r['dir'] / 'stderr.log').stat().st_size
     deadline = w['timeout']
-    wait_until(deadline)
+    while time.monotonic() - t0 < deadline and any(r['proc'].poll() is None for r in runs.values()):
+        now = time.monotonic() - t0
+        for r in runs.values():
+            if r['old'] and now >= r['stop_at'] and r['proc'].poll() is None:
+                pgo.kill_tree(r['proc'])  # --no-exit-after: the build cannot stop itself
+                r['stopped'] = True
+        time.sleep(0.2)
     out = {}
     for label, r in runs.items():
         killed = r['proc'].poll() is None
@@ -240,10 +253,14 @@ def run_pair(index, builds, train, w, a):
         sample = json.loads(sample_path.read_text(encoding='utf-8')) if sample_path.is_file() else {}
         rows = len(sample.get('rows', []))
         exit_line = pgo.EXIT_LINE.encode() in log
+        fps = fps_window(log, *r['offsets'])
         problems = []
         if rows < max(1, int(0.8 * a.sample_seconds)):
             problems.append(f'only {rows} CPU samples (the run ended or was not running during the window)')
-        if w['require_exit_after'] and not exit_line:
+        if r['old']:
+            if not fps['fps_lines']:
+                problems.append('no [fps] lines in the window (a build stopped from outside needs them to show it ran)')
+        elif w['require_exit_after'] and not exit_line:
             problems.append('no clean exit-after stop')
         if killed:
             problems.append('killed at the timeout')
@@ -253,7 +270,8 @@ def run_pair(index, builds, train, w, a):
             'caps': r['caps'],
             'exit_code': r['proc'].returncode,
             'threads': thread_means(sample),
-            'fps': fps_window(log, *r['offsets']),
+            'fps': fps,
+            'stopped_from_outside': r['stopped'],
             'valid': not problems,
             'problems': problems,
         }
@@ -276,6 +294,8 @@ def main(argv=None):
     p.add_argument('--cap', type=float, default=0.0, help='hard CPU-rate cap in logical CPUs (0: none)')
     p.add_argument('--cap-at', type=float, default=0.0, help='host seconds after start for --cap')
     p.add_argument('--no-fps-env', dest='fps_env', action='store_false', help='do not set PS2_FPS=1')
+    p.add_argument('--no-exit-after', action='append', choices=('a', 'b'), default=[],
+                   help='this build predates ps2_exit_after and cannot stop itself (see above)')
     p.add_argument('--out', default='ab-out')
     a = p.parse_args(argv)
     if os.name != 'nt':
@@ -293,6 +313,16 @@ def main(argv=None):
     if a.sample_at + a.sample_seconds >= w['timeout']:
         print(f"ab_cpu.py: the sampling window ends after the workload's timeout ({w['timeout']:g} s)", file=sys.stderr)
         return 2
+    a.no_exit_after_labels = {a.label_a if x == 'a' else a.label_b for x in a.no_exit_after}
+    if a.no_exit_after:
+        stop_at = w['exit_after_seconds'] or w['timeout']
+        if a.sample_at + a.sample_seconds >= stop_at:
+            print(f'ab_cpu.py: the sampling window ends after the {stop_at:g} s at which a --no-exit-after build is '
+                  'stopped', file=sys.stderr)
+            return 2
+        if 'b' in a.no_exit_after and not a.b:
+            print('ab_cpu.py: --no-exit-after b without --b', file=sys.stderr)
+            return 2
     logical = os.cpu_count() or 1
     half_a, half_b = default_halves(logical)
     cpus_a = parse_cpus(a.cpus_a) if a.cpus_a else half_a

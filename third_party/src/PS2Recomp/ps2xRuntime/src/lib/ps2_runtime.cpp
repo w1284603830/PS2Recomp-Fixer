@@ -2070,6 +2070,9 @@ bool PS2Runtime::execPs2Entry(uint8_t *rdram,
     {
         return false;
     }
+    // [Fixer] This only checks that some function answers at the entry, not whose code it is: a program the game's
+    // loader put over the boot ELF's range, with no overlay image registered for it, passes with the boot ELF's own
+    // function there and then runs the wrong code (docs/GAME_PORTING.md section 6 in PS2Recomp-Fixer).
     if (!hasFunction(entry))
     {
         // [Fixer] ExecPS2 into code that was never recompiled would only reach the missing-function path after the

@@ -611,7 +611,7 @@ void EeScheduler::resetForExec(uint8_t *rdram, const R5900Context &nextContext)
     const bool fromGuest = m_guestExecuting.load(std::memory_order_acquire);
     const uint64_t savedCycle = m_eeCycle;
     const uint64_t savedVsync = m_vsyncTick;
-    ++m_execGeneration;
+    m_execGeneration.fetch_add(1u, std::memory_order_acq_rel);
     reset(rdram, nextContext);
     m_eeCycle = savedCycle;
     m_vsyncTick = savedVsync;
@@ -895,7 +895,7 @@ void EeScheduler::run()
         }
 
         const int runningId = running->id;
-        const uint64_t startExecGeneration = m_execGeneration;
+        const uint64_t startExecGeneration = m_execGeneration.load(std::memory_order_relaxed);
         try
         {
             if (auto *perf = dodWaitPerf(this)) perf->resume(*running);
@@ -948,7 +948,7 @@ void EeScheduler::run()
         }
         catch (const EeDispatcherTransfer &)
         {
-            if (m_execGeneration == startExecGeneration)
+            if (m_execGeneration.load(std::memory_order_relaxed) == startExecGeneration)
             {
                 if (GuestThread *stillAlive = thread(runningId))
                 {
