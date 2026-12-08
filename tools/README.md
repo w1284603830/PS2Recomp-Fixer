@@ -64,11 +64,34 @@ cannot establish full-game correctness.
 
 ## Performance and compatibility (`tools/perf/`)
 
-Game-neutral, Windows x64, read-only except `cpu_cap.py` (a Job Object CPU cap on the process it is given). See
-[docs/CROSS_DEVICE_OPTIMIZATION.md](../docs/CROSS_DEVICE_OPTIMIZATION.md).
+Game-neutral, Windows x64, read-only except `cpu_cap.py` and `ab_cpu.py` (Job Object CPU limits on the processes
+they are given or start). See [docs/CROSS_DEVICE_OPTIMIZATION.md](../docs/CROSS_DEVICE_OPTIMIZATION.md).
 
 - `thread_cpu_sample.py`: CPU % per named thread per interval (mean / p95 / max).
 - `thread_profile.py`: RIP sampling of one named thread, symbolized with the EXE `/MAP` (and `--map` for DLLs).
-- `cpu_cap.py`: weak-host simulation on a schedule (attach to a running port by process id).
+- `cpu_cap.py`: weak-host simulation on a schedule (attach to a running port by process id); after each step it
+  reads the cap and affinity back from the Job Object and prints them, so a cap Windows refused is not mistaken for
+  one that applied.
+- `ab_cpu.py`: A/B of two builds of a port on one PC. Each pair starts both builds at the same time from a
+  `pgo_train.py` workload file, on disjoint halves of the logical CPUs (swapped every other pair), samples
+  per-thread CPU with `thread_cpu_sample.py` and reads the `[fps]` lines; it writes `ab-summary.json` with the
+  per-build means and the B-vs-A deltas. Leave out `--b` and give `--cap` / `--cap-at` for a single-build weak-host
+  run. See [docs/PGO.md](../docs/PGO.md) §6.
 - `isa_scan.py`, `frame_sizes.py`: AVX/AVX2/FMA/BMI instruction counts and per-function stack frames (dumpbin; set
   `DUMPBIN` or use a Visual Studio developer prompt).
+
+## Release builds: LLVM and PGO
+
+- `fetch_llvm.py`: downloads the pinned official LLVM 23.1.5 Windows package once (into `third_party/_downloads/`),
+  checks its SHA-256 and size, and unpacks the subset a build needs (`clang-cl`, `lld-link`, `llvm-lib`, `llvm-rc`,
+  `llvm-profdata`, `llvm-undname`, `llvm-symbolizer` and the clang resource directory, about 260 MB) into
+  `third_party/_llvm/llvm-23.1.5`, where `build_all.ps1 -Toolchain clang` finds it. `--full` unpacks everything,
+  `--archive` uses a package you downloaded yourself, `--dest` picks another folder. Python's own `tarfile`/`lzma`
+  unpack it (the `tar.exe` of Windows 10 cannot read `.tar.xz`).
+- `pgo/pgo_train.py`: the PGO training loop for a port ([docs/PGO.md](../docs/PGO.md)). `run` starts the
+  instrumented (`-Pgo generate`) build once per workload of a TOML (Python 3.11+) or JSON file, hidden, with a
+  clean environment, a profile file per run and a timeout, and writes `pgo-train-receipt.json`; `merge` combines
+  the profiles with their weights into `merged.profdata`; `report` lists the hottest functions, demangled;
+  `check` reads a `-Pgo use` build log and counts functions the profile does not match. Workload template:
+  [`examples/pgo/pgo_workloads.example.toml`](../examples/pgo/pgo_workloads.example.toml); the CI loop over
+  `ps2x_tests`: [`examples/pgo/ci_ps2x_tests.toml`](../examples/pgo/ci_ps2x_tests.toml).

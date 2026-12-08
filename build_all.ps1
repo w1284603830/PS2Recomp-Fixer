@@ -4,10 +4,12 @@ param(
     [switch]$NoTests,                # skip running ps2x_tests.exe at the end
     [switch]$CheatMenu,              # optional F2 cheat menu (cheats), default OFF: docs/CHEATS.md
     [switch]$Trainer,                # optional F3 trainer panel, default OFF: docs/TRAINER.md
-    # PS2Recomp compiler. msvc: Visual Studio 2022 generator. clang: clang-cl + lld-link with Ninja, the release route
-    # of the ports (docs/PGO.md). kzvu.lib and pcsx2gs.dll are built with MSVC either way.
-    [ValidateSet('msvc', 'clang')][string]$Toolchain = 'msvc',
-    [string]$LlvmDir = '',           # clang: LLVM root with bin\clang-cl.exe (default: $env:PS2X_LLVM_DIR, then C:\Program Files\LLVM)
+    # PS2Recomp compiler. clang (default): clang-cl + lld-link 23.1.5 with Ninja, the release route of the ports
+    # (docs/PGO.md); without LLVM the build stops with a message instead of switching compilers. msvc: Visual Studio
+    # 2022 generator, as before 2026-12-08. kzvu.lib and pcsx2gs.dll are built with MSVC either way.
+    [ValidateSet('msvc', 'clang')][string]$Toolchain = 'clang',
+    [string]$LlvmDir = '',           # clang: LLVM root with bin\clang-cl.exe (default: $env:PS2X_LLVM_DIR, then
+                                     # third_party\_llvm\llvm-23.1.5 from tools\fetch_llvm.py, then C:\Program Files\LLVM)
     [ValidateSet('off', 'generate', 'use')][string]$Pgo = 'off',  # clang only: PGO training build / optimised build
     [string]$PgoProfile = '',        # -Pgo use: the merged .profdata (tools/pgo/pgo_train.py merge)
     [ValidateSet('off', 'runtime', 'all')][string]$Lto = 'off'    # clang only: ThinLTO for ps2_runtime / every target
@@ -16,11 +18,12 @@ param(
 # prebuilt package is downloaded by CMake unless third_party\_downloads has it). Order: kzvu.lib (PCSX2 microVU,
 # linked into the runtime) -> pcsx2gs.dll (PCSX2 hardware GS) -> PS2Recomp (ps2_recomp, ps2_analyzer, ps2_runtime +
 # ps2EntryRunner, the test programs), then the tests. Needs Visual Studio 2022 (MSVC x64) and CMake 3.24+, and for
-# -Toolchain clang the official LLVM Windows package (docs/PGO.md). Run in PowerShell, not Git Bash (Git Bash rewrites
-# /DWIN32-style flags into paths).
+# the default -Toolchain clang the official LLVM 23.1.5 Windows package (python tools\fetch_llvm.py, docs/PGO.md).
+# Run in PowerShell, not Git Bash (Git Bash rewrites /DWIN32-style flags into paths).
+#   python tools\fetch_llvm.py
 #   powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain clang
-# PS2Recomp build folders: build\ps2recomp (msvc); build\clang[-pgogen|-pgo][-lto-<mode>]\ps2recomp (clang).
+#   powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain msvc
+# PS2Recomp build folders: build\clang[-pgogen|-pgo][-lto-<mode>]\ps2recomp (clang); build\ps2recomp (msvc).
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 if ($BuildDir -eq '') { $BuildDir = Join-Path $root 'build' }
@@ -91,7 +94,9 @@ if (($Toolchain -eq 'clang') -and ($Part -in 'all', 'ps2recomp')) {
     $llvmBin = Join-Path $LlvmDir 'bin'
     foreach ($tool in 'clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe', 'llvm-rc.exe') {
         if (-not (Test-Path (Join-Path $llvmBin $tool))) {
-            throw "$tool not found in $llvmBin. Run python tools\fetch_llvm.py (LLVM 23.1.5, docs/PGO.md), or pass -LlvmDir / set PS2X_LLVM_DIR."
+            throw ("$tool not found in $llvmBin. The default compiler is clang-cl: run python tools\fetch_llvm.py " +
+                   '(LLVM 23.1.5, docs/PGO.md) or pass -LlvmDir / set PS2X_LLVM_DIR; for the Visual Studio compiler ' +
+                   'pass -Toolchain msvc.')
         }
     }
     Import-MsvcEnvironment

@@ -1,7 +1,7 @@
 # Cross-device performance and compatibility for PS2 recompilation ports
 
 [繁體中文](CROSS_DEVICE_OPTIMIZATION.zh-TW.md) · [Porting](GAME_PORTING.md) · [Regression testing](REGRESSION_TESTING.md) ·
-[Host timing](HOST_TIMING.md)
+[Host timing](HOST_TIMING.md) · [Release builds (PGO)](PGO.md)
 
 Reports of the form "the movies stutter on some PCs", "some PCs cannot play movies", "the game stutters", and
 "it does not start on Xeon PCs" collected from ports built on this base. Each item below is game-neutral (a shared
@@ -17,6 +17,7 @@ before claiming anything. Source changes are tagged `[Fixer]`.
 | Where does that thread spend time? | `thread_profile.py <pid> GameThread 40 runner.map out.json` (RIP sampling at 1 kHz, symbolized with the EXE's `/MAP`); for a DLL add `--map pcsx2gs.dll=pcsx2gs.map`. Expect about half the samples in `ntdll` (waiting for the frame). |
 | Is it smooth for the player? | Game frames/s (display flips, DISPFB changes) next to presented fields/s. Under CPU contention the fields can stay at 60 while the game drops to half speed. |
 | How does it behave on a slower PC? | `cpu_cap.py <pid> --cpus 2,4 --step T:C ...` caps the process to C logical CPUs after the route reaches the content. Run old and new builds side by side on disjoint CPUs; expect several fps of noise. |
+| Is build B faster than build A? | `ab_cpu.py --workloads w.toml --workload battle --a A.exe --b B.exe --pairs 4 --sample-at 60 --sample-seconds 30`: both builds at the same time on disjoint CPU halves, swapped every pair, per-thread CPU and game frames/s per build ([PGO.md §6](PGO.md#6-build-with-the-profile-and-verify-it)). One build after the other mixes in thermal and background drift. |
 | Does it survive other programs running? | Run 1 busy process per logical CPU next to the game and read the game frames/s. |
 | Did a change alter game behaviour? | Cross-build determinism: catch-up off, forced seeds, frame-locked input, EE RAM dumps at fixed logic frames. First measure a same-build pair (the noise floor: host-timing counters), then compare builds. |
 | Is a decoder change bit-exact? | Hash the bytes delivered to the game at fixed milestones (the IPU prints FNV-1a every 16 MiB with `DOD_PERF=1`) for old and new paths. |
@@ -100,6 +101,10 @@ microVU output ~6 %, memory/DMA ~4 %, GIF/VIF ~3 %.
   indirection (game overrides, the patched-ELF interpreter and relocatable modules depend on it).
 - Link-time code generation for the runtime library only (`INTERPROCEDURAL_OPTIMIZATION_RELEASE` on `ps2_runtime`,
   `/LTCG` on the runner); not for 10k generated files. `/GS-` for generated code.
+- **Compiler and profile.** The largest single gain was not a source change: clang-cl with a profile trained on the
+  port (PGO) took the game thread from 43.3 % to 28.1 % of a core in this port's measured scene (clang-cl alone
+  −20 %, the profile a further −19 %), with the same sources. The clang route builds the runtime with `-Lto runtime`
+  the way MSVC uses `/LTCG` above. Procedure, workloads and checks: [PGO.md](PGO.md).
 - **Do not `__forceinline` the per-instruction helpers** into generated code. On a 32k-line generated function:
 
   | Header variant | Stack frame | Instructions |
@@ -138,7 +143,9 @@ microVU output ~6 %, memory/DMA ~4 %, GIF/VIF ~3 %.
 5. Weak-host comparison (old vs new side by side) and a background-load run, reading game frames/s.
 6. Frame-size scan after any change to headers that generated code includes.
 7. Crash-dump test; diagnostics package test.
-8. Keep claims to what ran: one PC is not "all PCs"; a boot-only SDE run is not a 3D run.
+8. Release build with clang-cl and a profile trained on the port; `pgo_train.py check` on the build log, the ISA scan
+   and the SDE check repeated on that EXE, a CPU A/B against the unprofiled build ([PGO.md](PGO.md)).
+9. Keep claims to what ran: one PC is not "all PCs"; a boot-only SDE run is not a 3D run.
 
 ## Switches (tests and support)
 

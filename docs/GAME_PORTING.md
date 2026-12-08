@@ -67,6 +67,7 @@ Ones with game-specific content now take that content from you instead of fixing
 | `PS2_TRAINER`, `PS2_TRAINER_MENU_AT` | see [TRAINER.md](TRAINER.md) (F3 trainer builds only) |
 | `PS2_VU1_CLAMP`, `PS2_VU0_CLAMP` | microVU clamp mode 0..3 for VU1 / VU0, default 1 |
 | `PS2_RUMBLE_TRACE=1` | log libpad actuator alignment and motor values |
+| `PS2_EXIT_AFTER_SECONDS=<s>`, `PS2_EXIT_AFTER_FIELDS=<n>` | stop cleanly after s host seconds or n guest fields (PGO training and scripted runs, [PGO.md](PGO.md)) |
 
 ## 4. What is still the first port's
 
@@ -197,3 +198,22 @@ build time stay direct C++ calls: do not give the main ELF functions in a range 
 images and into the main ELF are dispatched at run time; list targets that only another image calls as `entry_points`
 of the image that contains them. A game that relocates one image to different addresses needs one recompilation per
 load address. Overlay identities and addresses are game data: keep them in your port, not in this repository.
+
+## 7. Release build
+
+Ship the port built with clang-cl and a profile trained on your game, not the plain MSVC build. The profile is game
+data: it comes from runs of your port, so this base cannot ship one, and each port trains its own before every
+release. The full procedure is in [PGO.md](PGO.md); the short form:
+
+1. `python tools/fetch_llvm.py` (LLVM 23.1.5), then build an instrumented runner with
+   `build_all.ps1 -Part ps2recomp -Toolchain clang -Pgo generate` (or the CMake options in PGO.md for your own tree).
+2. Copy [`examples/pgo/pgo_workloads.example.toml`](../examples/pgo/pgo_workloads.example.toml) into your port and
+   script 3 or more runs that stop themselves (`exit_after_seconds` / `exit_after_fields`, input from
+   `PS2_PAD_SCRIPT`): menus and movies, normal play, an effects-heavy scene, loading and saving.
+3. `python tools/pgo/pgo_train.py run`, `merge` and `report`, then build with `-Pgo use -PgoProfile <merged.profdata>`
+   (optionally `-Lto all`).
+4. `pgo_train.py check` on the build log, the ISA and subsystem checks, a full functional pass of the release build,
+   and a CPU A/B against the unprofiled build with `tools/perf/ab_cpu.py`.
+
+Retrain when the game code, the runtime or the compiler changes. Your runner must call `ps2x::pgoFlush()` before any
+`std::_Exit` it adds; the bundled runners already do.

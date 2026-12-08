@@ -36,9 +36,10 @@
 - **離線優先 `ps2autotests` 測試框架**：`tools/run_ps2autotests.py`（預設零網路、僅顯式 `--fetch` 下載鎖定版本的 `unknownbrackets/ps2autotests`），每個測試可用 `--prepare-cmd` 先重編譯與建置，自動過濾執行期日誌、產生 unified diff、`--known-diff`、`--reclassify` 與 Markdown 摘要。靜態重編譯器只能執行建置時納入的程式碼，因此每個測試 ELF 都要各自重編譯與建置。
 - **選用金手指與修改器（預設屏蔽編出）**：F2 `cheats.ini` 面板（`-DPS2X_ENABLE_CHEAT_MENU=ON`）與 F3 移植自訂修改器（`-DPS2X_ENABLE_TRAINER=ON`），倉庫本身不附任何遊戲金手指。
 - **主機端最佳化**：UTF-8 程序代碼頁、日誌家目錄路徑隱碼（`ps2_hide_home.h`）、單一 deadline 限幀器，以及 `tools/perf/` 效能與 ISA 掃描腳本。
+- **clang-cl 正式版路線（PGO 與 ThinLTO）**：PS2Recomp 預設用 clang-cl 建置，LLVM 23.1.5 由 `tools/fetch_llvm.py` 取得；`build_all.ps1 -Pgo generate|use -Lto runtime|all`、讓訓練自行結束的 `ps2x::pgoFlush()` 與 `PS2_EXIT_AFTER_SECONDS`／`PS2_EXIT_AFTER_FIELDS`、`tools/pgo/pgo_train.py`（run／merge／report／check）與 `tools/perf/ab_cpu.py`（不重疊核心同時 A/B）。每個移植各自訓練自己的 profile：[docs/PGO.zh-TW.md](docs/PGO.zh-TW.md)。
 
 完整歷程清單：[IMPROVEMENTS.zh-TW.md](IMPROVEMENTS.zh-TW.md)（英文 [IMPROVEMENTS.md](IMPROVEMENTS.md)）。
-相對於上游 `eb8688b` 的逐行差異維持在 [patches/README.md](patches/README.md) 的 23 份有序補丁中（已全數套用於庫內源碼，並由自動化測試逐位元組驗證一致）。
+相對於上游 `eb8688b` 的逐行差異維持在 [patches/README.md](patches/README.md) 的 25 份有序補丁中（已全數套用於庫內源碼，並由自動化測試逐位元組驗證一致）。
 
 ---
 
@@ -91,6 +92,7 @@
 - `git` 與 Windows PowerShell 5.1
 - Python 3.9 以上（建置測試閘門 `tools/check_test_results.py` 與各離線工具／測試需要）
 - 約 2 GB 可用磁碟空間（供相依下載與完整建置）
+- LLVM 23.1.5，PS2Recomp 預設以 clang-cl 建置（`python tools/fetch_llvm.py` 下載一次官方套件，約 900 MB，核對 SHA-256 後解壓約 260 MB 到 `third_party\_llvm\`）；用 `-Toolchain msvc` 時不需要
 
 ---
 
@@ -100,10 +102,22 @@
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File fetch_deps.ps1
+python tools/fetch_llvm.py
 powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1
 ```
 
-`build_all.ps1` 依序建置 `kzvu.lib`、`pcsx2gs.dll` 與 PS2Recomp（`ps2_recomp.exe`、`ps2_analyzer.exe`、`ps2_runtime.lib`、`ps2EntryRunner.exe` 及測試程式），並依 suite／名稱／狀態驗證 `ps2x_tests` 具名歷史例外，以及全部 9 套 IOP 測試與 45 項 GS 快取測試。常用參數：`-BuildDir <資料夾>`、`-Part kzvu|gs|ps2recomp`、`-NoTests`、`-CheatMenu`、`-Trainer`。
+`build_all.ps1` 依序建置 `kzvu.lib`、`pcsx2gs.dll` 與 PS2Recomp（`ps2_recomp.exe`、`ps2_analyzer.exe`、`ps2_runtime.lib`、`ps2EntryRunner.exe` 及測試程式），並依 suite／名稱／狀態驗證 `ps2x_tests` 具名歷史例外，以及全部 9 套 IOP 測試與 45 項 GS 快取測試。常用參數：`-BuildDir <資料夾>`、`-Part kzvu|gs|ps2recomp`、`-NoTests`、`-CheatMenu`、`-Trainer`、`-Toolchain clang|msvc`、`-LlvmDir <LLVM>`；正式版建置另有 `-Pgo off|generate|use`、`-PgoProfile <merged.profdata>`、`-Lto off|runtime|all`。
+
+PS2Recomp 預設用 clang-cl 與 lld-link 23.1.5 建置，也就是各移植發布時用的編譯器；找不到 LLVM 時建置會停下並說明，不會自動改用別的編譯器。`-Toolchain msvc` 照舊用 Visual Studio 建置（資料夾 `build\ps2recomp`），兩者通過同一個測試閘門。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp                      # build\clang\ps2recomp
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Pgo generate        # 儀器化
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Pgo use -PgoProfile pgo-train\merged.profdata
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain msvc      # build\ps2recomp
+```
+
+kzvu 與 GS DLL 仍用 MSVC 建置。profile 來自你的遊戲，所以訓練是每個移植發布前的工作：[docs/PGO.zh-TW.md](docs/PGO.zh-TW.md)（[English](docs/PGO.md)）。
 
 以下獨立測試無須先執行 `fetch_deps.ps1` 即可直接建置驗證：
 
@@ -153,21 +167,23 @@ python -I tools/new_port.py --iso D:\games\MyGame.chd --out D:\ports\mygame --ti
 5. **探索與補齊遺漏目標 PC**：執行時加上 `--misses misses.txt`（或 `PS2_MISSES_FILE`），或用 `python tools/explore_capture.py run ...` 進行限時探索，以 `apply-misses <recomp.toml> <misses...> [--rebuild-cmd "..."]` 把主 ELF 的遺漏位址寫入 `recomp.toml`（或用 `merge-misses --format toml` 只列出），重複到不再出現新的遺漏，並用 `inspect-ram --scan-mips` 檢視 RAM 傾印與產生 `[overlay]` 範本。
 6. **設定 `main.cpp` 與 `game.ini`**：複製 `examples/generic_runner/main.cpp`，依 [docs/GAME_PORTING.md](docs/GAME_PORTING.md) 傳入該遊戲專屬的 `gs_options`、`gparam`、成功 `loadELF` 後套用的 IPU／MPEG／字型設定、`dodKzvuInstall(runtime, "microvu")`，以及選用的 `PS2_VU0_BACKEND`、`PS2_AUDIO_STRETCH`、`PS2_PACE`、`PS2_SIO2_MC0`/`PS2_SIO2_MC1`。
 7. **部署必要檔案於執行檔旁**：`pcsx2gs.dll`、`resources\`（取自 `third_party/src/pcsx2gs/pcsx2-gs/resources`）、`SDL2.dll`（`third_party/src/SDL2-2.30.9/lib/x64`）、建置複製的 FFmpeg DLL，以及你合法取得的遊戲媒體。
+8. **正式版建置**：移植功能完成後，用 clang-cl 與以你的遊戲訓練的 profile 建置（儀器化建置、腳本化且自行結束的工作量、合併、最佳化建置、A/B 量測），然後重做完整功能驗收：[docs/PGO.zh-TW.md](docs/PGO.zh-TW.md)。
 
 ---
 
 ## 測試與驗證
 
-2026-12-08 於本地 Windows／MSVC 審查修正分支 `maint/20261208-review-fixes` 之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
+2026-12-08 於本地 Windows（clang-cl 與 MSVC）分支 `maint/20261208-review-fixes` 之完整回歸結果（完整歷史見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)）：
 
 | 測試套件 | 結果（2026-12-08） |
 |---|---|
-| `ps2x_tests`（`build_all.ps1`） | **497 項／473 通過／24 項既有具名例外／0 新增失敗** |
+| `ps2x_tests`（`build_all.ps1`） | **499 項／475 通過／24 項既有具名例外／0 新增失敗**，clang-cl 23.1.5（預設，以及 `-Pgo generate`、`-Pgo use`、`-Lto runtime`、`-Lto all`）與 `-Toolchain msvc` 皆同 |
 | `ps2xIOP` 套件（整合與獨立 `build/iop`） | **9／9 全數通過**（emulator、imports、compat 18/18、import version 6/6、SPU2、mailbox 6/6、SIF DMA/intr 10/10、SIO2 MC/2P 2/2、SIF/CDVD/ROMDIR 5/5） |
 | GS 快取測試 | **45／45 通過** |
 | 邊界測試 CTest（`build/boundaries`） | **89／89 通過**（CHD／zstd、ISO／BIN+CUE／CSO／CHD／DVD9 光碟、WSOLA 音訊、VFS／UTF-8／CP932／GBK／Big5 編碼、記憶體／VAG、overlay、主機工具、記憶卡耐久度、SIO2 ECC／mcfs／2P） |
-| 離線 Python 測試（`unittest discover -s tests`） | **88 項 Windows 可執行測試全過、0 失敗**（199 項 Linux `g++`／UBSan／ASan 測試在 Windows 跳過，只在 CI `headless` 執行）；含 **24／24** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`） |
-| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)。2026-12-07 在 `main` 上的執行失敗（`windows-boundaries`、`headless`），修正在本分支，Linux 結果要等 CI 實際執行後才知道（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
+| 離線 Python 測試（`unittest discover -s tests`） | **108 項 Windows 可執行測試全過、0 失敗**（199 項 Linux `g++`／UBSan／ASan 測試在 Windows 跳過，只在 CI `headless` 執行）；含 **25／25** 上游補丁逐位元組往返一致驗證（`test_upstream_patch.py`）與 PGO／A/B 工具測試（`test_pgo_train.py`） |
+| 以 `ps2x_tests` 為工作量的 PGO 流程 | 儀器化建置 → `pgo_train.py run`／`merge`／`report` → `-Pgo use` 建置：測試通過，`pgo_train.py check` 能抓到刻意加入的控制流程改動 |
+| GitHub Actions CI（[neutral-base.yml](.github/workflows/neutral-base.yml)） | 每次 push／PR 執行 4 個工作：`headless`（Ubuntu）、`windows-gs`、`windows-boundaries`（含 Windows 離線 Python 與補丁驗證）、`windows-iop`（9 套獨立 IOP 測試）；在這些測試移植到 Windows clang-cl 之前，`headless` 只回報結果、不讓整體失敗。完整 `ps2x_tests` 建置放在手動觸發的 [ps2x-tests.yml](.github/workflows/ps2x-tests.yml)，分 `msvc`、`clang`、`clang-pgo`（完整 PGO 流程）三個工作。2026-12-07 在 `main` 上的執行失敗（`windows-boundaries`、`headless`），修正在本分支，Linux 結果要等 CI 實際執行後才知道（見 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)） |
 
 > **證據邊界聲明**：基底建置、合成單元測試與空 runner 通過僅代表共用機制正確，不能代替實際遊戲流程、畫面與聽感驗收，亦不保證其他顯卡或遊戲相容。各遊戲驗收請遵循 [docs/REGRESSION_TESTING.zh-TW.md](docs/REGRESSION_TESTING.zh-TW.md)（[English](docs/REGRESSION_TESTING.md)）、[docs/NEUTRAL_BASE_MIGRATION.md](docs/NEUTRAL_BASE_MIGRATION.md)、[docs/PARTICLE_EDGE_PROFILES.md](docs/PARTICLE_EDGE_PROFILES.md) 與 [docs/HOST_TIMING.md](docs/HOST_TIMING.md)。
 

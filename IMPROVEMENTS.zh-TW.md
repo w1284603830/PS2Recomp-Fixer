@@ -444,3 +444,35 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
   - 現在用 `.gitattributes` 讓 `patches/*.diff` 與 `third_party/src/PS2Recomp/**` 原樣檢出。
   - 原生 `chdunpack` 測試在未建置執行檔時跳過；會建置它的 `windows-boundaries` 設定 `PS2_REQUIRE_CHDUNPACK=1`，缺檔仍算失敗。
   - 原計畫的完整 `ps2x_tests` CI 工作一直沒加上，現在是手動觸發的 `.github/workflows/ps2x-tests.yml`（先 `fetch_deps.ps1`，再以相同測試閘門執行 `build_all.ps1`），不會在 push 時自動執行。
+
+## 33. clang-cl 正式版路線：PGO 與 ThinLTO（2026-12-08）
+
+以本基底製作的移植，發布時都用 clang-cl 與 lld-link 23.1.5 編譯 runtime，並用以該遊戲訓練的 profile 做 PGO；但基底本身只能用 MSVC 建置，也沒有訓練或檢查 profile 的方法。vendored 的修改收在上游補丁 #25（`patches/PS2Recomp_clang_pgo_20261208.diff`），教學見 [docs/PGO.zh-TW.md](docs/PGO.zh-TW.md)（[English](docs/PGO.md)）。
+
+- **建置**：
+  - `build_all.ps1` 現在預設用 clang-cl 建置 PS2Recomp（`-Toolchain clang`），搭配 Ninja 與各移植發布用的旗標（不設 `CMAKE_BUILD_TYPE`，`/O2 /DNDEBUG -msse4.1`）。
+  - 找不到 LLVM 時會停下並說明取得方法，不會自動改用別的編譯器；`-Toolchain msvc` 保留 Visual Studio 建置。
+  - 新參數：`-LlvmDir`、`-Pgo off|generate|use`、`-PgoProfile`、`-Lto off|runtime|all`。
+  - 每種建置有自己的資料夾（`build\clang[-pgogen|-pgo][-lto-<模式>]\ps2recomp`，MSVC 是 `build\ps2recomp`）。
+  - `kzvu.lib` 與 `pcsx2gs.dll` 仍用 MSVC。
+- **CMake**（`cmake/PS2XClangRelease.cmake`）：
+  - 加上 clang 編譯 runtime 的 SSE4.1 intrinsic 所需的 `-msse4.1`。
+  - 從 clang 的資源目錄找 profile runtime。
+  - 新選項 `PS2X_PGO`、`PS2X_PGO_PROFILE`、`PS2X_LTO`、`PS2X_LTO_JOBS`。
+  - 使用 profile 時保留「profile 過期」與「未取樣」兩種警告，以便檢查建置記錄。
+  - `ReleaseMode.cmake` 只在設定 `PS2X_ENABLE_FAST_MATH` 時才加 `/fp:fast`，對 clang-cl 不加 `/Qspectre-`。
+- **profile 一定要寫到磁碟**：runtime、手把程式與兩個附帶的 runner 都用 `std::_Exit` 結束，會跳過 profile 寫出。`ps2x::pgoFlush()`（`ps2_pgo.h`）先寫出 profile，在非儀器化建置中什麼都不做。`PS2_EXIT_AFTER_SECONDS`／`PS2_EXIT_AFTER_FIELDS` 在主機秒數或客體場數到達後正常結束，讓訓練執行自行停止。
+- **換了 profile 就會生效**：Ninja 不追蹤 profile 檔的內容。`build_all.ps1` 傳入以 SHA-256 命名的副本，所以新 profile 會讓全部重編，同一份 profile 再建置則什麼都不重編。
+- **工具**：
+  - `tools/fetch_llvm.py`：下載鎖定版本的 LLVM 23.1.5 Windows 套件，核對大小與 SHA-256，只把建置需要的部分解壓到 `third_party\_llvm\`。
+  - `tools/pgo/pgo_train.py`，共四個指令：
+    - `run`：依 TOML 或 JSON 檔中的工作量訓練，隱藏視窗、清乾淨環境、有逾時，並寫出收據。
+    - `merge`：依權重合併 profile。
+    - `report`：列出最熱的函式。
+    - `check`：計算 `-Pgo use` 建置記錄中不相符的函式數。
+  - `tools/perf/ab_cpu.py`：兩個版本同時跑在不重疊的兩半核心上，每對交換，回報各執行緒 CPU 與遊戲幀/秒。
+  - `tools/perf/cpu_cap.py`：現在會回讀 Job Object 的限制。
+  - 範本放在 `examples/pgo/`。
+- **CI**：手動觸發的 `ps2x-tests.yml` 分 `msvc`、`clang`、`clang-pgo` 三個工作；`clang-pgo` 以 `ps2x_tests` 當工作量跑完整流程。`neutral-base.yml` 在 Windows 上執行 `tests.test_pgo_train`。
+- **測試**：新增 2 項 `ps2x_tests`（非儀器化建置中的 `pgoFlush`、exit-after 設定），以及 `tests/test_pgo_train.py`。`tools/new_port.py` 優先找 clang 建置的工具。
+- **這裡沒做的**：本庫沒有訓練任何遊戲。PGO.zh-TW.md §1 的數字來自各移植，各自在自己的場景與電腦上量測。

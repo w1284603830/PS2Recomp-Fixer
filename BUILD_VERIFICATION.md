@@ -1,5 +1,41 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, clang-cl release route with PGO and ThinLTO (`maint/20261208-review-fixes`, after `6701bdb`):**
+[IMPROVEMENTS.md](IMPROVEMENTS.md) section 33 and upstream patch #25. Windows, VS 2022 Build Tools with its CMake and
+Ninja, LLVM 23.1.5 (the official package, unpacked outside the repository and given with `PS2X_LLVM_DIR`), on existing
+build folders:
+- Every kind of PS2Recomp build passes the same gate: `ps2x_tests` **499 total, 475 passed, 24 reviewed historical
+  exceptions, 0 new failures** (the two new cases are the exit-after limits and `pgoFlush`), the 9 bundled IOP suites,
+  GS cache 45/45. The builds checked:
+  - `build_all.ps1 -Part ps2recomp` with no toolchain option (now clang-cl), and with `-Toolchain msvc`.
+  - The clang-cl builds `-Pgo generate`, `-Pgo use`, `-Lto runtime` and `-Lto all`.
+- Without LLVM, the default build stops before configuring and names `tools\fetch_llvm.py`, `-LlvmDir` /
+  `PS2X_LLVM_DIR` and `-Toolchain msvc` (exit 1).
+- The PGO loop of [docs/PGO.md](docs/PGO.md) §3.1, with `ps2x_tests` as the workload
+  (`examples/pgo/ci_ps2x_tests.toml`), ran end to end: instrumented build, `pgo_train.py run`, `merge`, `report`,
+  `-Pgo use` build, then `check` on its log.
+  - `check` reports only the expected mismatches: each test program's `main`, and `pgoFlush`, which compiles
+    differently in the two builds.
+  - A deliberate control-flow change in a profiled runtime function was reported as a mismatch.
+  - Building again with the same profile rebuilt 0 units. A profile under a new name (the content-hash copy) rebuilt
+    all 287 units.
+- `tools/fetch_llvm.py` downloaded the real package. Its size and SHA-256 matched the pinned values. It extracted the
+  build subset (346 files), whose `clang-cl` reports 23.1.5.
+- `tools/perf/ab_cpu.py`, with a synthetic two-build A/A run (a Python script standing in for a port, `GameThread`
+  named, `[fps]` lines):
+  - Two swapped pairs on disjoint CPU halves gave a CPU delta of −2.1%.
+  - The `--cap` step's Job Object limits were read back.
+- Python:
+  - The `windows-boundaries` list with `PS2_REQUIRE_CHDUNPACK=1`, now including `tests.test_pgo_train`: 101 tests
+    run, 0 failed, 10 skipped.
+  - Full `unittest discover -s tests`: 307 tests, 108 passed, 199 skipped (Linux `g++`/ASan/UBSan), 0 failed. This
+    includes patch parity 25/25.
+- Not verified:
+  - The changed `ps2x-tests.yml` jobs have not run on GitHub: nothing is pushed yet.
+  - No game was trained or measured in this repository. The port numbers in PGO.md §1 come from the ports.
+  - The ThinLTO builds were checked for correctness only, not for speed.
+  - The walkthrough of PGO.md §3.1 was done by the guide's author, not by an independent reader.
+
 **2026-12-08, review fixes for Phases 4A–4C (`maint/20261208-review-fixes`, branched from `main` `5e59a2d`):**
 [IMPROVEMENTS.md](IMPROVEMENTS.md) section 32 and upstream patch #24. Windows/MSVC (VS 2022 Build Tools, its bundled
 CMake), on the working tree before commit, with the pinned dependencies already fetched:

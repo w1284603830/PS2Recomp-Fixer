@@ -76,9 +76,14 @@ workarounds. Particle-edge fixes require independent qualification per game. Dev
   port-registered trainer panel (`-DPS2X_ENABLE_TRAINER=ON`). No game cheats are shipped.
 - **Host ergonomics**: UTF-8 process code page, home-directory log redaction (`ps2_hide_home.h`), one-deadline frame
   pacer, and `tools/perf/` profiling/ISA-audit scripts.
+- **clang-cl release route with PGO and ThinLTO**: PS2Recomp builds with clang-cl by default, with the pinned LLVM
+  23.1.5 from `tools/fetch_llvm.py`; `build_all.ps1 -Pgo generate|use -Lto runtime|all`, `ps2x::pgoFlush()` and
+  `PS2_EXIT_AFTER_SECONDS` / `PS2_EXIT_AFTER_FIELDS` for self-ending training runs, `tools/pgo/pgo_train.py`
+  (run / merge / report / check) and `tools/perf/ab_cpu.py` (simultaneous disjoint-core A/B). Each port trains its own
+  profile: [docs/PGO.md](docs/PGO.md).
 
 Full chronological changelog: [IMPROVEMENTS.md](IMPROVEMENTS.md) ([繁體中文](IMPROVEMENTS.zh-TW.md)).
-Line-by-line PS2Recomp changes against upstream `eb8688b` are maintained as an ordered 23-patch series in
+Line-by-line PS2Recomp changes against upstream `eb8688b` are maintained as an ordered 25-patch series in
 [patches/README.md](patches/README.md) (already applied to the vendored source and verified byte-for-byte in tests).
 
 ---
@@ -134,6 +139,9 @@ Keep the `third_party/src/<module>` directory structure intact; subprojects refe
 - `git` and Windows PowerShell 5.1
 - Python 3.9+ (required by `tools/check_test_results.py` and the offline Python tools/tests)
 - ~2 GB free disk space for downloaded dependencies and a full build
+- LLVM 23.1.5 for the default clang-cl build of PS2Recomp (`python tools/fetch_llvm.py` downloads the official
+  package once, about 900 MB, checks its SHA-256 and extracts about 260 MB to `third_party\_llvm\`); not needed with
+  `-Toolchain msvc`
 
 ---
 
@@ -143,13 +151,30 @@ Run from **PowerShell** (not Git Bash, which rewrites `/DWIN32`-style flags into
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File fetch_deps.ps1
+python tools/fetch_llvm.py
 powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1
 ```
 
 `build_all.ps1` builds `kzvu.lib`, `pcsx2gs.dll`, and PS2Recomp (`ps2_recomp.exe`, `ps2_analyzer.exe`,
 `ps2_runtime.lib`, `ps2EntryRunner.exe`, and all test suites), then validates `ps2x_tests` by suite/name/status
 against reviewed historical exceptions alongside all 9 IOP suites and 45 GS cache tests. Options:
-`-BuildDir <folder>`, `-Part kzvu|gs|ps2recomp`, `-NoTests`, `-CheatMenu`, `-Trainer`.
+`-BuildDir <folder>`, `-Part kzvu|gs|ps2recomp`, `-NoTests`, `-CheatMenu`, `-Trainer`, `-Toolchain clang|msvc`,
+`-LlvmDir <LLVM>`, and for release builds `-Pgo off|generate|use`, `-PgoProfile <merged.profdata>`,
+`-Lto off|runtime|all`.
+
+PS2Recomp is compiled with clang-cl and lld-link 23.1.5 by default, the compiler the ports ship with; the build
+stops with a message when LLVM is missing instead of switching compilers. `-Toolchain msvc` builds it with Visual
+Studio as before (folder `build\ps2recomp`); both pass the same test gate.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp                      # build\clang\ps2recomp
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Pgo generate        # instrumented
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Pgo use -PgoProfile pgo-train\merged.profdata
+powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain msvc      # build\ps2recomp
+```
+
+kzvu and the GS DLL stay MSVC builds. The profile comes from your game, so training is part of each port's release
+work: [docs/PGO.md](docs/PGO.md) ([繁體中文](docs/PGO.zh-TW.md)).
 
 Standalone suites that need **no `fetch_deps.ps1` downloads**:
 
@@ -215,22 +240,26 @@ Both tools are compiled out unless explicitly requested: zero F2/F3 handling, ze
 7. **Deploy next to the executable**: `pcsx2gs.dll`, `resources\` (from `third_party/src/pcsx2gs/pcsx2-gs/resources`),
    `SDL2.dll` (`third_party/src/SDL2-2.30.9/lib/x64`), FFmpeg DLLs (copied by the build), and your legally obtained
    game media.
+8. **Release build**: once the port is functionally complete, build it with clang-cl and a profile trained on your
+   game (instrumented build, scripted self-ending workloads, merge, optimised build, A/B measurement), then repeat the
+   full functional acceptance: [docs/PGO.md](docs/PGO.md).
 
 ---
 
 ## Tests & Verification
 
-Latest local Windows/MSVC full regression (2026-12-08, review-fix branch `maint/20261208-review-fixes`; full history in
+Latest local Windows full regression, clang-cl and MSVC (2026-12-08, branch `maint/20261208-review-fixes`; full history in
 [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)):
 
 | Suite | Result (2026-12-08) |
 |---|---|
-| `ps2x_tests` (`build_all.ps1`) | **497 total / 473 passed / 24 reviewed historical exceptions / 0 new failures** |
+| `ps2x_tests` (`build_all.ps1`) | **499 total / 475 passed / 24 reviewed historical exceptions / 0 new failures**, with clang-cl 23.1.5 (the default, and with `-Pgo generate`, `-Pgo use`, `-Lto runtime`, `-Lto all`) and with `-Toolchain msvc` |
 | `ps2xIOP` suites (bundled & standalone `build/iop`) | **9 / 9 passed** (emulator, imports, compat 18/18, import version 6/6, SPU2, mailbox 6/6, SIF DMA/intr 10/10, SIO2 MC/2P 2/2, SIF/CDVD/ROMDIR 5/5) |
 | GS cache tests | **45 / 45 passed** |
 | Boundary CTest (`build/boundaries`) | **89 / 89 passed** (CHD/zstd, disc ISO/BIN+CUE/CSO/CHD/DVD9, WSOLA audio stretch, VFS/UTF-8/CP932/GBK/Big5, memory/VAG, overlays, host utils, MC durability, SIO2 ECC/mcfs/2P) |
-| Python offline suites (`unittest discover -s tests`) | **88 Windows-runnable tests passed, 0 failed** (199 Linux `g++`/UBSan/ASan tests are skipped on Windows and run only in CI `headless`); includes **24 / 24** upstream patch-series round-trip byte parity (`test_upstream_patch.py`) |
-| GitHub Actions CI ([neutral-base.yml](.github/workflows/neutral-base.yml)) | 4 jobs on every push / PR: `headless` (Ubuntu), `windows-gs`, `windows-boundaries` (+ Windows Python tooling & patch parity), `windows-iop` (9 standalone IOP suites). The full `ps2x_tests` build runs in the manual [ps2x-tests.yml](.github/workflows/ps2x-tests.yml) workflow. The 2026-12-07 run on `main` failed (`windows-boundaries`, `headless`); the fixes are on this branch and the Linux result is only known once CI runs it ([BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)) |
+| Python offline suites (`unittest discover -s tests`) | **108 Windows-runnable tests passed, 0 failed** (199 Linux `g++`/UBSan/ASan tests are skipped on Windows and run only in CI `headless`); includes **25 / 25** upstream patch-series round-trip byte parity (`test_upstream_patch.py`) and the PGO / A/B tooling (`test_pgo_train.py`) |
+| PGO loop with `ps2x_tests` as the workload | instrumented build → `pgo_train.py run` / `merge` / `report` → `-Pgo use` build: tests pass, `pgo_train.py check` reports a deliberate control-flow change |
+| GitHub Actions CI ([neutral-base.yml](.github/workflows/neutral-base.yml)) | 4 jobs on every push / PR: `headless` (Ubuntu), `windows-gs`, `windows-boundaries` (+ Windows Python tooling & patch parity), `windows-iop` (9 standalone IOP suites); `headless` reports but does not fail the run until its suites are ported to clang-cl on Windows. The full `ps2x_tests` build runs in the manual [ps2x-tests.yml](.github/workflows/ps2x-tests.yml) workflow, in three jobs: `msvc`, `clang` and `clang-pgo` (the whole PGO loop). The 2026-12-07 run on `main` failed (`windows-boundaries`, `headless`); the fixes are on this branch and the Linux result is only known once CI runs it ([BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)) |
 
 > **Evidence boundary**: passing base builds, synthetic unit suites, and empty runners validate shared mechanisms only —
 > they never substitute for per-game progression, visual/audio review, or hardware/GPU testing. Follow

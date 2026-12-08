@@ -91,4 +91,5 @@ else {
     if ($head -ne $pcsx2Commit) { throw "PCSX2 checkout is $head, expected $pcsx2Commit" }
     'pcsx2          ok'
 }
-'done; next: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1'
+'done; next: python tools\fetch_llvm.py (LLVM 23.1.5 for the default clang-cl build; skip it for -Toolchain msvc),'
+'then powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1'

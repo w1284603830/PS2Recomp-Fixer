@@ -146,6 +146,13 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
   - `test_pnach.py`: `.pnach` parsing, PCSX2 ELF CRC across disc formats, static patching/caves, and runtime toggles.
   - `test_explore_capture.py`: `explore_capture.py` `run` (timeout/env/RAM dumps, exit codes, `--fail-on-misses`), `merge-misses`, `apply-misses` (edits `recomp.toml` `entry_points` keeping comments and CRLF, dry run, rebuild command), and `inspect-ram` MIPS prologue scanning.
   - `test_ps2autotests.py`: `run_ps2autotests.py` log extraction, `PASS`/`DIFF`/`HANG`/`FAIL` classification, the per-test `--prepare-cmd` build hook, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail` (zero network access).
-  - `test_upstream_patch.py`: reverses and reapplies all **24** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
+  - `test_upstream_patch.py`: reverses and reapplies all **25** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
+  - `test_pgo_train.py` (2026-12-08): `tools/pgo/pgo_train.py` workload loading and validation (TOML and JSON,
+    defaults, timeouts, rejected files, the shipped example files), the per-run environment (cleared prefixes,
+    layering), instrumented-build detection, `run` with a fake port (a Python script: good, crashed and hung runs,
+    the receipt, `--only`, `--dry-run`, an uninstrumented exe refused), `merge` weights, `--allow-partial` and the
+    minimum, `report` parsing, `check` counting and thresholds (UTF-8 and UTF-16 logs), `tools/perf/ab_cpu.py`
+    CPU-set, fps-window and summary helpers, and `tools/fetch_llvm.py` subset selection, path safety and link
+    handling on a synthetic archive. No LLVM is needed.
 - **Expanded CMake/CTest boundary suite (`build/boundaries`, 89 tests)**: adds `chd-zstd-frames`, `chd-inflate`, `chd-cli`, `disc-*` (6 cases), `audio-stretch-*` (3 cases), `host-*` (5 cases), `mc-*` (5 durability/locking cases), and `sio2-*` (5 ECC/mcfs/protocol/durability/2P pad cases).
 - **Standalone `ps2xIOP` CTest (`build/iop`, 9 suites, CI job `windows-iop`)**: builds `third_party/src/PS2Recomp/ps2xIOP` with `-DPS2X_IOP_BUILD_TESTS=ON` and zero external downloads, exercising all 9 IOP test executables including `ps2_iop_sio2_mc_tests` and `ps2_iop_sif_cdvd_romdir_tests`.

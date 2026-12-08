@@ -561,3 +561,43 @@ A review of the Phase 4A–4C work and its merge found these problems. Upstream 
   - The full `ps2x_tests` build was planned as a CI job but never added. It is now the manual workflow
     `.github/workflows/ps2x-tests.yml`, which runs `fetch_deps.ps1` then `build_all.ps1` with the same test gate. It does
     not run on push.
+
+## 33. clang-cl release route with PGO and ThinLTO (2026-12-08)
+
+The ports built on this base ship their runtime compiled with clang-cl and lld-link 23.1.5 and a profile trained on
+the game (PGO), but the base itself only built with MSVC and had no way to train or check a profile. Upstream patch #25
+(`patches/PS2Recomp_clang_pgo_20261208.diff`) holds the vendored changes; the guide is [docs/PGO.md](docs/PGO.md)
+([繁體中文](docs/PGO.zh-TW.md)).
+
+- **Build**: `build_all.ps1` now builds PS2Recomp with clang-cl by default (`-Toolchain clang`), with Ninja and the
+  flags the ports ship with (no `CMAKE_BUILD_TYPE`, `/O2 /DNDEBUG -msse4.1`). Without LLVM it stops and says how to get
+  it, instead of switching compilers; `-Toolchain msvc` keeps the Visual Studio build. New options: `-LlvmDir`,
+  `-Pgo off|generate|use`, `-PgoProfile`, `-Lto off|runtime|all`. Each kind of build has its own folder
+  (`build\clang[-pgogen|-pgo][-lto-<mode>]\ps2recomp`, MSVC `build\ps2recomp`). `kzvu.lib` and `pcsx2gs.dll` stay MSVC.
+- **CMake** (`cmake/PS2XClangRelease.cmake`): the `-msse4.1` clang needs for the runtime's SSE4.1 intrinsics, the
+  profile runtime found through clang's resource directory, `PS2X_PGO`, `PS2X_PGO_PROFILE`, `PS2X_LTO`,
+  `PS2X_LTO_JOBS`. With a profile the out-of-date and unprofiled warnings stay on so the build log can be checked.
+  `ReleaseMode.cmake` no longer adds `/fp:fast` unless `PS2X_ENABLE_FAST_MATH` is set, and gives clang-cl no
+  `/Qspectre-`.
+- **A profile must reach the disk**: the runtime, the pad code and both bundled runners leave through `std::_Exit`,
+  which skips the profile writer. `ps2x::pgoFlush()` (`ps2_pgo.h`) writes it first and does nothing in other builds.
+  `PS2_EXIT_AFTER_SECONDS` / `PS2_EXIT_AFTER_FIELDS` stop a run cleanly after host seconds or guest fields, so training
+  runs end by themselves.
+- **A changed profile is used**: Ninja does not track the profile file's content. `build_all.ps1` passes a copy named
+  after its SHA-256, so a new profile rebuilds everything and the same profile again rebuilds nothing.
+- **Tools**:
+  - `tools/fetch_llvm.py` downloads the pinned LLVM 23.1.5 Windows package, checks its size and SHA-256 and unpacks
+    the subset a build needs to `third_party\_llvm\`.
+  - `tools/pgo/pgo_train.py` has four commands. `run` trains on the workloads of a TOML or JSON file: hidden, with a
+    clean environment, a timeout and a receipt. `merge` combines the profiles with weights. `report` lists the
+    hottest functions. `check` counts mismatched functions in a `-Pgo use` build log.
+  - `tools/perf/ab_cpu.py` runs two builds at the same time on disjoint CPU halves, swapped between pairs, and
+    reports per-thread CPU and game frames/s.
+  - `tools/perf/cpu_cap.py` now reads its Job Object limits back.
+  - Templates are in `examples/pgo/`.
+- **CI**: the manual `ps2x-tests.yml` runs three jobs: `msvc`, `clang` and `clang-pgo`. The `clang-pgo` job runs the
+  whole loop with `ps2x_tests` as the workload. `neutral-base.yml` runs `tests.test_pgo_train` on Windows.
+- **Tests**: 2 new `ps2x_tests` cases (`pgoFlush` outside an instrumented build, the exit-after limits), and
+  `tests/test_pgo_train.py`. `tools/new_port.py` finds the clang-built tools first.
+- **Not done here**: no game was trained in this repository. The numbers in PGO.md §1 come from the ports, each
+  measured on its own scene and PC.

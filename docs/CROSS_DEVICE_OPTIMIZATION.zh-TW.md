@@ -1,7 +1,7 @@
 # PS2 重編譯移植的跨設備效能與相容性
 
 [English](CROSS_DEVICE_OPTIMIZATION.md) · [移植與配置](GAME_PORTING.md) · [回歸測試](REGRESSION_TESTING.zh-TW.md) ·
-[主機時序](HOST_TIMING.md)
+[主機時序](HOST_TIMING.md) · [正式版建置（PGO）](PGO.zh-TW.md)
 
 本文件處理以本基底製作的移植常見回報：「部分電腦 CG 卡頓」「部分電腦無法播放 CG」「遊戲卡頓」「志強（Xeon）
 電腦進不了遊戲」。以下每一項都是與遊戲無關的共用機制、主機服務或建置設定，在一個移植（奧特曼格鬥進化重生，
@@ -16,6 +16,7 @@ SLPS-25529）、一台電腦（i5-12400F、RTX 3080、Windows 10）上實作並�
 | 那個執行緒的時間花在哪？ | `thread_profile.py <pid> GameThread 40 runner.map out.json`（每秒 1000 次取樣 RIP，用 EXE 的 `/MAP` 解析）；DLL 加 `--map pcsx2gs.dll=pcsx2gs.map`。正常約一半樣本在 `ntdll`（等下一幀）。 |
 | 玩家看起來順不順？ | 看遊戲幀/秒（畫面翻頁，DISPFB 變化），不要只看輸出場數/秒。CPU 被搶時，場數可能維持 60，遊戲卻只剩一半速度。 |
 | 在慢電腦上會怎樣？ | `cpu_cap.py <pid> --cpus 2,4 --step T:C ...`：路線走到要測的內容後，才把行程限制為 C 個邏輯核心的用量。新舊版同時、在不同核心上跑；雜訊約數 fps。 |
+| B 版是否比 A 版快？ | `ab_cpu.py --workloads w.toml --workload battle --a A.exe --b B.exe --pairs 4 --sample-at 60 --sample-seconds 30`：兩個版本同時跑在不重疊的兩半核心上，每對交換一次，逐版本記錄各執行緒 CPU 與遊戲幀/秒（[PGO.zh-TW.md §6](PGO.zh-TW.md#6-用-profile-建置並驗證)）。一個跑完再跑另一個會混入溫度與背景負載的漂移。 |
 | 別的程式在忙時會怎樣？ | 每個邏輯核心放一個忙碌行程，同時跑遊戲，看遊戲幀/秒。 |
 | 改動有沒有改變遊戲行為？ | 跨版本決定性：關閉追趕、固定亂數種子、按邏輯幀輸入，在固定邏輯幀傾印 EE 記憶體。先量「同版本跑兩次」的雜訊（主機時序計數器），再比較新舊版。 |
 | 解碼器改動是否逐位元相同？ | 在固定里程碑雜湊送給遊戲的資料（`DOD_PERF=1` 時 IPU 每 16 MiB 印一次 FNV-1a），新舊路徑對照。 |
@@ -90,6 +91,10 @@ SLPS-25529）、一台電腦（i5-12400F、RTX 3080、Windows 10）上實作並�
   排程檢查點要保留（客體時序），查表這層也要保留（遊戲替換、修改過 ELF 的直譯器、可重定位模組都靠它）。
 - 只對執行時期函式庫做連結時期程式碼產生（`ps2_runtime` 設 `INTERPROCEDURAL_OPTIMIZATION_RELEASE`，執行器 `/LTCG`），
   一萬多個生成碼檔案不要。生成碼加 `/GS-`。
+- **編譯器與 profile。** 單項最大的改善不是改原始碼：同一份原始碼改用 clang-cl，並以此移植訓練的 profile（PGO）建置，
+  在量測場景中把遊戲執行緒從一顆核心的 43.3% 降到 28.1%（只換 clang-cl −20%，profile 再 −19%）。clang 路線以
+  `-Lto runtime` 對執行時期函式庫做連結時期最佳化，對應上面 MSVC 的 `/LTCG`。流程、工作量與檢查：
+  [PGO.zh-TW.md](PGO.zh-TW.md)。
 - **不要把逐指令輔助函式 `__forceinline` 進生成碼。** 以一個 3.2 萬行的生成函式實測：
 
   | 標頭寫法 | 堆疊框架 | 指令數 |
@@ -122,7 +127,9 @@ SLPS-25529）、一台電腦（i5-12400F、RTX 3080、Windows 10）上實作並�
 5. 弱機對照（新舊版同時）與背景負載測試，看遊戲幀/秒。
 6. 改動生成碼引用的標頭後，掃描堆疊框架大小。
 7. 崩潰傾印測試；診斷包測試。
-8. 只宣稱實際跑過的：一台電腦不等於所有電腦；只跑開機的 SDE 不等於跑過 3D。
+8. 用 clang-cl 與此移植訓練的 profile 建置正式版；對建置記錄跑 `pgo_train.py check`，對該 EXE 重做指令集掃描與 SDE
+   檢查，並與未用 profile 的版本做 CPU A/B（[PGO.zh-TW.md](PGO.zh-TW.md)）。
+9. 只宣稱實際跑過的：一台電腦不等於所有電腦；只跑開機的 SDE 不等於跑過 3D。
 
 ## 開關（測試與支援）
 
