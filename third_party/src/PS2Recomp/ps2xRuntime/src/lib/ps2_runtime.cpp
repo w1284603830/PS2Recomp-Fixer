@@ -16,6 +16,7 @@
 #include "ps2_host_os.h"
 #include "ps2_iop_lead.h"
 #include "ps2_host_report.h"
+#include "ps2_exit_after.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/Font.h"
 #include "Kernel/Stubs/GS.h"
@@ -3596,6 +3597,13 @@ void PS2Runtime::run()
 
     std::atomic<bool> gameThreadFinished{false};
 
+    // [Fixer] PS2_EXIT_AFTER_SECONDS / PS2_EXIT_AFTER_FIELDS (ps2_exit_after.h): automated runs stop themselves cleanly.
+    const ps2x::ExitAfter exitAfter = ps2x::ExitAfter::fromEnvironment();
+    const auto runStartedAt = std::chrono::steady_clock::now();
+    if (exitAfter.enabled())
+        std::fprintf(stderr, "[run] exit-after: armed (seconds %.1f, fields %llu; 0 = off)\n", exitAfter.seconds,
+                     static_cast<unsigned long long>(exitAfter.fields));
+
     // [DoD] PCSX2's GS presents into a child window over this one (dod_pcsx2_gs.h); the host loop then only pumps
     // the window and input. Attached before the game thread sends its first GIF data.
     // [Fixer] No EcoQoS for the port, a minidump on crashes (ps2_host_os.h); before any worker thread exists.
@@ -3840,6 +3848,20 @@ void PS2Runtime::run()
         dodperf::end(dodperf::HostFrame, hostFrameStart);
         g_dodHostFrames.fetch_add(1u, std::memory_order_relaxed);
         dodperf::report();
+
+        if (exitAfter.enabled())
+        {
+            const double hostSeconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - runStartedAt).count();
+            const std::string reached = exitAfter.reached(hostSeconds, g_dodField.load(std::memory_order_relaxed));
+            if (!reached.empty())
+            {
+                std::fprintf(stderr, "[run] exit-after: %s reached, stopping cleanly\n", reached.c_str());
+                std::fflush(stderr);
+                requestStop();
+                break;
+            }
+        }
 
         if (WindowShouldClose())
         {

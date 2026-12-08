@@ -1,0 +1,389 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c7c7af5..7709f11 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -81,0 +82,3 @@ endif()
++# [Fixer] clang-cl release route: SSE4.1 flag for clang, PS2X_PGO and PS2X_LTO (no effect on MSVC builds).
++include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PS2XClangRelease.cmake")
++
+diff --git a/cmake/PS2XClangRelease.cmake b/cmake/PS2XClangRelease.cmake
+new file mode 100644
+index 0000000..d417cee
+--- /dev/null
++++ b/cmake/PS2XClangRelease.cmake
+@@ -0,0 +1,81 @@
++# [Fixer] Windows release route with clang-cl and lld-link (docs/PGO.md in PS2Recomp-Fixer).
++#
++# - The SSE4.1 baseline flag that clang needs: MSVC accepts SSE4.1 intrinsics without /arch, clang only when the
++#   target feature is on. SSE4.1 is already the runtime's CPU baseline (ps2_host_cpu refuses older CPUs).
++# - PS2X_PGO: profile-guided optimisation. GENERATE builds the instrumented training build, USE builds with a merged
++#   .profdata. The profile has to come from running the game, so each port trains its own (tools/pgo/pgo_train.py).
++# - PS2X_LTO: ThinLTO. "runtime" covers ps2_runtime only (the scheduler / memory / timer helpers that call each other
++#   on every guest block); "all" also covers the generated code, with much longer links.
++#
++# MSVC builds are unaffected. PS2X_PGO and PS2X_LTO need clang-cl; for MSVC, PS2X_RUNTIME_LTCG stays the LTCG switch.
++
++set(PS2X_CLANG_CL OFF)
++if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++    set(PS2X_CLANG_CL ON)
++endif()
++
++set(PS2X_PGO "OFF" CACHE STRING "clang-cl profile-guided optimisation: OFF, GENERATE (instrumented training build) or USE")
++set_property(CACHE PS2X_PGO PROPERTY STRINGS OFF GENERATE USE)
++set(PS2X_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata for PS2X_PGO=USE")
++set(PS2X_LTO "OFF" CACHE STRING "clang-cl ThinLTO: OFF, runtime (ps2_runtime only) or all (every target)")
++set_property(CACHE PS2X_LTO PROPERTY STRINGS OFF runtime all)
++set(PS2X_LTO_JOBS "" CACHE STRING "lld-link ThinLTO backend jobs (empty: the number of logical cores)")
++
++string(TOUPPER "${PS2X_PGO}" PS2X_PGO_MODE)
++string(TOLOWER "${PS2X_LTO}" PS2X_LTO_MODE)
++if(NOT PS2X_PGO_MODE MATCHES "^(OFF|GENERATE|USE)$")
++    message(FATAL_ERROR "PS2X_PGO must be OFF, GENERATE or USE (got '${PS2X_PGO}')")
++endif()
++if(NOT PS2X_LTO_MODE MATCHES "^(off|runtime|all)$")
++    message(FATAL_ERROR "PS2X_LTO must be OFF, runtime or all (got '${PS2X_LTO}')")
++endif()
++if((NOT PS2X_PGO_MODE STREQUAL "OFF" OR NOT PS2X_LTO_MODE STREQUAL "off") AND NOT PS2X_CLANG_CL)
++    message(FATAL_ERROR "PS2X_PGO and PS2X_LTO need clang-cl with lld-link (CMAKE_CXX_COMPILER=clang-cl.exe, "
++                        "CMAKE_LINKER=lld-link.exe). MSVC builds use PS2X_RUNTIME_LTCG for link-time code generation.")
++endif()
++
++if(PS2X_CLANG_CL AND NOT PS2X_IS_ARM_TARGET)
++    add_compile_options(-msse4.1)
++endif()
++
++if(PS2X_PGO_MODE STREQUAL "GENERATE")
++    add_compile_options(-fprofile-instr-generate)
++    # clang-cl does not define __LLVM_INSTR_PROFILE_GENERATE; ps2_pgo.cpp keys off this macro instead.
++    add_compile_definitions(PS2X_PGO_GENERATE=1)
++    # CMake links clang-cl targets with lld-link directly, so the profile runtime is named here.
++    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
++                    OUTPUT_VARIABLE _ps2x_clang_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE
++                    RESULT_VARIABLE _ps2x_clang_rc)
++    file(TO_CMAKE_PATH "${_ps2x_clang_resource_dir}" _ps2x_clang_resource_dir)
++    set(PS2X_PGO_RUNTIME_LIB "${_ps2x_clang_resource_dir}/lib/windows/clang_rt.profile-x86_64.lib")
++    if(NOT _ps2x_clang_rc EQUAL 0 OR NOT EXISTS "${PS2X_PGO_RUNTIME_LIB}")
++        message(FATAL_ERROR "PS2X_PGO=GENERATE: clang_rt.profile-x86_64.lib not found under '${_ps2x_clang_resource_dir}'. "
++                            "Use the official LLVM Windows package, which ships the profile runtime.")
++    endif()
++    add_link_options("${PS2X_PGO_RUNTIME_LIB}")
++    message(STATUS "PGO: instrumented build (profile runtime ${PS2X_PGO_RUNTIME_LIB})")
++elseif(PS2X_PGO_MODE STREQUAL "USE")
++    if(NOT EXISTS "${PS2X_PGO_PROFILE}")
++        message(FATAL_ERROR "PS2X_PGO=USE needs PS2X_PGO_PROFILE=<merged .profdata> (got '${PS2X_PGO_PROFILE}')")
++    endif()
++    file(TO_CMAKE_PATH "${PS2X_PGO_PROFILE}" _ps2x_profile)
++    # The two profile diagnostics stay on even after -Wno-everything in CMAKE_<LANG>_FLAGS (these options come later
++    # on the command line). `pgo_train.py check` counts them in the build log: functions whose source changed since
++    # training get no profile, and nothing else would say so. Ninja does not rebuild when only the profile's contents
++    # change: use a new file name per training (build_all.ps1 passes a copy named after the content hash).
++    add_compile_options("-fprofile-instr-use=${_ps2x_profile}" -Wprofile-instr-out-of-date -Wprofile-instr-unprofiled)
++    message(STATUS "PGO: optimising with ${_ps2x_profile}")
++endif()
++
++if(NOT PS2X_LTO_MODE STREQUAL "off")
++    if(PS2X_LTO_MODE STREQUAL "all")
++        add_compile_options(-flto=thin)
++    endif() # "runtime": ps2xRuntime/CMakeLists.txt adds -flto=thin to ps2_runtime only
++    set(_ps2x_lto_jobs "${PS2X_LTO_JOBS}")
++    if(_ps2x_lto_jobs STREQUAL "")
++        cmake_host_system_information(RESULT _ps2x_lto_jobs QUERY NUMBER_OF_LOGICAL_CORES)
++    endif()
++    # The cache lets an incremental link reuse the ThinLTO backend output of unchanged modules.
++    add_link_options("/opt:lldltojobs=${_ps2x_lto_jobs}" "/lldltocache:${CMAKE_BINARY_DIR}/lto-cache")
++    message(STATUS "ThinLTO: ${PS2X_LTO_MODE} (${_ps2x_lto_jobs} backend jobs)")
++endif()
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index e5ab475..7401781 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -426,0 +427 @@ add_library(ps2_runtime STATIC
++    src/lib/ps2_pgo.cpp
+@@ -565,0 +567,2 @@ endif()
++# With clang-cl the same split is PS2X_LTO=runtime (ThinLTO, cmake/PS2XClangRelease.cmake); PS2X_RUNTIME_LTCG is
++# the MSVC switch.
+@@ -567 +570,5 @@ option(PS2X_RUNTIME_LTCG "Link-time code generation for ps2_runtime (MSVC Releas
+-if(PS2X_RUNTIME_LTCG AND (MSVC OR (IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")))
++if(PS2X_CLANG_CL)
++    if(PS2X_LTO_MODE STREQUAL "runtime")
++        target_compile_options(ps2_runtime PRIVATE -flto=thin)
++    endif()
++elseif(PS2X_RUNTIME_LTCG AND (MSVC OR (IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")))
+@@ -571 +578 @@ if(MSVC)
+-    if(PS2X_RUNTIME_LTCG)
++    if(PS2X_RUNTIME_LTCG AND NOT PS2X_CLANG_CL)
+diff --git a/ps2xRuntime/cmake/ReleaseMode.cmake b/ps2xRuntime/cmake/ReleaseMode.cmake
+index 23c1c8b..044bfad 100644
+--- a/ps2xRuntime/cmake/ReleaseMode.cmake
++++ b/ps2xRuntime/cmake/ReleaseMode.cmake
+@@ -1,0 +2,3 @@ option(PS2X_ENABLE_AVX2 "Allow static /arch:AVX2 codegen in ReleaseMode (breaks
++# [Fixer] Off by default: Visual Studio (multi-config) Release builds never got /fp:fast, so a single-config Release
++# build (Ninja, clang-cl) would otherwise round floats differently from the official build.
++option(PS2X_ENABLE_FAST_MATH "Allow /fp:fast in single-config Release builds" OFF)
+@@ -26 +28,0 @@ function(EnableFastReleaseMode TargetName)
+-                /fp:fast # fast math (graphics friendly)
+@@ -28 +29,0 @@ function(EnableFastReleaseMode TargetName)
+-                /Qspectre- # Disable Spectre mitigations (faster)
+@@ -30,0 +32,6 @@ function(EnableFastReleaseMode TargetName)
++        if(PS2X_ENABLE_FAST_MATH)
++            target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/fp:fast>)
++        endif()
++        if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC") # clang-cl does not know /Qspectre-
++            target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/Qspectre->) # no Spectre mitigations
++        endif()
+@@ -43,0 +51,4 @@ function(EnableFastReleaseMode TargetName)
++    # clang-cl: link-time optimisation is PS2X_LTO (cmake/PS2XClangRelease.cmake), not CMake's IPO property.
++    if(PS2X_CLANG_CL)
++        return()
++    endif()
+diff --git a/ps2xRuntime/include/ps2_exit_after.h b/ps2xRuntime/include/ps2_exit_after.h
+new file mode 100644
+index 0000000..11582e7
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_exit_after.h
+@@ -0,0 +1,81 @@
++#pragma once
++// [Fixer] PS2_EXIT_AFTER_SECONDS / PS2_EXIT_AFTER_FIELDS: an automated run (PGO training, A/B timing, sweeps) stops
++// itself through the normal shutdown once a limit is reached, so the GS thread stops first, logs and memory cards are
++// flushed and the runner's exit path runs (a PGO training build writes its profile there). Killing the process
++// instead loses all of that.
++//
++// - PS2_EXIT_AFTER_SECONDS=<s>: host seconds since PS2Runtime::run() started (fractions allowed).
++// - PS2_EXIT_AFTER_FIELDS=<n>: guest VBlank fields (about 59.94 per second NTSC, 50 PAL). Steadier than seconds when
++//   the host is slow, e.g. in an instrumented build.
++// Both set: whichever comes first. Unset, empty, zero or malformed: off. DOD_ names work as for every PS2_ switch.
++// When the limit is reached PS2Runtime::run() prints "[run] exit-after: ... stopping cleanly".
++//
++// Not to be confused with DOD_TEST_EXIT_AFTER (and its PS2_TEST_EXIT_AFTER alias), which counts from the new game the
++// DoD reference runner detects and does nothing in other runners.
++
++#include <cerrno>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace ps2x
++{
++    struct ExitAfter
++    {
++        double seconds = 0.0; // 0: off
++        uint64_t fields = 0;  // 0: off
++
++        bool enabled() const { return seconds > 0.0 || fields > 0; }
++
++        // Empty when no limit is reached yet, else what was reached ("95.0 s", "5700 fields").
++        std::string reached(double hostSeconds, uint64_t guestFields) const
++        {
++            char text[64] = {};
++            if (seconds > 0.0 && hostSeconds >= seconds)
++                std::snprintf(text, sizeof(text), "%.1f s", hostSeconds);
++            else if (fields > 0 && guestFields >= fields)
++                std::snprintf(text, sizeof(text), "%llu fields", static_cast<unsigned long long>(guestFields));
++            return text;
++        }
++
++        static double parseSeconds(const char *text)
++        {
++            if (!text || !*text)
++                return 0.0;
++            char *end = nullptr;
++            errno = 0;
++            const double v = std::strtod(text, &end);
++            if (errno != 0 || end == text || *end != '\0' || !std::isfinite(v) || v <= 0.0)
++                return 0.0;
++            return v;
++        }
++
++        static uint64_t parseFields(const char *text)
++        {
++            if (!text || !*text || *text == '-')
++                return 0;
++            char *end = nullptr;
++            errno = 0;
++            const unsigned long long v = std::strtoull(text, &end, 10);
++            if (errno != 0 || end == text || *end != '\0')
++                return 0;
++            return static_cast<uint64_t>(v);
++        }
++
++        static const char *variable(const char *ps2Name, const char *dodName)
++        {
++            const char *v = std::getenv(ps2Name);
++            return (v && *v) ? v : std::getenv(dodName);
++        }
++
++        static ExitAfter fromEnvironment()
++        {
++            ExitAfter limits;
++            limits.seconds = parseSeconds(variable("PS2_EXIT_AFTER_SECONDS", "DOD_EXIT_AFTER_SECONDS"));
++            limits.fields = parseFields(variable("PS2_EXIT_AFTER_FIELDS", "DOD_EXIT_AFTER_FIELDS"));
++            return limits;
++        }
++    };
++}
+diff --git a/ps2xRuntime/include/ps2_pgo.h b/ps2xRuntime/include/ps2_pgo.h
+new file mode 100644
+index 0000000..b9688ae
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_pgo.h
+@@ -0,0 +1,15 @@
++#pragma once
++// [Fixer] Profile-guided optimisation support (PS2X_PGO, docs/PGO.md in PS2Recomp-Fixer).
++
++namespace ps2x
++{
++    // True in a PS2X_PGO=GENERATE (instrumented) build.
++    bool pgoInstrumented() noexcept;
++
++    // Writes the training profile (.profraw, named by LLVM_PROFILE_FILE) now. The LLVM profile runtime writes it from
++    // an atexit handler, which std::_Exit, quick_exit and TerminateProcess skip, and the runners end with std::_Exit:
++    // without this call every training run leaves an empty profile. Call it on each runner exit path, after the
++    // runtime has stopped. Later calls rewrite the file with the counters so far. Thread-safe; returns true when a
++    // profile was written. Does nothing and returns false in other builds.
++    bool pgoFlush() noexcept;
++}
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index f7fa0bb..7351bd3 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -9,0 +10 @@
++#include "ps2_pgo.h"
+@@ -330,0 +332 @@ void dodPollHostPadInput()
++                ps2x::pgoFlush();
+diff --git a/ps2xRuntime/src/lib/ps2_pgo.cpp b/ps2xRuntime/src/lib/ps2_pgo.cpp
+new file mode 100644
+index 0000000..29df682
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_pgo.cpp
+@@ -0,0 +1,37 @@
++// [Fixer] PS2X_PGO=GENERATE support: write the training profile before the runner's std::_Exit (ps2_pgo.h).
++#include "ps2_pgo.h"
++
++#include <cstdio>
++#include <mutex>
++
++// cmake/PS2XClangRelease.cmake defines PS2X_PGO_GENERATE for instrumented builds; clang-cl does not define
++// __LLVM_INSTR_PROFILE_GENERATE, clang on other targets does.
++#if defined(PS2X_PGO_GENERATE) || defined(__LLVM_INSTR_PROFILE_GENERATE)
++#define PS2X_PGO_RUNTIME 1
++extern "C" int __llvm_profile_write_file(void);
++#else
++#define PS2X_PGO_RUNTIME 0
++#endif
++
++namespace ps2x
++{
++    bool pgoInstrumented() noexcept
++    {
++        return PS2X_PGO_RUNTIME != 0;
++    }
++
++    bool pgoFlush() noexcept
++    {
++#if PS2X_PGO_RUNTIME
++        static std::mutex s_mutex;
++        std::lock_guard<std::mutex> lock(s_mutex);
++        const int rc = __llvm_profile_write_file();
++        // tools/pgo/pgo_train.py looks for this line to tell a written profile from an empty one.
++        std::fprintf(stderr, "[pgo] training profile %s\n", rc == 0 ? "written" : "NOT written (see LLVM_PROFILE_FILE)");
++        std::fflush(stderr);
++        return rc == 0;
++#else
++        return false;
++#endif
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index bddac93..29ebe90 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -18,0 +19 @@
++#include "ps2_exit_after.h"
+@@ -3598,0 +3600,7 @@ void PS2Runtime::run()
++    // [Fixer] PS2_EXIT_AFTER_SECONDS / PS2_EXIT_AFTER_FIELDS (ps2_exit_after.h): automated runs stop themselves cleanly.
++    const ps2x::ExitAfter exitAfter = ps2x::ExitAfter::fromEnvironment();
++    const auto runStartedAt = std::chrono::steady_clock::now();
++    if (exitAfter.enabled())
++        std::fprintf(stderr, "[run] exit-after: armed (seconds %.1f, fields %llu; 0 = off)\n", exitAfter.seconds,
++                     static_cast<unsigned long long>(exitAfter.fields));
++
+@@ -3843,0 +3852,14 @@ void PS2Runtime::run()
++        if (exitAfter.enabled())
++        {
++            const double hostSeconds =
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - runStartedAt).count();
++            const std::string reached = exitAfter.reached(hostSeconds, g_dodField.load(std::memory_order_relaxed));
++            if (!reached.empty())
++            {
++                std::fprintf(stderr, "[run] exit-after: %s reached, stopping cleanly\n", reached.c_str());
++                std::fflush(stderr);
++                requestStop();
++                break;
++            }
++        }
++
+diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
+index 563bcbd..5930733 100644
+--- a/ps2xRuntime/src/main.cpp
++++ b/ps2xRuntime/src/main.cpp
+@@ -1,0 +2 @@
++#include "ps2_pgo.h"
+@@ -235,0 +237 @@ int main(int argc, char *argv[])
++        ps2x::pgoFlush(); // PS2X_PGO=GENERATE: std::_Exit skips the profile runtime's atexit writer
+@@ -248,0 +251 @@ int main(int argc, char *argv[])
++    ps2x::pgoFlush();
+diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
+index 9062956..052d44d 100644
+--- a/ps2xTest/src/ps2_runtime_io_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
+@@ -9,0 +10,2 @@
++#include "ps2_exit_after.h"
++#include "ps2_pgo.h"
+@@ -466,0 +469,45 @@ void register_ps2_runtime_io_tests()
++        tc.Run("exit-after limits parse strictly and stop at the first limit reached", [](TestCase &t)
++        {
++            using ps2x::ExitAfter;
++            ScopedTestEnv seconds("PS2_EXIT_AFTER_SECONDS", nullptr), fields("PS2_EXIT_AFTER_FIELDS", nullptr);
++            ScopedTestEnv dodSeconds("DOD_EXIT_AFTER_SECONDS", nullptr), dodFields("DOD_EXIT_AFTER_FIELDS", nullptr);
++            t.IsFalse(ExitAfter::fromEnvironment().enabled(), "unset: no limit");
++
++            for (const char *bad : {"", "0", "-5", "abc", "12x", "inf", "nan"})
++            {
++                seconds.set(bad);
++                fields.set(bad);
++                t.IsFalse(ExitAfter::fromEnvironment().enabled(), std::string("malformed or non-positive '") + bad + "' is off");
++            }
++            fields.set("-1");
++            t.Equals(ExitAfter::fromEnvironment().fields, uint64_t{0}, "a negative field count is off, not a huge one");
++
++            seconds.set("95.5");
++            fields.set(nullptr);
++            ExitAfter bySeconds = ExitAfter::fromEnvironment();
++            t.IsTrue(bySeconds.enabled() && bySeconds.seconds == 95.5 && bySeconds.fields == 0, "seconds only");
++            t.IsTrue(bySeconds.reached(95.4, 1000000).empty(), "fields do not count when only seconds is set");
++            t.Equals(bySeconds.reached(95.5, 0), std::string("95.5 s"), "seconds limit reached");
++
++            seconds.set(nullptr);
++            dodFields.set("5700");
++            ExitAfter byFields = ExitAfter::fromEnvironment();
++            t.IsTrue(byFields.seconds == 0.0 && byFields.fields == 5700u, "the DOD_ name works as for every PS2_ switch");
++            t.IsTrue(byFields.reached(1.0e6, 5699).empty(), "seconds do not count when only fields is set");
++            t.Equals(byFields.reached(0.0, 5700), std::string("5700 fields"), "field limit reached");
++
++            fields.set("600");
++            seconds.set("30");
++            ExitAfter both = ExitAfter::fromEnvironment();
++            t.Equals(both.fields, uint64_t{600}, "the PS2_ name wins over the DOD_ one");
++            t.IsTrue(both.reached(29.9, 599).empty(), "neither limit reached");
++            t.Equals(both.reached(12.0, 600), std::string("600 fields"), "fields first");
++            t.Equals(both.reached(30.0, 10), std::string("30.0 s"), "seconds first");
++        });
++
++        tc.Run("PGO flush writes a profile only in an instrumented build", [](TestCase &t)
++        {
++            // Non-instrumented builds: a no-op. PS2X_PGO=GENERATE builds: writes the .profraw (LLVM_PROFILE_FILE).
++            t.Equals(ps2x::pgoFlush(), ps2x::pgoInstrumented(), "pgoFlush succeeds exactly when the build is instrumented");
++        });
++

@@ -53,6 +53,7 @@ jobs:
           tests.test_ps2autotests
           tests.test_build_test_gate
           tests.test_new_port
+          tests.test_pgo_train
           -v
 
   windows-iop:

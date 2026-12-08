@@ -3,15 +3,24 @@ name: Full runtime test suite (manual)
 # PS2Recomp tree with FFmpeg, which is far heavier than the per-push jobs in neutral-base.yml. Run it by hand from
 # the Actions tab (or `gh workflow run ps2x-tests.yml --ref <branch>`) before merging runtime changes. The gate is
 # the same as a local build_all.ps1: tools/check_test_results.py against the named known failures, then the IOP
-# and GS cache suites.
+# and GS cache suites. Three toolchains, each in its own job:
+#   msvc       Visual Studio 2022 (build_all.ps1 default)
+#   clang      clang-cl + lld-link 23.1.5, the ports' release route (build_all.ps1 -Toolchain clang)
+#   clang-pgo  the whole PGO loop of docs/PGO.md with ps2x_tests standing in for a game: instrumented build,
+#              pgo_train.py run / merge / report, optimised build with pgo_train.py check, then the same tests
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   ps2x-tests:
+    name: ps2x-tests (${{ matrix.toolchain }})
     runs-on: windows-2022
-    timeout-minutes: 240
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [msvc, clang, clang-pgo]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,16 +29,54 @@ jobs:
       - name: Fetch pinned dependencies (SHA256-checked zips, PCSX2 by commit)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File fetch_deps.ps1
+      - name: Cache LLVM 23.1.5 (build subset)
+        if: matrix.toolchain != 'msvc'
+        uses: actions/cache@v4
+        with:
+          path: third_party/_llvm/llvm-23.1.5
+          key: llvm-23.1.5-x86_64-pc-windows-msvc-build-subset-v1
+      - name: LLVM 23.1.5 (official Windows package, size and SHA-256 checked; skipped when cached)
+        if: matrix.toolchain != 'msvc'
+        run: python tools/fetch_llvm.py
       - name: Build kzvu.lib (PCSX2 microVU)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part kzvu
-      - name: Build PS2Recomp and run ps2x_tests, IOP and GS cache suites
+
+      - name: Build PS2Recomp (MSVC) and run ps2x_tests, IOP and GS cache suites
+        if: matrix.toolchain == 'msvc'
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp
+      - name: Build PS2Recomp (clang-cl) and run ps2x_tests, IOP and GS cache suites
+        if: matrix.toolchain == 'clang'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain clang
+
+      - name: "PGO 1/5: instrumented build (-Pgo generate)"
+        if: matrix.toolchain == 'clang-pgo'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain clang -Pgo generate -NoTests
+      - name: "PGO 2/5: training run (ps2x_tests as the workload)"
+        if: matrix.toolchain == 'clang-pgo'
+        run: python tools/pgo/pgo_train.py run --workloads examples/pgo/ci_ps2x_tests.toml --out build/pgo-ci
+      - name: "PGO 3/5: merge"
+        if: matrix.toolchain == 'clang-pgo'
+        run: python tools/pgo/pgo_train.py merge --out build/pgo-ci
+      - name: "PGO 4/5: report"
+        if: matrix.toolchain == 'clang-pgo'
+        run: python tools/pgo/pgo_train.py report --profdata build/pgo-ci/merged.profdata --topn 15
+      - name: "PGO 5/5: optimised build (-Pgo use), profile check, then ps2x_tests, IOP and GS cache suites"
+        if: matrix.toolchain == 'clang-pgo'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build_all.ps1 -Part ps2recomp -Toolchain clang -Pgo use -PgoProfile build/pgo-ci/merged.profdata
+
       - name: Keep build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ps2x-tests-logs
-          path: build/*.log
+          name: ps2x-tests-logs-${{ matrix.toolchain }}
+          path: |
+            build/*.log
+            build/pgo-ci/pgo-train-receipt.json
+            build/pgo-ci/merged-summary.txt
+            build/pgo-ci/runs/**/*.log
           if-no-files-found: ignore

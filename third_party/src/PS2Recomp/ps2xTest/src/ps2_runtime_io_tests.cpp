@@ -7,6 +7,8 @@
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
 #include "ps2_host_os.h"
+#include "ps2_exit_after.h"
+#include "ps2_pgo.h"
 #include "ps2x/iop/ps2_cdvd.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ee_scheduler.h"
@@ -463,6 +465,51 @@ void register_ps2_runtime_io_tests()
         tc.Run("picture pace IPU film bypass and recovery", [](TestCase &t) { runPaceGame(t, PaceGame::Film); });
         tc.Run("picture pace defers interrupt-originated holds", [](TestCase &t) { runPaceGame(t, PaceGame::Interrupt); });
         tc.Run("picture pace defaults off", [](TestCase &t) { runPaceGame(t, PaceGame::Off); });
+
+        tc.Run("exit-after limits parse strictly and stop at the first limit reached", [](TestCase &t)
+        {
+            using ps2x::ExitAfter;
+            ScopedTestEnv seconds("PS2_EXIT_AFTER_SECONDS", nullptr), fields("PS2_EXIT_AFTER_FIELDS", nullptr);
+            ScopedTestEnv dodSeconds("DOD_EXIT_AFTER_SECONDS", nullptr), dodFields("DOD_EXIT_AFTER_FIELDS", nullptr);
+            t.IsFalse(ExitAfter::fromEnvironment().enabled(), "unset: no limit");
+
+            for (const char *bad : {"", "0", "-5", "abc", "12x", "inf", "nan"})
+            {
+                seconds.set(bad);
+                fields.set(bad);
+                t.IsFalse(ExitAfter::fromEnvironment().enabled(), std::string("malformed or non-positive '") + bad + "' is off");
+            }
+            fields.set("-1");
+            t.Equals(ExitAfter::fromEnvironment().fields, uint64_t{0}, "a negative field count is off, not a huge one");
+
+            seconds.set("95.5");
+            fields.set(nullptr);
+            ExitAfter bySeconds = ExitAfter::fromEnvironment();
+            t.IsTrue(bySeconds.enabled() && bySeconds.seconds == 95.5 && bySeconds.fields == 0, "seconds only");
+            t.IsTrue(bySeconds.reached(95.4, 1000000).empty(), "fields do not count when only seconds is set");
+            t.Equals(bySeconds.reached(95.5, 0), std::string("95.5 s"), "seconds limit reached");
+
+            seconds.set(nullptr);
+            dodFields.set("5700");
+            ExitAfter byFields = ExitAfter::fromEnvironment();
+            t.IsTrue(byFields.seconds == 0.0 && byFields.fields == 5700u, "the DOD_ name works as for every PS2_ switch");
+            t.IsTrue(byFields.reached(1.0e6, 5699).empty(), "seconds do not count when only fields is set");
+            t.Equals(byFields.reached(0.0, 5700), std::string("5700 fields"), "field limit reached");
+
+            fields.set("600");
+            seconds.set("30");
+            ExitAfter both = ExitAfter::fromEnvironment();
+            t.Equals(both.fields, uint64_t{600}, "the PS2_ name wins over the DOD_ one");
+            t.IsTrue(both.reached(29.9, 599).empty(), "neither limit reached");
+            t.Equals(both.reached(12.0, 600), std::string("600 fields"), "fields first");
+            t.Equals(both.reached(30.0, 10), std::string("30.0 s"), "seconds first");
+        });
+
+        tc.Run("PGO flush writes a profile only in an instrumented build", [](TestCase &t)
+        {
+            // Non-instrumented builds: a no-op. PS2X_PGO=GENERATE builds: writes the .profraw (LLVM_PROFILE_FILE).
+            t.Equals(ps2x::pgoFlush(), ps2x::pgoInstrumented(), "pgoFlush succeeds exactly when the build is instrumented");
+        });
 
         tc.Run("ROM0 ROMVER is exposed as the 14-byte firmware pseudo-file", [](TestCase &t)
         {

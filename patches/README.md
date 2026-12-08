@@ -32,6 +32,7 @@ git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4a_sif_cdvd_vu_20261
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4b_misses_execps2_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_phase4c_iop_utf8_20261207.diff
 git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_review_fixes_20261208.diff
+git apply -p1 --unidiff-zero <Fixer>/patches/PS2Recomp_clang_pgo_20261208.diff
 ```
 
 The incremental patch uses zero context to carry only the shared changes, so `--unidiff-zero` is required. Apply it
@@ -71,3 +72,14 @@ an entry without a function. Both forget the old program's SIF command handlers,
 `CDVDFSV` reports read failures through `sceCdGetError` instead of returning zero-filled sectors. Korean serials map
 to ROMVER zone `H`. Two source files gain provenance comments. The patch adds tests for each change and the
 `IopThreadScopeForTests` test hook.
+
+Patch 25 (2026-12-08 clang-cl release route) adds `cmake/PS2XClangRelease.cmake`: the `-msse4.1` flag clang-cl needs
+for the SSE4.1 baseline, `PS2X_PGO=OFF|GENERATE|USE` with `PS2X_PGO_PROFILE` (instrumented build with the LLVM profile
+runtime, or an optimised build that keeps the two profile diagnostics on), and `PS2X_LTO=OFF|runtime|all` (ThinLTO with
+an lld-link cache). PGO and LTO need clang-cl and are refused for MSVC. `ReleaseMode.cmake` no longer turns on
+`/fp:fast` unless `PS2X_ENABLE_FAST_MATH` is set, passes `/Qspectre-` only to MSVC, and leaves link-time optimisation
+of clang-cl builds to `PS2X_LTO`. The runtime gains `ps2x::pgoFlush()` (`ps2_pgo.h`), called before every
+`std::_Exit` of `ps2EntryRunner` and the pad test exit so a training run writes its profile, and
+`PS2_EXIT_AFTER_SECONDS` / `PS2_EXIT_AFTER_FIELDS` (`ps2_exit_after.h`), which stop `PS2Runtime::run()` through the
+normal shutdown. Two `ps2x_tests` cases cover the limits and the flush. The Fixer checkout carries the build route
+(`build_all.ps1 -Toolchain clang -Pgo -Lto`), `tools/pgo/pgo_train.py`, `tools/fetch_llvm.py` and `docs/PGO.md`.

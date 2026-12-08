@@ -23,3 +23,4 @@ PS2Recomp_phase4a_sif_cdvd_vu_20261207.diff
 PS2Recomp_phase4b_misses_execps2_20261207.diff
 PS2Recomp_phase4c_iop_utf8_20261207.diff
 PS2Recomp_review_fixes_20261208.diff
+PS2Recomp_clang_pgo_20261208.diff

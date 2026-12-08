@@ -7,6 +7,7 @@
 #include "ps2_trainer.h"
 #include "ps2_input_readers.h"
 #include "ps2_pad_diagnostics.h"
+#include "ps2_pgo.h"
 #include <string_view>
 #include <atomic>
 #include <algorithm>
@@ -328,6 +329,7 @@ void dodPollHostPadInput()
 #if defined(_WIN32)
                 PostMessageW(GetWindowHandle(), 0x0010u /* WM_CLOSE */, 0u, 0);
 #else
+                ps2x::pgoFlush();
                 std::_Exit(0);
 #endif
             }

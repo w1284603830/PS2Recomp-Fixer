@@ -26,6 +26,7 @@
 // gs_options; nothing is applied by default.
 #include "ps2_host_cpu.h"
 #include "ps2_host_os.h"
+#include "ps2_pgo.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ee_scheduler.h"
@@ -275,6 +276,7 @@ int main(int argc, char *argv[])
         const bool executionFailed = runtime.executionFailed();
         std::cout.flush();
         std::cerr.flush();
+        ps2x::pgoFlush(); // PS2X_PGO=GENERATE: std::_Exit skips the profile runtime's atexit writer
         std::_Exit(executionFailed ? 1 : 0); // a guest exception or an executed missing function is not a success
     }
     catch (const std::exception &e)
@@ -287,5 +289,6 @@ int main(int argc, char *argv[])
     }
     std::cout.flush();
     std::cerr.flush();
+    ps2x::pgoFlush();
     std::_Exit(1);
 }

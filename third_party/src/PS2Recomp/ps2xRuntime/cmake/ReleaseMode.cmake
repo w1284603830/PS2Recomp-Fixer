@@ -1,4 +1,7 @@
 option(PS2X_ENABLE_AVX2 "Allow static /arch:AVX2 codegen in ReleaseMode (breaks pre-AVX2 CPUs)" OFF)
+# [Fixer] Off by default: Visual Studio (multi-config) Release builds never got /fp:fast, so a single-config Release
+# build (Ninja, clang-cl) would otherwise round floats differently from the official build.
+option(PS2X_ENABLE_FAST_MATH "Allow /fp:fast in single-config Release builds" OFF)
 
 include(CheckIPOSupported)
 
@@ -23,11 +26,15 @@ function(EnableFastReleaseMode TargetName)
                 /Gw # global data in COMDAT
                 /GF # string pooling
                 /Zc:inline # remove unreferenced inline
-                /fp:fast # fast math (graphics friendly)
                 /GS- # Disable Buffer Security Check (faster)
-                /Qspectre- # Disable Spectre mitigations (faster)
             >
         )
+        if(PS2X_ENABLE_FAST_MATH)
+            target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/fp:fast>)
+        endif()
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC") # clang-cl does not know /Qspectre-
+            target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/Qspectre->) # no Spectre mitigations
+        endif()
 
         target_link_options(${TargetName} PRIVATE
             $<$<CONFIG:Release>:
@@ -39,6 +46,10 @@ function(EnableFastReleaseMode TargetName)
 
     # The runtime project owns IPO for its library and the runner's link-only /LTCG.
     if(ARGV1 STREQUAL "NO_IPO")
+        return()
+    endif()
+    # clang-cl: link-time optimisation is PS2X_LTO (cmake/PS2XClangRelease.cmake), not CMake's IPO property.
+    if(PS2X_CLANG_CL)
         return()
     endif()
     if(IPO_SUPPORTED)

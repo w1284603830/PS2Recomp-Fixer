@@ -8,6 +8,7 @@
 //   --disc_mode dual|merged   two images (disc_a / disc_b) or one DVD9 image with both discs (disc_merged)
 //   --window WxH      window size, --fullscreen 0|1
 #include "ps2_runtime.h"
+#include "ps2_pgo.h"
 #include "runtime/ps2_pad.h"
 #include "dod_host_pacer.h"
 #include <ps2_recompiled_functions.h> // [DoD] dodPreferParentEntries
@@ -1972,6 +1973,7 @@ int main(int argc, char *argv[])
             tracer.join();
         std::cout.flush();
         std::cerr.flush();
+        ps2x::pgoFlush(); // PS2X_PGO=GENERATE: std::_Exit skips the profile runtime's atexit writer
         std::_Exit(0);
     }
     catch (const std::exception &e)
@@ -1984,5 +1986,6 @@ int main(int argc, char *argv[])
     }
     std::cout.flush();
     std::cerr.flush();
+    ps2x::pgoFlush();
     std::_Exit(1);
 }

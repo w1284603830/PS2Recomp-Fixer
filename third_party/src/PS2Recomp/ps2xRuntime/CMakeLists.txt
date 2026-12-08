@@ -424,6 +424,7 @@ add_library(ps2_runtime STATIC
     ${PS2X_CHEAT_MENU_SOURCE}
     ${PS2X_TRAINER_SOURCE}
     src/lib/ps2_env.cpp
+    src/lib/ps2_pgo.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
@@ -563,12 +564,18 @@ endif()
 # PS2Memory::advanceEeTimers / PS2Runtime::advanceIopEeCycles), which only LTCG can inline. Generated code is not:
 # 10k files would make every link a whole-program build. Generated code drops /GS (no buffer-overrun cookies in
 # translated guest code); main.cpp keeps it.
+# With clang-cl the same split is PS2X_LTO=runtime (ThinLTO, cmake/PS2XClangRelease.cmake); PS2X_RUNTIME_LTCG is
+# the MSVC switch.
 option(PS2X_RUNTIME_LTCG "Link-time code generation for ps2_runtime (MSVC Release)" ON)
-if(PS2X_RUNTIME_LTCG AND (MSVC OR (IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")))
+if(PS2X_CLANG_CL)
+    if(PS2X_LTO_MODE STREQUAL "runtime")
+        target_compile_options(ps2_runtime PRIVATE -flto=thin)
+    endif()
+elseif(PS2X_RUNTIME_LTCG AND (MSVC OR (IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")))
     set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 endif()
 if(MSVC)
-    if(PS2X_RUNTIME_LTCG)
+    if(PS2X_RUNTIME_LTCG AND NOT PS2X_CLANG_CL)
         target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:Release>:/LTCG>)
     endif()
     target_compile_options(ps2EntryRunner PRIVATE /GS-)
