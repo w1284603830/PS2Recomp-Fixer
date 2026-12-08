@@ -58,6 +58,12 @@ class NeutralBaseTests(unittest.TestCase):
     def test_reader_reset_and_invalid_buffers(self):self.run_case('input_readers','reset')
     def test_reader_capacity_and_unregister(self):self.run_case('input_readers','capacity')
     def test_host_and_reader_concurrency(self):self.run_case('input_readers','threads')
+    def test_menu_owns_escape_and_hands_a_tap_back(self):self.run_case('input_readers','menu-escape')
+    def test_menu_owns_controller_start_and_navigation(self):self.run_case('input_readers','menu-start')
+    def test_open_menu_captures_input(self):self.run_case('input_readers','menu-open')
+    def test_scripted_padstart_goes_through_the_menu(self):
+        self.run_case('input_readers','padstart-owned',{'DOD_PAD_SCRIPT':'99.5:PADSTART:1000'})
+        self.run_case('input_readers','padstart-free',{'DOD_PAD_SCRIPT':'99.5:PADSTART:1000'})
     def test_old_autostart_cannot_select_game_buttons(self):self.run_case('input_readers','boot-neutral',{'DOD_TEST_AUTOSTART':'1'})
     def test_boot_navigation_requires_explicit_sequence(self):self.run_case('input_readers','boot-explicit',{'PS2_PAD_BOOT_SEQUENCE':'START','DOD_TEST_AUTOSTART':'100'})
     def test_requested_split_alpha_and_padded_rows(self):self.run_case('png_capture','alpha')

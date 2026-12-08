@@ -530,3 +530,25 @@ SIO2 支援 8 MiB 記憶卡，每頁含 512 位元組資料及 16 位元組備�
 - Direct3D 11 開不起來時跳出訊息框：本基底在那個時間點已經會退回 CPU 光柵。
 - 針對一個熱點客體函式的原生函式接管，附帶影子重播比對模式：接管本身就是 `PS2Runtime::replaceFunction` 加上該函式自己的實作，比對模式則取決於那個函式的恢復點。上面的建置期檢查才是每個移植都用得到的部分。
 - 強制內聯 `Ps2IsSpecialAddress`：本基底刻意不內聯（MSVC 下最大的生成函式堆疊框會加倍）；用 clang-cl 加 PGO 時由 profile 決定。量測之前不改（`frame_sizes.py`、`ab_cpu.py`）。
+
+## 37. 給任何移植用的遊戲內選單（2026-12-08）
+
+DoD、超人力霸王和鬼武者 3 的移植各自帶著一個由 PCSX2 GS 繪製的遊戲內選單。三者的程式碼大部分相同，差別在文字、配色和各移植要保存的設定。這次把共用的部分收進基底：一個與遊戲無關的選單服務、GS 選單表擴充到第 7 版，以及手把讀取中 Escape 和 START 的交接。在 runner 呼叫 `ps2_host_menu::enable` 之前選單都是關閉的；通用 runner 用 `host_menu = 1` 開啟。補丁增量：`patches/PS2Recomp_host_menu_20261208.diff`（第 28 號補丁）。GS DLL 那一半在 `third_party/src/pcsx2gs`，不在補丁系列的範圍內。
+
+| 位置 | 內容 | 預設／理由 |
+|---|---|---|
+| `ps2xRuntime` `ps2_host_menu.h/.cpp`（新增） | 長按 Escape 0.75 秒，或 1P 手把的 START 1 秒，左側滑出一條選單欄，旁邊是頁面。頁面：顯示（視窗／無邊框，移植支援時還有獨佔全螢幕、視窗大小、本次執行的內部解析度）、聲音與手把（主音量、震動、`dodGamepadDescribe` 列出的已連接手把、1P／2P 裝置、用 `dodGamepadSwap` 互換前兩個手把、按鍵圖示）、診斷（效能列、本機資訊、`ps2_host_report` 的診斷包），以及需要確認的離開。移植提供了對應的 hook（`Hooks`）才會顯示那一列。改過的設定交給 `Hooks::save` | 關閉：`enable()` 之前 `hostTick` 立即返回，手把讀取看不到擁有者。選單開著時遊戲照樣執行。文字是英文；`Hooks::text` 負責翻譯，`Hooks::title`／`subtitle`／`theme` 給移植自己的外觀。CPU 光柵沒有 UI 層，所以選單在那裡保持關閉 |
+| `pcsx2gs` `compat/HostStubs.cpp`、兩份 `pcsx2gs_api.h` | 選單表 `Pcsx2GsUi` 新增第 4 版 `button_wide`；第 5 版側欄組（`push_theme`／`pop_theme`、`dim`、`begin_sidebar`、`rail_cap`、`rail_item`、`rail_bottom`、`page_title`、`section`、`segment`、`PCSX2GS_PANEL_CENTER`、`PCSX2GS_THEME_*` 色槽）；第 6 版 `slider_int`／`slider_float`（限制範圍、不能輸入文字）；第 7 版 `overlay_text`／`overlay_mark`（畫在畫面上、不接受輸入、不會超出畫面的文字） | 欄位只往後加，F2／F3 面板繼續使用第 1–3 版。runtime 用到較新的欄位前會先檢查 `version`：遇到舊版 DLL，選單每頁改畫一個置中面板（第 3 版的 `begin_panel`，再舊就用 `begin_window`）。預設配色是中性的深色組 |
+| `ps2xRuntime` `ps2_pad.cpp` | 選單佔用 Escape 或 1P 的 START 時，短按放開後仍會送給遊戲一次（Escape 送它綁定的按鍵，START 送 START）。選單開著時，以及關閉後直到選單裡用過的鍵和按鈕都放開之前，遊戲讀到的是放開的手把；手把按鈕改為操作選單。`DOD_PAD_SCRIPT` 新增 `PADSTART`：1P 手把的 START，走和實體手把相同的路徑 | 選單關閉時行為不變。新的輸入讀取案例 `menu-escape`、`menu-start`、`menu-open`、`padstart-owned`、`padstart-free` 兩邊都檢查 |
+| `ps2xRuntime` `gs/dod_pcsx2_gs.h/.cpp` | `dodpcsx2::setScale`：新的內部解析度，由 GS 執行緒在下一次 vsync 套用 | 只有選單會呼叫 |
+| `ps2xRuntime` `ps2_runtime.cpp`、`CMakeLists.txt` | 主機迴圈裡在 `ps2_host_report::hostTick()` 之前執行 `ps2_host_menu::hostTick()` | 選單關閉時立即返回 |
+| `examples/generic_runner/main.cpp` | `host_menu = 1` 開啟選單，設定檔是 `game.ini`。`saveIniValue` 把改過的設定寫回：有該鍵的行就地改寫（註解、UTF-8 BOM、換行字元和行的順序都不變），沒有就在最後加一行；先寫暫存檔再改名。`perf_overlay = 0／1` 設定啟動時是否顯示效能列 | 兩者預設都不設定。`perf_overlay` 沒設定時，`PS2_PERF_OVERLAY=1` 照舊能開啟效能列 |
+
+選單表版本：DoD 和超人力霸王的移植定義了第 4 版（`button_wide`）和第 5 版（側欄組）。本基底沿用這個編號，再加上第 6 版（滑桿）和第 7 版（畫面文字）。鬼武者 3 的移植對同樣的函式用了另一套編號：第 4 版是滑桿、第 5 版 `overlay_text`、第 6 版 `overlay_mark`、第 7 版 `button_wide` 和側欄組。runtime 只看表的版本、不看名稱，所以 `pcsx2gs.dll` 和 runtime 必須出自同一棵樹。移植改用本基底時兩者都要重新建置：鬼武者 3 的 DLL 配本基底的 runtime（或反過來）會呼叫到錯的函式。
+
+留在各移植的：它們的文字、配色、設定檔，以及只有單一遊戲才有的列。這些透過 `Hooks` 交給選單。[docs/PORT_CASE_ONIMUSHA3.zh-TW.md](docs/PORT_CASE_ONIMUSHA3.zh-TW.md) 列出留在鬼武者 3 移植裡的修正，供參考。
+
+測試：
+- `test_host_menu.py`（新增；ASan／UBSan，CTest `sanitizers-host_menu`）：把正式的 `ps2_host_menu.cpp` 和記錄用的 raylib、GS、報告服務、手把、F2／F3 面板替身，以及各版本的假選單表編在一起。10 個案例：`enable()` 之前關閉；CPU 光柵下關閉；Escape 短按送給遊戲、長按開啟選單；START 短按、暫扣與關閉；側欄頁面與翻譯；舊版表改用置中面板；F2／F3 面板佔用選單槽；`PS2_HOST_MENU_TEST` 的腳本動作；隱藏視窗維持顯示模式；只有移植支援時才提供獨佔全螢幕。
+- `test_neutral_base.py`：上面的五個輸入讀取案例。
+- `test_ipu_init.py`：通用 runner 沒有 `host_menu` 時（沒有選單，效能列交給 `PS2_PERF_OVERLAY`）和有它時（交給選單的 hook，以及 `game.ini` 逐位元組改寫：BOM、註解、CRLF、重複的鍵、新加的鍵）。

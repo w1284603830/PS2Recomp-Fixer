@@ -431,6 +431,7 @@ add_library(ps2_runtime STATIC
     src/lib/dod_host_pacer.cpp
     src/lib/ps2_host_cpu.cpp
     src/lib/ps2_host_os.cpp
+    src/lib/ps2_host_menu.cpp
     src/lib/ps2_host_report.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp

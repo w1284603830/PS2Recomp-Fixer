@@ -50,8 +50,11 @@ namespace dodpcsx2
     void readFifo(uint8_t *dst, uint32_t sizeBytes);
     // Any thread: write the image shown at the next vsync as a 24-bit .bmp.
     void requestSnapshot(const char *path);
-    // [Fixer] The internal resolution multiplier in use (any thread).
+    // [Fixer] The internal resolution multiplier in use, or the one setScale asked for until it applies (any thread).
     int scale();
+    // [Fixer] Any thread (the in-game menu): a new internal resolution multiplier (1..8), applied on the GS thread at
+    // the next vsync (PCSX2 rebuilds its render targets). Nothing without the PCSX2 GS.
+    void setScale(int scale);
     // Any thread (diagnostics, the DOD_LINE_CAPTURE_DIR hotkey): into dir, snapshots of the next 30 fields (every 3rd;
     // light: one), the draw table with each draw's effect kind and PCSX2's dump of the next frames (dir\draws; light:
     // the frame output only) and info.txt (gameInfo's lines, fields, scale, GS options, GPU).

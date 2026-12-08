@@ -148,7 +148,7 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
   - `test_pnach.py`: `.pnach` parsing, PCSX2 ELF CRC across disc formats, static patching/caves, and runtime toggles.
   - `test_explore_capture.py`: `explore_capture.py` `run` (timeout/env/RAM dumps, exit codes, `--fail-on-misses`), `merge-misses`, `apply-misses` (edits `recomp.toml` `entry_points` keeping comments and CRLF, dry run, rebuild command), and `inspect-ram` MIPS prologue scanning.
   - `test_ps2autotests.py`: `run_ps2autotests.py` log extraction, `PASS`/`DIFF`/`HANG`/`FAIL` classification, the per-test `--prepare-cmd` build hook, `--known-diff`, `--reclassify`, `--summary`, and `--no-fail` (zero network access).
-  - `test_upstream_patch.py`: reverses and reapplies all **27** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
+  - `test_upstream_patch.py`: reverses and reapplies all **28** ordered patches in `patches/PS2Recomp_upstream_series.txt` and verifies byte-for-byte identity against `third_party/src/PS2Recomp/`.
   - `test_pgo_train.py` (2026-12-08): `tools/pgo/pgo_train.py` workload loading and validation (TOML and JSON,
     defaults, timeouts, rejected files, the shipped example files), the per-run environment (cleared prefixes,
     layering), instrumented-build detection, `run` with a fake port (a Python script: good, crashed and hung runs,
@@ -161,11 +161,11 @@ integration and the recompiler's `[overlay]` output are covered by `ps2x_tests` 
 
 ## One compiler for the C++ suites: g++ on Linux, clang-cl on Windows (2026-12-08)
 
-The 15 suites that compile C++ fixtures (`test_audio`, `test_build_test_gate`, `test_dod_reference`,
-`test_font_profile`, `test_host_timing`, `test_ipu_init`, `test_ipu_segment_hash`, `test_mpeg_profile`,
-`test_neutral_base`, `test_overlay_registry`, `test_particle_edges`, `test_ps2_cheats`, `test_ps2_trainer`,
-`test_storage_boundaries`, `test_vfs_encoding`) write their compile commands in `g++` form and run them through
-`tests/cxx.py`. A C source is compiled with `-x c` (clang-cl `/TC`); `-x c++` gives `/TP`.
+The 16 suites that compile C++ fixtures (`test_audio`, `test_build_test_gate`, `test_dod_reference`,
+`test_font_profile`, `test_host_menu`, `test_host_timing`, `test_ipu_init`, `test_ipu_segment_hash`,
+`test_mpeg_profile`, `test_neutral_base`, `test_overlay_registry`, `test_particle_edges`, `test_ps2_cheats`,
+`test_ps2_trainer`, `test_storage_boundaries`, `test_vfs_encoding`) write their compile commands in `g++` form and run
+them through `tests/cxx.py`. A C source is compiled with `-x c` (clang-cl `/TC`); `-x c++` gives `/TP`.
 
 - **Linux**: `g++`, with the command unchanged.
 - **Windows**: `clang-cl`, found in this order: `PS2X_LLVM_DIR`, `third_party/_llvm/llvm-23.1.5`
@@ -219,3 +219,21 @@ Running the suites on Windows found fixture problems that had been hidden by the
 - Boundary CTest: `host-terminate-chain` installs a terminate handler, then the crash handler, then calls
   `std::terminate()`. The earlier handler must still run. `build/boundaries` now has 90 cases and 15
   `sanitizers-*` suites, 105 in all.
+
+## The in-game menu (patch 28, 2026-12-08)
+
+[IMPROVEMENTS.md](../IMPROVEMENTS.md) section 37.
+
+- `test_host_menu.py`: compiles the production `ps2_host_menu.cpp` (ASan / UBSan) with `tests/host_menu_tests.cpp`,
+  which records raylib, the GS, `ps2_host_report`, the gamepad and the F2 / F3 panels, and builds a fake menu table of
+  any version (newer fields stay null). Modes: `neutral` (no `enable()`: nothing drawn, Escape and START not owned),
+  `cpu-raster`, `escape` (tap and hold), `start` (tap, hold-back, close), `sidebar` (pages, translations, theme),
+  `centered` (version 3 and older), `yield` (an F2 / F3 panel takes the slot), `script` (`PS2_HOST_MENU_TEST`: every
+  action and the settings it saves, in order), `hidden` (a hidden window refuses mode changes), `exclusive` and
+  `no-exclusive`. On Windows it links `user32` for the default exit (`WM_CLOSE`).
+- `test_neutral_base.py`, input readers: `menu-escape` (the menu owns Escape; a tap comes back as the button bound to
+  it; with the menu off Escape is that button again), `menu-start` (the menu owns START and gets the controller's
+  navigation bits; a tap comes back as START), `menu-open` (an open menu captures input like the F2 / F3 panels),
+  `padstart-owned` and `padstart-free` (`DOD_PAD_SCRIPT` `PADSTART` with and without the menu owning START).
+- `test_ipu_init.py`: the generic runner's `host_menu` and `perf_overlay` keys and the `game.ini` write-back.
+- `build/boundaries` now has 90 cases and 16 `sanitizers-*` suites, 106 in all.

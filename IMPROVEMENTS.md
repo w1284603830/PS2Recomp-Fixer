@@ -696,3 +696,43 @@ Compared and not taken:
   points. The build-time check above is the part every port can use.
 - Forcing `Ps2IsSpecialAddress` inline: this base keeps it out of line on purpose (MSVC doubles the largest generated
   stack frames); with clang-cl and PGO the profile decides. Not changed until measured (`frame_sizes.py`, `ab_cpu.py`).
+
+## 37. An in-game menu for any port (2026-12-08)
+
+The DoD, Ultraman and Onimusha 3 ports each carry an in-game menu drawn by the PCSX2 GS. Most of their code is shared;
+they differ in texts, colors and the settings each port keeps. This change takes the shared part into the base: a
+game-neutral menu service, the GS's menu table up to version 7, and the hand-off of Escape and START in the pad reader.
+It stays off until a runner calls `ps2_host_menu::enable`; the generic runner does so with `host_menu = 1`. Patch delta:
+`patches/PS2Recomp_host_menu_20261208.diff` (patch #28). The GS DLL's half is in `third_party/src/pcsx2gs`, which the
+patch series does not cover.
+
+| Where | What | Default / why |
+|---|---|---|
+| `ps2xRuntime` `ps2_host_menu.h/.cpp` (new) | Hold Escape for 0.75 s, or 1P's controller START for 1 s, and a rail slides in from the left with a page beside it. Pages: Display (window / borderless, exclusive fullscreen when the port supports it, window size, internal resolution for this run), Sound and controllers (master volume, rumble, the attached controllers from `dodGamepadDescribe`, 1P / 2P devices, swapping the first two controllers with `dodGamepadSwap`, button art), Diagnostics (the performance line, this PC, the diagnostics package of `ps2_host_report`) and Exit, with a confirmation. A row is shown only when the port gives its hook (`Hooks`). A changed setting goes to `Hooks::save` | Off: until `enable()`, `hostTick` returns at once and the pad reader sees no owner. The game keeps running under the menu. Texts are English; `Hooks::text` translates them, and `Hooks::title` / `subtitle` / `theme` give the port its look. With the CPU raster the menu stays off, since that renderer has no UI layer |
+| `pcsx2gs` `compat/HostStubs.cpp`, both copies of `pcsx2gs_api.h` | The menu table `Pcsx2GsUi` gains version 4 `button_wide`; 5 the sidebar set (`push_theme` / `pop_theme`, `dim`, `begin_sidebar`, `rail_cap`, `rail_item`, `rail_bottom`, `page_title`, `section`, `segment`, `PCSX2GS_PANEL_CENTER`, the `PCSX2GS_THEME_*` color slots); 6 `slider_int` / `slider_float` (clamped, no text entry); 7 `overlay_text` / `overlay_mark` (text on the image that takes no input, kept inside the image) | Fields are only appended, and the F2 / F3 panels keep using versions 1-3. The runtime checks `version` before it uses a newer field: with an older DLL the menu draws one centered panel per page (`begin_panel` from version 3, else `begin_window`). The default colors are a neutral dark set |
+| `ps2xRuntime` `ps2_pad.cpp` | While the menu owns Escape or 1P's START, a short press still reaches the game once, when it is let go (Escape as the button bound to it, START as START). While the menu is open, and after it closes until the keys and buttons used in it are let go, the game reads a released pad; the controller's buttons drive the menu instead. `DOD_PAD_SCRIPT` gains `PADSTART`: 1P's controller START through the same path as a real controller | With the menu off nothing changes. The new input-reader cases `menu-escape`, `menu-start`, `menu-open`, `padstart-owned` and `padstart-free` check both sides |
+| `ps2xRuntime` `gs/dod_pcsx2_gs.h/.cpp` | `dodpcsx2::setScale`: a new internal resolution, applied by the GS thread at the next vsync | Only the menu calls it |
+| `ps2xRuntime` `ps2_runtime.cpp`, `CMakeLists.txt` | `ps2_host_menu::hostTick()` runs in the host loop, before `ps2_host_report::hostTick()` | Returns at once while the menu is off |
+| `examples/generic_runner/main.cpp` | `host_menu = 1` turns the menu on, with `game.ini` as its settings file. `saveIniValue` writes a changed setting back: the lines with that key are rewritten in place (comments, a UTF-8 BOM, line endings and the line order stay), else one line is appended; through a temporary file and a rename. `perf_overlay = 0 / 1` sets the performance line at start | Both unset by default. With `perf_overlay` unset, `PS2_PERF_OVERLAY=1` still turns the line on, as before |
+
+Menu table versions: the DoD and Ultraman ports defined version 4 (`button_wide`) and 5 (the sidebar set). This base
+keeps that numbering and adds 6 (sliders) and 7 (overlay text). The Onimusha 3 port numbered the same functions another
+way: 4 the sliders, 5 `overlay_text`, 6 `overlay_mark`, 7 `button_wide` and the sidebar set. The runtime trusts the
+table's version, not the names, so `pcsx2gs.dll` and the runtime must come from the same tree. A port that moves to this
+base rebuilds both: an Onimusha 3 DLL with this base's runtime, or the reverse, would call the wrong function.
+
+Left in the ports: their texts, colors, settings files and the rows only one game has. They reach the menu through
+`Hooks`. [docs/PORT_CASE_ONIMUSHA3.md](docs/PORT_CASE_ONIMUSHA3.md) lists the Onimusha 3 fixes that stay in that port,
+for reference.
+
+Tests:
+- `test_host_menu.py` (new; ASan / UBSan, CTest `sanitizers-host_menu`) compiles the production `ps2_host_menu.cpp` with
+  recording stubs for raylib, the GS, the report service, the gamepad and the F2 / F3 panels, and a fake menu table of
+  each version. Its 10 cases: off until `enable()`; off with the CPU raster; an Escape tap reaches the game and a hold
+  opens the menu; a START tap, the hold-back and closing; the sidebar pages and translations; centered panels with an
+  older table; the F2 / F3 panels taking the slot; the scripted actions of `PS2_HOST_MENU_TEST`; a hidden window keeps
+  its display mode; exclusive fullscreen only when the port supports it.
+- `test_neutral_base.py`: the five input-reader cases above.
+- `test_ipu_init.py`: the generic runner without `host_menu` (no menu, the overlay left to `PS2_PERF_OVERLAY`) and with
+  it (the hooks it hands over, and `game.ini` rewritten byte for byte: BOM, comments, CRLF, a duplicated key, an
+  appended key).

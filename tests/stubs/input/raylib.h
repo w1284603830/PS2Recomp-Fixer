@@ -6,6 +6,7 @@ enum { GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTO
  GAMEPAD_BUTTON_RIGHT_TRIGGER_1, GAMEPAD_BUTTON_LEFT_TRIGGER_2, GAMEPAD_BUTTON_RIGHT_TRIGGER_2,
  GAMEPAD_BUTTON_MIDDLE_RIGHT, GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_LEFT_THUMB, GAMEPAD_BUTTON_RIGHT_THUMB };
 enum { GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y, GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y };
+enum { KEY_ESCAPE = 256 }; // raylib's code; the default key_circle binding
 bool IsWindowFocused(); bool IsGamepadAvailable(int); bool IsGamepadButtonDown(int,int);
 float GetGamepadAxisMovement(int,int); bool IsKeyDown(int); int GetKeyPressed(); double GetTime();
 void *GetWindowHandle();

@@ -1,5 +1,24 @@
 # Build verification (2026-10-27, repeated 2026-10-28)
 
+**2026-12-08, the in-game menu (`feat/20261208-host-menu`, upstream patch 28):** [IMPROVEMENTS.md](IMPROVEMENTS.md)
+section 37. Same machine and tools as the entries below. The Onimusha 3, DoD and Ultraman trees were only read.
+- `build_all.ps1 -Part ps2recomp` with clang-cl 23.1.5 (the default) and with `-Toolchain msvc`: `ps2x_tests` **500
+  cases, 476 passed, 24 named exceptions** in both, unchanged; IOP 9/9 suites; GS cache 45/45. `build_all.ps1 -Part gs`
+  builds `pcsx2gs.dll` with the menu table at version 7.
+- Boundary CTest (`build/boundaries`): **106/106**. New: `sanitizers-host_menu`.
+- Python:
+  - Full `unittest discover -s tests` on Windows: **332 tests, 331 passed, 1 skipped, 0 failed**, including patch
+    parity 28/28. (A first run had one error: `test_ps2_trainer` could not delete its temporary EXE at cleanup because
+    the file was still in use. The suite passed 3 times alone and in the next full run; it compiles none of the
+    changed files.)
+  - The `windows-boundaries` Python list is unchanged (98 tests): the menu suite runs as CTest `sanitizers-host_menu`.
+- Defaults: the menu stays off until a runner calls `ps2_host_menu::enable` (fixture mode `neutral`, and the generic
+  runner without `host_menu`); with the menu off the pad reader passes Escape and START through as before (cases
+  `menu-escape` / `menu-start` with the menu off). The generic runner leaves the performance line to
+  `PS2_PERF_OVERLAY` unless `perf_overlay` is set. The F2 / F3 panels use menu table versions 1-3, unchanged.
+- Not verified here: the menu in a game run and the DLL's drawing of the new table fields. The fixtures replace the
+  GS with a recording table, and no controller was attached.
+
 **2026-12-08, small mechanisms from the Onimusha 3 port (`feat/20261208-port-harvest-small`, upstream patch 27):**
 [IMPROVEMENTS.md](IMPROVEMENTS.md) section 36. Same machine and tools as the entries below. The Onimusha 3 tree was
 only read.

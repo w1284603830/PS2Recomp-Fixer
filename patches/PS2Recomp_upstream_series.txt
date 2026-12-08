@@ -26,3 +26,4 @@ PS2Recomp_review_fixes_20261208.diff
 PS2Recomp_clang_pgo_20261208.diff
 PS2Recomp_p5_fixes_20261208.diff
 PS2Recomp_port_harvest_20261208.diff
+PS2Recomp_host_menu_20261208.diff

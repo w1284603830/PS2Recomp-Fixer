@@ -5,6 +5,8 @@
 #include "ps2_stick_map.h"
 #include "ps2_cheats.h"
 #include "ps2_trainer.h"
+#include "ps2_host_menu.h"
+#include "gs/pcsx2gs_api.h"
 #include "ps2_input_readers.h"
 #include "ps2_pad_diagnostics.h"
 #include "ps2_pgo.h"
@@ -31,10 +33,11 @@ std::atomic<uint64_t> g_padSessionGeneration{0};
 
 namespace
 {
-    // An optional host panel (F2 cheat menu or F3 trainer, both off by default) holds the keyboard and controller.
+    // An optional host panel (F2 cheat menu, F3 trainer or the in-game menu, all off by default) holds the keyboard
+    // and controller.
     bool hostMenuOpen()
     {
-        return ps2CheatsMenuOpen() || ps2TrainerMenuOpen();
+        return ps2CheatsMenuOpen() || ps2TrainerMenuOpen() || ps2_host_menu::isOpen();
     }
 
     constexpr uint8_t kPadAnalogMarker = 0x73;
@@ -212,12 +215,15 @@ void dodPollHostPadInput()
     const bool focused = IsWindowFocused();
     const bool useGamepad = sampleGamepad(0, snapshot, focused, btns);
     auto clearBit = [&btns](uint16_t mask) { btns &= ~mask; };
+    // [Fixer] With the in-game menu on (ps2_host_menu.h), its Escape hold is not the game's: a short press comes back
+    // below as one tap of the button Escape is mapped to.
+    const bool holdEsc = ps2_host_menu::escapeOwned();
     if (!useGamepad)
     {
         for (const dod_input::KeyboardBinding &binding : g_keyboardBindings)
         {
             for (int key : binding.keys)
-                if (key != 0 && IsKeyDown(key))
+                if (key != 0 && !(holdEsc && key == KEY_ESCAPE) && IsKeyDown(key))
                     clearBit(binding.button);
         }
         // [DoD] Keyboard stick keys: full deflection while held; opposite keys together cancel to centre.
@@ -236,13 +242,16 @@ void dodPollHostPadInput()
 
     // [DoD] Reproducible test input: DOD_PAD_SCRIPT="seconds:BUTTON[:ms];..." holds BUTTON (UP, DOWN, LEFT, RIGHT,
     // START, SELECT, CROSS, CIRCLE, SQUARE, TRIANGLE, L1, R1, L2, R2, L3, R3) for ms (default 120) from that host
-    // time on, exactly as a held key would. Each press is logged once.
+    // time on, exactly as a held key would. Each press is logged once. [Fixer] PADSTART holds 1P's controller START
+    // the way a controller does, through the in-game menu's START hold (START itself is a held key).
+    bool scriptedPadStart = false;
     {
         struct ScriptedPress
         {
             double at = 0.0;
             double until = 0.0;
             uint16_t button = 0u;
+            bool padStart = false;
             bool logged = false;
             char name[12] = {};
         };
@@ -265,14 +274,16 @@ void dodPollHostPadInput()
                     std::sscanf(p, ":%u%n", &ms, &more);
                     p += more;
                 }
+                const bool padStart = std::strcmp(name, "PADSTART") == 0;
                 for (const auto &button : kButtons)
                 {
-                    if (std::strcmp(button.name, name) == 0)
+                    if (std::strcmp(button.name, padStart ? "START" : name) == 0)
                     {
                         ScriptedPress press;
                         press.at = at;
                         press.until = at + ms / 1000.0;
                         press.button = button.bit;
+                        press.padStart = padStart;
                         std::snprintf(press.name, sizeof(press.name), "%s", name);
                         script.push_back(press);
                     }
@@ -382,7 +393,10 @@ void dodPollHostPadInput()
         {
             if (now >= press.at && now < press.until)
             {
-                clearBit(press.button);
+                if (press.padStart)
+                    scriptedPadStart = true;
+                else
+                    clearBit(press.button);
                 if (!press.logged)
                 {
                     press.logged = true;
@@ -404,6 +418,8 @@ void dodPollHostPadInput()
     uint16_t queuedPresses = 0u;
     for (int key = GetKeyPressed(); key != 0; key = GetKeyPressed())
     {
+        if (holdEsc && key == KEY_ESCAPE)
+            continue; // the menu decides between a hold and a tap (takeEscapeTap below)
         uint16_t mapped = 0u;
         for (const dod_input::KeyboardBinding &binding : g_keyboardBindings)
         {
@@ -420,6 +436,40 @@ void dodPollHostPadInput()
             std::fprintf(stderr, "[pad] key t=%.3f code=%d mapped=%04X gamepad=%d\n",
                          snapshot.sampledAt, key, static_cast<unsigned>(mapped), snapshot.gamepad);
             ++keyTraceCount;
+        }
+    }
+
+    // [Fixer] The in-game menu (ps2_host_menu.h): 1P's controller as menu navigation bits and its START. While the
+    // menu owns START (it is on and the PCSX2 GS draws), the game does not see the controller's START held: a short
+    // press comes back as one tap when it is let go, and a hold opens the menu. Escape's tap likewise.
+    {
+        const uint16_t padHeld = useGamepad ? static_cast<uint16_t>(~btns) : 0u;
+        uint32_t menuPad = 0u;
+        static constexpr struct { uint16_t button; uint32_t bit; } kMenuPad[] = {
+            {PAD_UP, PCSX2GS_PAD_UP}, {PAD_DOWN, PCSX2GS_PAD_DOWN}, {PAD_LEFT, PCSX2GS_PAD_LEFT},
+            {PAD_RIGHT, PCSX2GS_PAD_RIGHT}, {PAD_CROSS, PCSX2GS_PAD_ACCEPT}, {PAD_CIRCLE, PCSX2GS_PAD_BACK},
+            {PAD_L1, PCSX2GS_PAD_L1}, {PAD_R1, PCSX2GS_PAD_R1}};
+        for (const auto &entry : kMenuPad)
+            if (padHeld & entry.button)
+                menuPad |= entry.bit;
+        ps2_host_menu::setHostPad(menuPad, (padHeld & PAD_START) != 0u || scriptedPadStart);
+        if (ps2_host_menu::startOwned())
+        {
+            if (useGamepad)
+                btns = static_cast<uint16_t>(btns | PAD_START);
+            if (ps2_host_menu::takeStartTap())
+                queuedPresses = static_cast<uint16_t>(queuedPresses | PAD_START);
+        }
+        else if (scriptedPadStart)
+            clearBit(PAD_START);
+        if (holdEsc && ps2_host_menu::takeEscapeTap() && !useGamepad)
+        {
+            for (const dod_input::KeyboardBinding &binding : g_keyboardBindings)
+                if (binding.keys[0] == KEY_ESCAPE || binding.keys[1] == KEY_ESCAPE)
+                {
+                    queuedPresses = static_cast<uint16_t>(queuedPresses | binding.button);
+                    break;
+                }
         }
     }
 

@@ -15,6 +15,7 @@
 #include "ThreadNaming.h"
 #include "ps2_host_os.h"
 #include "ps2_iop_lead.h"
+#include "ps2_host_menu.h"
 #include "ps2_host_report.h"
 #include "ps2_exit_after.h"
 #include "Kernel/Stubs/Audio.h"
@@ -3723,6 +3724,7 @@ void PS2Runtime::run()
             }
             EndDrawing();
         }
+        ps2_host_menu::hostTick();   // [Fixer] the in-game menu, when the runner enabled it (ps2_host_menu.h)
         ps2_host_report::hostTick(); // [Fixer] perf overlay samples (ps2_host_report.h)
         // Optional host tools, both off by default (no-ops then): the F2 cheat menu and its RAM cheats (ps2_cheats.cpp),
         // then the F3 trainer panel (ps2_trainer.cpp), which yields to an open F2 panel.
